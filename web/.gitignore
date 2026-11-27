@@ -1,0 +1,5 @@
+node_modules
+dist
+public/clips/*.mp4
+*.local
+.DS_Store
