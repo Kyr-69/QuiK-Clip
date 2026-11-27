@@ -1,0 +1,265 @@
+{
+  "detection": {
+    "max_clips": 8,
+    "min_duration_sec": 18.0,
+    "max_duration_sec": 55.0,
+    "clip_len_sec": 30.0,
+    "pre_padding_sec": 5.0,
+    "post_padding_sec": 4.0,
+    "min_gap_sec": 45.0,
+    "weights": {
+      "audio_zscore": 0.35,
+      "chat_velocity": 0.4,
+      "transcript_hooks": 0.25
+    },
+    "heatmap_weight": 0.65,
+    "scene_weight": 0.25,
+    "centroid_weight": 0.1,
+    "snap_max_delta_sec": 1.0,
+    "chat_bin_sec": 10.0,
+    "chat_pre_roll_sec": 20.0,
+    "chat_reaction_lag_sec": 3.0,
+    "scene_threshold": 3.0,
+    "min_scene_len": 30,
+    "heatmap_lag_shift_sec": 4.0,
+    "hook_keywords": [
+      "no way",
+      "clip that",
+      "wait what",
+      "clutch",
+      "bro",
+      "wtf"
+    ],
+    "filler_words": [
+      "uh",
+      "um",
+      "umm",
+      "uhh",
+      "er",
+      "ah",
+      "yeah",
+      "yep",
+      "nah",
+      "like",
+      "bro",
+      "chat",
+      "wait",
+      "so",
+      "well",
+      "okay",
+      "ok",
+      "yo",
+      "hey",
+      "man",
+      "guys",
+      "literally",
+      "actually",
+      "honestly",
+      "right"
+    ],
+    "hook_fallback": "WAIT FOR IT",
+    "hook_max_chars": 28,
+    "snap_to_sentence": true
+  },
+  "asr": {
+    "enabled": true,
+    "model": "large-v3-turbo",
+    "device": "cuda",
+    "compute_type": "int8_float16",
+    "vad_filter": true,
+    "no_speech_threshold": 0.6,
+    "avg_logprob_min": -0.8
+  },
+  "captions": {
+    "enabled": true,
+    "font": "Fira Sans",
+    "font_size": 74,
+    "hook_font_size": 68,
+    "primary_color": "&H0000FFFF",
+    "secondary_color": "&H00FFFFFF",
+    "outline_color": "&H00000000",
+    "back_color": "&H80000000",
+    "outline": 6,
+    "shadow": 2,
+    "margin_l": 80,
+    "margin_r": 150,
+    "margin_v": 500,
+    "hook_margin_v": 220,
+    "max_words": 3,
+    "max_gap_sec": 0.6,
+    "uppercase": true,
+    "hook_duration_sec": 3.5
+  },
+  "reframe": {
+    "default_mode": "greenscreen",
+    "overlay": "none",
+    "handle": "@dropzoneclips",
+    "blur_radius": 25,
+    "blur_brightness": -0.12,
+    "track_sample_fps": 20,
+    "shift_thresh": 160.0,
+    "min_hold_sec": 0.75,
+    "cutout_target_height": 430,
+    "cutout_xy": [
+      "16",
+      "H-h+6"
+    ],
+    "cutout_batch_size": 32,
+    "det_model": "./models/yolo11n.pt",
+    "seg_model": "./models/yolo11n-seg.pt"
+  },
+  "bg_music": {
+    "enabled": true,
+    "track_dir": "./assets/music",
+    "selection": "random",
+    "track": "",
+    "preset": "chill_ukulele",
+    "base_volume": 0.12,
+    "fade_in_sec": 1.5,
+    "fade_out_sec": 2.0,
+    "random_start_offset": true,
+    "normalize_track": true,
+    "eq": {
+      "enabled": true,
+      "highpass_hz": 100,
+      "lowpass_hz": 3200
+    },
+    "ambient_fallback": {
+      "enabled": true,
+      "type": "brown",
+      "volume": 0.035,
+      "lowpass_hz": 450
+    },
+    "ducking": {
+      "enabled": true,
+      "threshold": 0.03,
+      "ratio": 8.0,
+      "attack_ms": 50,
+      "release_ms": 400
+    },
+    "presets": {
+      "chill_ukulele": {
+        "mood_dir": "chill_ukulele",
+        "base_volume": 0.11,
+        "highpass_hz": 110,
+        "lowpass_hz": 3200,
+        "ambient_type": "brown",
+        "ambient_volume": 0.03,
+        "ducking_ratio": 8.0,
+        "notes": "yung kai blue / acoustic ukulele vibe"
+      },
+      "cozy_lofi": {
+        "mood_dir": "cozy_lofi",
+        "base_volume": 0.12,
+        "highpass_hz": 100,
+        "lowpass_hz": 3000,
+        "ambient_type": "brown",
+        "ambient_volume": 0.03,
+        "ducking_ratio": 8.0,
+        "notes": "Lukrembo / StreamBeats / massobeats vibe"
+      },
+      "ambient_brown": {
+        "mood_dir": "ambient_brown",
+        "base_volume": 0.035,
+        "highpass_hz": 60,
+        "lowpass_hz": 450,
+        "ambient_type": "brown",
+        "ambient_volume": 0.035,
+        "ducking_ratio": 4.0,
+        "notes": "pure soft brown noise"
+      },
+      "ambient_rain": {
+        "mood_dir": "ambient_rain",
+        "base_volume": 0.07,
+        "highpass_hz": 140,
+        "lowpass_hz": 2600,
+        "ambient_type": "pink",
+        "ambient_volume": 0.025,
+        "ducking_ratio": 5.0,
+        "notes": "soft rain / vinyl texture"
+      },
+      "comedy_gaming": {
+        "mood_dir": "comedy_gaming",
+        "base_volume": 0.13,
+        "highpass_hz": 120,
+        "lowpass_hz": 3600,
+        "ambient_type": "none",
+        "ambient_volume": 0.0,
+        "ducking_ratio": 9.0,
+        "notes": "Kevin MacLeod Monkeys Spinning Monkeys / Sneaky Snitch vibe"
+      },
+      "dreamy_ambient": {
+        "mood_dir": "dreamy_ambient",
+        "base_volume": 0.11,
+        "highpass_hz": 100,
+        "lowpass_hz": 2800,
+        "ambient_type": "brown",
+        "ambient_volume": 0.025,
+        "ducking_ratio": 8.0,
+        "notes": "soft pad / snowfall / guitar ambient"
+      }
+    },
+    "credit_in_meta": true
+  },
+  "render": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "encoder": "h264_nvenc",
+    "fallback_encoder": "libx264",
+    "cq": 25,
+    "nvenc_preset": "p4",
+    "nvenc_tune": "hq",
+    "x264_preset": "veryfast",
+    "maxrate": "10M",
+    "bufsize": "20M",
+    "audio_bitrate": "192k",
+    "audio_sample_rate": 48000,
+    "loudnorm_enabled": true,
+    "loudnorm_i": -14.0,
+    "loudnorm_tp": -2.0,
+    "loudnorm_lra": 11.0,
+    "limiter_enabled": true,
+    "limiter_limit": 0.95,
+    "default_hashtags": [
+      "#shorts",
+      "#gaming",
+      "#clips"
+    ]
+  },
+  "queue": {
+    "db_path": "./work/dropzone_jobs.db",
+    "max_workers": 2,
+    "cleanup_temp": true
+  },
+  "paths": {
+    "input_dir": "./input",
+    "work_dir": "./work",
+    "output_dir": "./output"
+  },
+  "tiers": {
+    "free": {
+      "max_vod_sec": 1800,
+      "monthly_vod_limit": 5
+    },
+    "pro": {
+      "max_vod_sec": 14400,
+      "monthly_vod_limit": 50
+    },
+    "enterprise": {
+      "max_vod_sec": 43200,
+      "monthly_vod_limit": 500
+    }
+  },
+  "server": {
+    "transport": "stdio",
+    "host": "127.0.0.1",
+    "port": 8000,
+    "path": "/mcp",
+    "stateless_http": false,
+    "public_base_url": "",
+    "allowed_hosts": [],
+    "allowed_origins": [],
+    "api_keys": {}
+  }
+}

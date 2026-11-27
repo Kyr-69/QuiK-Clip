@@ -1,0 +1,55 @@
+{
+  "notes": "Drop DMCA-safe audio files into assets/music/<preset>/ (or flat assets/music/). Matching tracks are automatically attributed in {stem}.meta.json when bg_music.credit_in_meta is true.",
+  "packs": [
+    {
+      "id": "streambeats_chill_lofi",
+      "artist": "StreamBeats (Harris Heller)",
+      "preset": "cozy_lofi",
+      "subdir": "cozy_lofi",
+      "license": "Royalty-free / DMCA-safe (no attribution required)",
+      "attribution_required": false,
+      "credit_template": "Music: StreamBeats by Harris Heller",
+      "tracks": ["streambeats", "harris heller", "lofi", "chill"]
+    },
+    {
+      "id": "lukrembo_cozy",
+      "artist": "Lukrembo",
+      "preset": "cozy_lofi",
+      "subdir": "cozy_lofi",
+      "license": "Free for commercial/creator use with credit",
+      "attribution_required": true,
+      "credit_template": "Music: {track} by Lukrembo (Prod. by Lukrembo)",
+      "tracks": ["biscuit", "bread", "marshmallow", "bean", "tea cozy", "lukrembo"]
+    },
+    {
+      "id": "massobeats_lofi",
+      "artist": "massobeats",
+      "preset": "chill_ukulele",
+      "subdir": "chill_ukulele",
+      "license": "Free for creator use with credit",
+      "attribution_required": true,
+      "credit_template": "Music: {track} by massobeats",
+      "tracks": ["gingersweet", "honey jam", "massobeats"]
+    },
+    {
+      "id": "kevin_macleod_comedy",
+      "artist": "Kevin MacLeod",
+      "preset": "comedy_gaming",
+      "subdir": "comedy_gaming",
+      "license": "CC-BY 4.0 (incompetech.com)",
+      "attribution_required": true,
+      "credit_template": "Music: {track} by Kevin MacLeod (incompetech.com) | CC BY 4.0",
+      "tracks": ["carefree", "monkeys spinning monkeys", "sneaky snitch", "fluffing a duck", "macleod"]
+    },
+    {
+      "id": "pixabay_ambient_cc0",
+      "artist": "Pixabay Audio",
+      "preset": "ambient_rain",
+      "subdir": "ambient_rain",
+      "license": "CC0 / Pixabay Content License (no attribution required)",
+      "attribution_required": false,
+      "credit_template": "Ambient: {track} (Pixabay CC0)",
+      "tracks": ["rain", "vinyl", "ambient", "snowfall"]
+    }
+  ]
+}

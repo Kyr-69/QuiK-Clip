@@ -1,0 +1,480 @@
+"""ASS caption generation and single-pass NVENC + loudnorm FFmpeg renderer."""
+
+from __future__ import annotations
+
+import json
+import random
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from .config import (
+    BgMusicConfig,
+    CaptionsConfig,
+    RenderConfig,
+    resolve_bg_music_config,
+)
+from .signals import WordTiming, has_audio_stream, merge_subwords, probe_video
+
+_FONTS_DIR = Path(__file__).resolve().parents[2] / "assets" / "fonts"
+_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
+
+
+def build_ass_header(
+    captions: CaptionsConfig | None = None,
+    render: RenderConfig | None = None,
+) -> str:
+    """Build ASS script header from CaptionsConfig and RenderConfig."""
+    c = captions or CaptionsConfig()
+    r = render or RenderConfig()
+    return (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {r.width}\n"
+        f"PlayResY: {r.height}\n"
+        "WrapStyle: 0\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: WordPop,{c.font},{c.font_size},{c.primary_color},{c.secondary_color},{c.outline_color},{c.back_color},-1,0,0,0,100,100,0,0,1,{c.outline},{c.shadow},2,{c.margin_l},{c.margin_r},{c.margin_v},1\n"
+        f"Style: Hook,{c.font},{c.hook_font_size},{c.secondary_color},{c.secondary_color},{c.outline_color},&HB0000000,-1,0,0,0,100,100,0,0,3,8,0,8,70,70,{c.hook_margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+
+def _fmt_ass_time(sec: float) -> str:
+    sec = max(0.0, sec)
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def _group_caption_chunks(
+    words: list[WordTiming],
+    max_words: int = 3,
+    max_gap: float = 0.6,
+) -> list[list[WordTiming]]:
+    """Group words into <=max_words chunks, breaking early on speech pauses or sentence punctuation."""
+    chunks: list[list[WordTiming]] = []
+    cur: list[WordTiming] = []
+    for w in words:
+        if cur:
+            gap = w.start - cur[-1].end
+            prev_punct = cur[-1].word.rstrip("\"')").endswith((".", "?", "!", ";", ":"))
+            if len(cur) >= max_words or gap > max_gap or prev_punct:
+                chunks.append(cur)
+                cur = []
+        cur.append(w)
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def write_ass_captions(
+    words: list[WordTiming],
+    clip_start: float,
+    clip_end: float,
+    ass_path: Path,
+    hook_text: str = "",
+    captions_config: CaptionsConfig | None = None,
+    render_config: RenderConfig | None = None,
+) -> Path:
+    """Generate ASS subtitles with pause/punctuation-aware karaoke chunks + optional top hook."""
+    c = captions_config or CaptionsConfig()
+    events: list[str] = []
+    clip_dur = max(0.5, clip_end - clip_start)
+
+    if hook_text.strip():
+        events.append(
+            f"Dialogue: 1,{_fmt_ass_time(0.0)},{_fmt_ass_time(min(c.hook_duration_sec, clip_dur))},Hook,,0,0,0,,{hook_text.strip()}"
+        )
+
+    in_window = [w for w in merge_subwords(words) if w.end > clip_start and w.start < clip_end]
+    for chunk in _group_caption_chunks(in_window, max_words=c.max_words, max_gap=c.max_gap_sec):
+        c_start = max(0.0, chunk[0].start - clip_start)
+        c_end = min(clip_dur, chunk[-1].end - clip_start)
+        if c_end <= c_start:
+            continue
+        raw_parts: list[tuple[int, int, str]] = []
+        cursor = c_start
+        for w in chunk:
+            w_start = max(c_start, min(c_end, w.start - clip_start))
+            w_end = max(w_start, min(c_end, w.end - clip_start))
+            gap_cs = round((w_start - cursor) * 100)
+            gap_cs = gap_cs if gap_cs >= 5 else 0
+            cs = max(2, round((w_end - w_start) * 100))
+            clean = w.word.replace("{", "").replace("}", "")
+            txt = clean.upper() if c.uppercase else clean
+            raw_parts.append((gap_cs, cs, txt))
+            cursor = w_end
+        target_cs = max(2, round((c_end - c_start) * 100))
+        total_cs = sum(g + c_len for g, c_len, _ in raw_parts)
+        if total_cs > target_cs:
+            scale = target_cs / float(total_cs)
+            raw_parts = [
+                (int(g * scale), max(1, round(c_len * scale)), txt)
+                for g, c_len, txt in raw_parts
+            ]
+        kara_parts = [
+            (rf"{{\k{g}}}" if g >= 5 else "") + rf"{{\kf{c_len}}}{txt}"
+            for g, c_len, txt in raw_parts
+        ]
+        line_text = " ".join(kara_parts)
+        events.append(
+            f"Dialogue: 0,{_fmt_ass_time(c_start)},{_fmt_ass_time(c_end)},WordPop,,0,0,0,,{line_text}"
+        )
+
+    ass_path.parent.mkdir(parents=True, exist_ok=True)
+    header = build_ass_header(c, render_config)
+    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return ass_path
+
+
+def render_hyperframes_overlay(
+    project_dir: Path,
+    output_webm: Path,
+    hook_text: str,
+    handle: str = "@dropzoneclips",
+    fps: int = 60,
+    quality: str = "looks",
+) -> Path:
+    """Render a transparent VP9 WebM motion overlay via HyperFrames."""
+    hf_bin = project_dir / "node_modules" / ".bin" / "hyperframes"
+    if not hf_bin.exists():
+        raise FileNotFoundError(f"HyperFrames binary not found at {hf_bin}")
+    output_webm.parent.mkdir(parents=True, exist_ok=True)
+    variables = json.dumps({"hookText": hook_text or "WAIT FOR IT", "handle": handle})
+    cmd = [
+        str(hf_bin), "render", str(project_dir),
+        "--format", "webm",
+        "--fps", str(fps),
+        "--quality", quality,
+        "--variables", variables,
+        "--output", str(output_webm),
+    ]
+    subprocess.run(cmd, check=True, cwd=str(project_dir))
+    return output_webm
+
+
+def _escape_filter_path(path: Path) -> str:
+    """Escape a filesystem path for FFmpeg libavfilter option values."""
+    s = path.as_posix()
+    for ch in ("\\", ":", "'", ",", ";", "[", "]", "="):
+        s = s.replace(ch, f"\\{ch}")
+    return s
+
+
+def list_bg_music_tracks(track_dir: Path, preset: str = "") -> list[Path]:
+    """List audio files in track_dir/<preset> first, else track_dir root."""
+    if not track_dir.exists() or not track_dir.is_dir():
+        return []
+    if preset:
+        sub = track_dir / preset
+        if sub.exists() and sub.is_dir():
+            sub_tracks = sorted(p for p in sub.iterdir() if p.is_file() and p.suffix.lower() in _AUDIO_EXTS)
+            if sub_tracks:
+                return sub_tracks
+        if preset == "ambient_brown":
+            return []
+    return sorted(p for p in track_dir.iterdir() if p.is_file() and p.suffix.lower() in _AUDIO_EXTS)
+
+
+def select_bg_music_track(
+    track_dir: Path,
+    selection: str = "random",
+    preset: str = "",
+    track: str = "",
+    round_robin_idx: int = 0,
+) -> Path | None:
+    """Select a background music track from track_dir[/preset], or None if unavailable."""
+    if selection == "specific" and track:
+        candidates = [Path(track), track_dir / track]
+        if preset:
+            candidates.insert(1, track_dir / preset / track)
+        for cand in candidates:
+            if cand.exists() and cand.is_file():
+                return cand
+        return None
+
+    tracks = list_bg_music_tracks(track_dir, preset=preset)
+    if not tracks:
+        return None
+    if selection == "random":
+        return random.choice(tracks)
+    if selection == "round_robin":
+        return tracks[round_robin_idx % len(tracks)]
+    return tracks[0]
+
+
+def lookup_music_credit(track_path: Path | None, track_dir: Path) -> str | None:
+    """Look up attribution credit for track_path from track_dir/CATALOG.json."""
+    if track_path is None:
+        return None
+    catalog_path = track_dir / "CATALOG.json"
+    if not catalog_path.exists():
+        return None
+    try:
+        data = json.loads(catalog_path.read_text(encoding="utf-8"))
+        stem_low = track_path.stem.lower()
+        parent_name = track_path.parent.name
+        packs = data.get("packs", [])
+        for pack in packs:
+            keywords = [str(k).lower() for k in pack.get("tracks", [])]
+            if any(kw in stem_low for kw in keywords):
+                tmpl = str(pack.get("credit_template", ""))
+                if tmpl:
+                    return tmpl.format(track=track_path.stem)
+        for pack in packs:
+            if bool(pack.get("subdir")) and parent_name == pack.get("subdir"):
+                tmpl = str(pack.get("credit_template", ""))
+                if tmpl:
+                    return tmpl.format(track=track_path.stem)
+    except (OSError, json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError) as exc:
+        sys.stderr.write(f"[warn] failed to read music catalog {catalog_path}: {exc}\n")
+        return None
+    return None
+
+
+def write_clip_metadata(
+    output_path: Path,
+    start: float,
+    end: float,
+    score: float,
+    hook: str,
+    title: str = "",
+    hashtags: list[str] | None = None,
+    bg_track: str | None = None,
+    music_credit: str | None = None,
+) -> Path:
+    """Write per-clip {stem}.meta.json alongside the rendered video."""
+    meta_path = output_path.with_suffix(".meta.json")
+    payload: dict[str, Any] = {
+        "clip": str(output_path),
+        "title": title or hook or output_path.stem,
+        "hook": hook,
+        "hashtags": hashtags if hashtags is not None else ["#shorts", "#gaming", "#clips"],
+        "start": round(float(start), 3),
+        "end": round(float(end), 3),
+        "score": round(float(score), 3),
+    }
+    if bg_track is not None:
+        payload["bg_track"] = bg_track
+    if music_credit is not None:
+        payload["music_credit"] = music_credit
+    meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return meta_path
+
+
+def _encoder_args(encoder: str, cq: int, render_cfg: RenderConfig | None = None) -> list[str]:
+    r = render_cfg or RenderConfig()
+    eff_cq = cq if render_cfg is None else r.cq
+    if encoder == "h264_nvenc":
+        return [
+            "-c:v", "h264_nvenc", "-preset", r.nvenc_preset, "-tune", r.nvenc_tune,
+            "-rc", "vbr", "-cq", str(eff_cq), "-b:v", "0",
+            "-maxrate", r.maxrate, "-bufsize", r.bufsize,
+            "-spatial-aq", "1", "-temporal-aq", "1", "-pix_fmt", "yuv420p",
+        ]
+    return [
+        "-c:v", encoder,
+        "-preset", r.x264_preset,
+        "-crf", str(eff_cq),
+        "-pix_fmt", "yuv420p",
+    ]
+
+
+def render_clip_nvenc(
+    video_path: Path,
+    start: float,
+    duration: float,
+    layout_filter: str,
+    ass_path: Path | None,
+    output_path: Path,
+    fps: int = 60,
+    cq: int = 25,
+    overlay_path: Path | None = None,
+    cutout_path: Path | None = None,
+    cutout_xy: tuple[str, str] = ("0", "H-h"),
+    bg_music_config: BgMusicConfig | None = None,
+    render_config: RenderConfig | None = None,
+    bg_music_path: Path | None = None,
+    captions_enabled: bool = True,
+) -> Path:
+    """Single-pass FFmpeg render with NVENC/libx264 fallback, optional cutout/overlay/ASS, loudnorm, limiter, and auto-ducked BG music or ambient fallback."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ren_cfg = render_config or RenderConfig()
+    eff_fps = fps if render_config is None else (fps or ren_cfg.fps)
+
+    ass_filter = ""
+    if captions_enabled and ass_path is not None and ass_path.exists():
+        escaped = _escape_filter_path(ass_path)
+        if _FONTS_DIR.exists():
+            escaped_fonts = _escape_filter_path(_FONTS_DIR)
+            ass_filter = f",ass={escaped}:fontsdir={escaped_fonts}"
+        else:
+            ass_filter = f",ass={escaped}"
+
+    has_cutout = cutout_path is not None and cutout_path.exists()
+    has_overlay = overlay_path is not None and overlay_path.exists()
+    src_has_audio = has_audio_stream(video_path)
+
+    bg_cfg = resolve_bg_music_config(bg_music_config) if bg_music_config is not None else None
+    active_bg: Path | None = bg_music_path
+    if active_bg is None and bg_cfg is not None and bg_cfg.enabled:
+        mood_dir = bg_cfg.presets[bg_cfg.preset].mood_dir if bg_cfg.preset in bg_cfg.presets else bg_cfg.preset
+        active_bg = select_bg_music_track(
+            Path(bg_cfg.track_dir),
+            selection=bg_cfg.selection,
+            preset=mood_dir,
+            track=bg_cfg.track,
+        )
+    has_bg_file = active_bg is not None and active_bg.exists()
+    use_ambient = (
+        bg_cfg is not None
+        and bg_cfg.enabled
+        and not has_bg_file
+        and bg_cfg.ambient_fallback.enabled
+        and bg_cfg.ambient_fallback.type in ("brown", "pink", "white")
+    )
+    has_bg = has_bg_file or use_ambient
+
+    bg_start_ss = 0.0
+    if has_bg_file and bg_cfg is not None and bg_cfg.random_start_offset:
+        try:
+            bg_dur = probe_video(active_bg).duration  # type: ignore[arg-type]
+            if bg_dur > duration + 1.0:
+                bg_start_ss = round(random.uniform(0.0, bg_dur - duration), 3)
+        except (subprocess.CalledProcessError, OSError, json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
+            sys.stderr.write(f"[warn] failed to probe bg track duration for {active_bg}: {exc}\n")
+            bg_start_ss = 0.0
+
+    loudnorm_f = (
+        f"loudnorm=I={ren_cfg.loudnorm_i}:TP={ren_cfg.loudnorm_tp}:LRA={ren_cfg.loudnorm_lra}"
+        if ren_cfg.loudnorm_enabled
+        else "anull"
+    )
+
+    def _run_with_encoder(encoder: str) -> None:
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", f"{start:.3f}",
+            "-i", str(video_path),
+        ]
+        use_fc = has_cutout or has_overlay or has_bg
+        if use_fc:
+            chains = [f"[0:v]{layout_filter},fps={eff_fps}[base]"]
+            cur_label = "[base]"
+            next_input_idx = 1
+
+            if has_cutout:
+                cmd.extend(["-i", str(cutout_path)])
+                cx_expr, cy_expr = cutout_xy
+                out_lbl = "[with_cut]" if has_overlay else ("[pre_ass]" if ass_filter else "[outv]")
+                chains.append(
+                    f"{cur_label}[{next_input_idx}:v]overlay=x={cx_expr}:y={cy_expr}:eof_action=pass:format=auto{out_lbl}"
+                )
+                cur_label = out_lbl
+                next_input_idx += 1
+
+            if has_overlay:
+                cmd.extend(["-c:v", "libvpx-vp9", "-i", str(overlay_path)])
+                out_lbl = "[pre_ass]" if ass_filter else "[outv]"
+                chains.append(
+                    f"{cur_label}[{next_input_idx}:v]overlay=0:0:eof_action=repeat{out_lbl}"
+                )
+                cur_label = out_lbl
+                next_input_idx += 1
+
+            if ass_filter:
+                chains.append(f"{cur_label}{ass_filter.lstrip(',')}[outv]")
+                final_v = "[outv]"
+            else:
+                final_v = cur_label
+
+            audio_map: list[str] = []
+            if has_bg and bg_cfg is not None:
+                bg_idx = next_input_idx
+                fade_out_start = max(0.0, duration - bg_cfg.fade_out_sec)
+                if has_bg_file:
+                    if bg_start_ss > 0.0:
+                        cmd.extend(["-ss", f"{bg_start_ss:.3f}"])
+                    cmd.extend(["-stream_loop", "-1", "-i", str(active_bg)])
+                    bg_steps = [f"[{bg_idx}:a]atrim=0:{duration:.3f}", "asetpts=PTS-STARTPTS"]
+                    if bg_cfg.eq.enabled:
+                        bg_steps.append(f"highpass=f={bg_cfg.eq.highpass_hz}")
+                        bg_steps.append(f"lowpass=f={bg_cfg.eq.lowpass_hz}")
+                    if bg_cfg.normalize_track:
+                        bg_steps.append("loudnorm=I=-18:TP=-2.0:LRA=11")
+                    bg_steps.append(f"volume={bg_cfg.base_volume:.4f}")
+                else:
+                    amb = bg_cfg.ambient_fallback
+                    cmd.extend([
+                        "-f", "lavfi", "-i",
+                        f"anoisesrc=color={amb.type}:sample_rate={ren_cfg.audio_sample_rate}:amplitude={amb.volume:.4f}:duration={duration:.3f}",
+                    ])
+                    bg_steps = [f"[{bg_idx}:a]lowpass=f={amb.lowpass_hz}"]
+                bg_steps.extend([
+                    f"afade=t=in:st=0:d={bg_cfg.fade_in_sec:.3f}",
+                    f"afade=t=out:st={fade_out_start:.3f}:d={bg_cfg.fade_out_sec:.3f}[bg_prep]",
+                ])
+                chains.append(",".join(bg_steps))
+                if src_has_audio:
+                    chains.append(f"[0:a]{loudnorm_f}[main_a]")
+                    if bg_cfg.ducking.enabled:
+                        chains.append("[main_a]asplit=2[main_sc][main_mix]")
+                        chains.append(
+                            f"[bg_prep][main_sc]sidechaincompress=threshold={bg_cfg.ducking.threshold}:ratio={bg_cfg.ducking.ratio}:attack={bg_cfg.ducking.attack_ms}:release={bg_cfg.ducking.release_ms}[bg_ducked]"
+                        )
+                        chains.append("[main_mix][bg_ducked]amix=inputs=2:duration=first:normalize=0[mixed_a]")
+                    else:
+                        chains.append("[main_a][bg_prep]amix=inputs=2:duration=first:normalize=0[mixed_a]")
+                    if ren_cfg.limiter_enabled:
+                        chains.append(f"[mixed_a]alimiter=limit={ren_cfg.limiter_limit:.3f}[outa]")
+                    else:
+                        chains.append("[mixed_a]anull[outa]")
+                    audio_map = ["-map", "[outa]"]
+                else:
+                    audio_map = ["-map", "[bg_prep]"]
+            elif src_has_audio:
+                chains.append(f"[0:a]{loudnorm_f}[outa]")
+                audio_map = ["-map", "[outa]"]
+
+            fc = ";".join(chains)
+            cmd.extend([
+                "-t", f"{duration:.3f}",
+                "-filter_complex", fc,
+                "-map", final_v,
+                *audio_map,
+            ])
+        else:
+            vf = f"{layout_filter},fps={eff_fps}{ass_filter}"
+            cmd.extend([
+                "-t", f"{duration:.3f}",
+                "-vf", vf,
+            ])
+            if src_has_audio and ren_cfg.loudnorm_enabled:
+                cmd.extend(["-af", loudnorm_f])
+
+        cmd.extend(_encoder_args(encoder, cq, ren_cfg))
+        if src_has_audio or has_bg:
+            cmd.extend(["-c:a", "aac", "-ar", str(ren_cfg.audio_sample_rate), "-b:a", ren_cfg.audio_bitrate])
+        cmd.extend([
+            "-movflags", "+faststart",
+            "-map_metadata", "-1", "-map_chapters", "-1",
+            str(output_path),
+        ])
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    preferred = ren_cfg.encoder
+    fallback = ren_cfg.fallback_encoder
+    try:
+        _run_with_encoder(preferred)
+    except subprocess.CalledProcessError as exc:
+        if preferred != fallback and fallback:
+            sys.stderr.write(f"[warn] encoder {preferred} failed, falling back to {fallback}: {exc.stderr[-300:] if exc.stderr else exc}\n")
+            _run_with_encoder(fallback)
+        else:
+            raise
+    return output_path

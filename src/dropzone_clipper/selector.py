@@ -1,0 +1,316 @@
+"""Highlight window selection and cut/word boundary snapping."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .config import DetectionConfig
+from .signals import WordTiming, merge_subwords
+
+
+@dataclass(frozen=True)
+class ClipCandidate:
+    start: float
+    end: float
+    peak: float
+    score: float
+
+
+def _nearest_snap(target: float, anchors: list[float], max_delta: float = 0.8) -> float:
+    best = target
+    best_dist = max_delta
+    for a in anchors:
+        dist = abs(a - target)
+        if dist < best_dist:
+            best = a
+            best_dist = dist
+    return round(best, 3)
+
+
+_FILLER_WORDS = {
+    "uh", "um", "umm", "uhh", "er", "ah", "yeah", "yep", "nah",
+    "like", "bro", "chat", "wait", "so", "well", "okay", "ok", "yo",
+    "hey", "man", "guys", "literally", "actually", "honestly", "right",
+}
+
+
+def _clean_token(word: str) -> str:
+    return word.strip(",.?!;:\"'()-[]")
+
+
+def derive_hook_text(
+    words: list[WordTiming],
+    clip_start: float,
+    clip_end: float,
+    fallback: str = "WAIT FOR IT",
+    peak: float | None = None,
+    audio_bins: list[dict[str, float]] | None = None,
+    detection: DetectionConfig | None = None,
+) -> str:
+    """Derive a punchy 3-5 word uppercase hook banner, filtering stream filler and weighting peak energy."""
+    eff_fallback = detection.hook_fallback if detection is not None else fallback
+    max_chars = int(detection.hook_max_chars) if detection is not None else 28
+    filler_set = ({w.lower() for w in detection.filler_words} if detection is not None else _FILLER_WORDS)
+    words = merge_subwords(words)
+    in_win = [w for w in words if w.end > clip_start and w.start < clip_end and _clean_token(w.word)]
+    if not in_win:
+        return eff_fallback
+
+    db_map: dict[int, float] = {}
+    if audio_bins:
+        for b in audio_bins:
+            db_map[int(b["t"])] = float(b["db"])
+
+    # Split into natural clauses on pauses (>0.6s) or sentence punctuation
+    clauses: list[list[WordTiming]] = []
+    cur: list[WordTiming] = []
+    for w in in_win:
+        if cur and (w.start - cur[-1].end > 0.6 or cur[-1].word.rstrip("\"')").endswith((".", "?", "!"))):
+            clauses.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        clauses.append(cur)
+
+    best_phrase = ""
+    best_score = -1e9
+    target_t = peak if peak is not None else (clip_start + 3.0)
+
+    for clause in clauses:
+        # Strip leading filler tokens
+        trimmed = list(clause)
+        while len(trimmed) > 2 and _clean_token(trimmed[0].word).lower() in filler_set:
+            trimmed.pop(0)
+        if not trimmed:
+            continue
+        span = trimmed[:4]
+        tokens = [_clean_token(w.word) for w in span if _clean_token(w.word)]
+        if not tokens:
+            continue
+        non_filler = sum(1 for t in tokens if t.lower() not in filler_set)
+        if non_filler == 0:
+            continue
+        t_mid = 0.5 * (span[0].start + span[-1].end)
+        avg_prob = sum(w.prob for w in span) / len(span)
+        db_val = db_map.get(int(t_mid), -35.0)
+        # Reward phrases in first 8s or within 4s of peak, high ASR confidence, and loud audio
+        early_bonus = 1.2 if (t_mid - clip_start) <= 8.0 else 0.0
+        peak_bonus = max(0.0, 1.5 - abs(t_mid - target_t) * 0.25)
+        length_bonus = 0.6 if 2 <= len(tokens) <= 4 else 0.0
+        score = early_bonus + peak_bonus + length_bonus + avg_prob * 1.5 + (db_val + 40.0) * 0.05 + non_filler * 0.3
+        candidate_text = ""
+        for tok in tokens:
+            up = tok.upper()
+            nxt = f"{candidate_text} {up}".strip()
+            if len(nxt) <= max_chars:
+                candidate_text = nxt
+            else:
+                break
+        candidate_text = (candidate_text or tokens[0].upper()[:max_chars]).rstrip(",;:.-").strip()
+        if candidate_text and score > best_score:
+            best_score = score
+            best_phrase = candidate_text
+
+    return best_phrase or eff_fallback
+
+
+def select_chat_spike_windows(
+    chat_bins: list[dict[str, float]],
+    duration: float | None = None,
+    clip_len: float = 30.0,
+    pre_roll: float = 20.0,
+    top_k: int = 12,
+    bin_sec: float = 10.0,
+) -> list[ClipCandidate]:
+    """Pick non-overlapping clips from 10s chat-spike bins, starting pre_roll (20s) before each spike."""
+    if not chat_bins:
+        return []
+    ranked = sorted(
+        chat_bins,
+        key=lambda b: (float(b.get("count", 0)), float(b.get("z", 0.0))),
+        reverse=True,
+    )
+    chosen: list[ClipCandidate] = []
+    for b in ranked:
+        count = float(b.get("count", 0))
+        z = float(b.get("z", 0.0))
+        if count <= 0:
+            continue
+        spike_t = float(b["t"])
+        start = max(0.0, spike_t - pre_roll)
+        end = start + clip_len
+        if duration is not None and duration > 0:
+            end = min(duration, end)
+            start = max(0.0, end - clip_len)
+        if end - start < 4.0:
+            continue
+        if any(not (end <= c.start or start >= c.end) for c in chosen):
+            continue
+        chosen.append(ClipCandidate(
+            start=round(start, 3),
+            end=round(end, 3),
+            peak=round(spike_t + bin_sec * 0.5, 2),
+            score=round(z if z > 0 else count, 3),
+        ))
+        if len(chosen) >= top_k:
+            break
+    return sorted(chosen, key=lambda c: c.start)
+
+
+def score_windows(
+    duration: float,
+    scenes: list[float],
+    audio_bins: list[dict[str, float]],
+    words: list[WordTiming],
+    heatmap: list[dict[str, float]] | None = None,
+    chat_bins: list[dict[str, float]] | None = None,
+    chat_bin_sec: float = 10.0,
+    clip_len: float = 30.0,
+    top_k: int | None = None,
+    detection: DetectionConfig | None = None,
+) -> list[ClipCandidate]:
+    """Score timeline windows using configured weights, hook keywords, cooldowns, and padding."""
+    cfg = detection or DetectionConfig()
+    effective_top_k = top_k if top_k is not None else cfg.max_clips
+    min_dur = max(1.0, float(cfg.min_duration_sec))
+    max_dur = max(min_dur, float(cfg.max_duration_sec))
+    pre_pad = max(0.0, float(cfg.pre_padding_sec))
+    post_pad = max(0.0, float(cfg.post_padding_sec))
+    min_gap = max(0.0, float(cfg.min_gap_sec))
+    w_audio = float(cfg.weights.audio_zscore)
+    w_chat = float(cfg.weights.chat_velocity)
+    w_hooks = float(cfg.weights.transcript_hooks)
+
+    if duration <= min_dur:
+        return [ClipCandidate(start=0.0, end=round(duration, 3), peak=round(duration * 0.5, 2), score=1.0)]
+
+    n_sec = max(1, int(duration))
+    scores = np.zeros(n_sec, dtype=np.float32)
+
+    if audio_bins:
+        dbs = np.array([b["db"] for b in audio_bins], dtype=np.float32)
+        med_db = float(np.median(dbs))
+        std_db = float(np.std(dbs)) + 1e-6
+        centroids = np.array([b.get("centroid", 0.0) for b in audio_bins], dtype=np.float32)
+        med_cent = float(np.median(centroids))
+        std_cent = float(np.std(centroids)) + 1e-6
+        for b in audio_bins:
+            idx = min(n_sec - 1, int(b["t"]))
+            z_db = max(0.0, (b["db"] - med_db) / std_db)
+            z_cent = max(0.0, (b.get("centroid", 0.0) - med_cent) / std_cent)
+            scores[idx] += w_audio * z_db + float(cfg.centroid_weight) * min(3.0, z_cent)
+
+    for cut in scenes:
+        idx = min(n_sec - 1, max(0, int(cut)))
+        scores[idx] += float(cfg.scene_weight)
+
+    word_counts = np.zeros(n_sec, dtype=np.int32)
+    for w in words:
+        idx = min(n_sec - 1, max(0, int(w.start)))
+        word_counts[idx] += 1
+    scores += np.minimum(word_counts, 4) * (0.40 * w_hooks)
+
+    merged_words = merge_subwords(words)
+    if cfg.hook_keywords and merged_words:
+        clean_tokens = [_clean_token(w.word).lower() for w in merged_words]
+        parsed_kws = [tuple(k.strip().lower().split()) for k in cfg.hook_keywords if k.strip()]
+        for kw_tokens in parsed_kws:
+            klen = len(kw_tokens)
+            if klen == 0 or klen > len(clean_tokens):
+                continue
+            for i in range(len(clean_tokens) - klen + 1):
+                if tuple(clean_tokens[i : i + klen]) == kw_tokens:
+                    idx = min(n_sec - 1, max(0, int(merged_words[i].start)))
+                    scores[idx] += w_hooks * 4.0
+
+    if heatmap:
+        for h in heatmap:
+            idx = min(n_sec - 1, max(0, int(h["t"])))
+            scores[idx] += float(cfg.heatmap_weight) * float(h["value"])
+
+    if chat_bins:
+        # Distribute 10s chat spike z-score across the bin, shifted slightly back for reaction lag
+        span = max(1, round(chat_bin_sec))
+        for cb in chat_bins:
+            z_val = float(cb.get("z", 0.0))
+            if z_val <= 0.0:
+                continue
+            base_t = max(0, int(float(cb["t"]) - float(cfg.chat_reaction_lag_sec)))
+            boost = w_chat * min(4.0, z_val)
+            for offset_s in range(span):
+                idx = min(n_sec - 1, base_t + offset_s)
+                scores[idx] += boost
+
+    # Smooth local 3s spikes, then score full candidate windows (0.65 * mean + 0.35 * peak)
+    kernel = np.array([0.25, 0.5, 0.25], dtype=np.float32)
+    smoothed = np.convolve(scores, kernel, mode="same")
+
+    target_len = max(min_dur, min(max_dur, float(clip_len)))
+    win_sec = max(1, min(n_sec, round(target_len)))
+    n_starts = max(1, n_sec - win_sec + 1)
+    # Position weights: reward hook (0-20%) and payoff climax (50-85%), penalize cutoff peaks (92-100%)
+    pos_norm = np.linspace(0.0, 1.0, win_sec, dtype=np.float32)
+    pos_weights = np.ones(win_sec, dtype=np.float32)
+    pos_weights[(pos_norm >= 0.0) & (pos_norm <= 0.20)] = 1.05
+    pos_weights[(pos_norm >= 0.50) & (pos_norm <= 0.85)] = 1.15
+    pos_weights[pos_norm >= 0.92] = 0.70
+
+    win_scores = np.zeros(n_starts, dtype=np.float32)
+    for s in range(n_starts):
+        w_slice = smoothed[s : s + win_sec]
+        weighted_slice = w_slice * pos_weights[: len(w_slice)]
+        win_scores[s] = 0.65 * float(np.mean(weighted_slice)) + 0.35 * float(np.max(weighted_slice))
+
+    ranked_starts = np.argsort(-win_scores)
+    start_anchors = set(scenes)
+    end_anchors = set(scenes)
+    for idx_w, w in enumerate(merged_words):
+        prev_w = merged_words[idx_w - 1] if idx_w > 0 else None
+        next_w = merged_words[idx_w + 1] if idx_w + 1 < len(merged_words) else None
+        if prev_w is None or (w.start - prev_w.end) >= 0.30 or prev_w.word.rstrip("\"')").endswith((".", "?", "!")):
+            start_anchors.add(w.start)
+        if next_w is None or (next_w.start - w.end) >= 0.30 or w.word.rstrip("\"')").endswith((".", "?", "!")):
+            end_anchors.add(w.end)
+    sorted_starts = sorted(start_anchors)
+    sorted_ends = sorted(end_anchors)
+    chosen: list[ClipCandidate] = []
+    for s_idx in ranked_starts:
+        w_slice = smoothed[s_idx : s_idx + win_sec]
+        peak_offset = int(np.argmax(w_slice))
+        peak = float(s_idx + peak_offset) + 0.5
+        raw_start = max(0.0, float(s_idx) - pre_pad)
+        raw_end = min(duration, float(s_idx) + win_sec + post_pad)
+        if (raw_end - raw_start) > max_dur:
+            raw_end = min(duration, raw_start + max_dur)
+        if (raw_end - raw_start) < min_dur and duration >= min_dur:
+            raw_end = min(duration, raw_start + min_dur)
+            raw_start = max(0.0, raw_end - min_dur)
+
+        if cfg.snap_to_sentence:
+            snap_d = float(cfg.snap_max_delta_sec)
+            start = _nearest_snap(raw_start, sorted_starts, max_delta=snap_d)
+            end = min(duration, max(start + 4.0, _nearest_snap(raw_end, sorted_ends, max_delta=snap_d)))
+        else:
+            start = round(raw_start, 3)
+            end = round(raw_end, 3)
+
+        if (end - start) > max_dur:
+            end = round(start + max_dur, 3)
+        if (end - start) < min_dur and duration >= min_dur:
+            end = round(min(duration, start + min_dur), 3)
+            start = round(max(0.0, end - min_dur), 3)
+
+        if any(not (end + min_gap <= c.start or start >= c.end + min_gap) for c in chosen):
+            continue
+        chosen.append(ClipCandidate(
+            start=round(start, 3),
+            end=round(end, 3),
+            peak=round(peak, 2),
+            score=round(float(win_scores[s_idx]), 3),
+        ))
+        if len(chosen) >= effective_top_k:
+            break
+
+    return sorted(chosen, key=lambda c: c.start)

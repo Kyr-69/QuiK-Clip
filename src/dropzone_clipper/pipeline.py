@@ -1,0 +1,893 @@
+"""Decoupled, stdout-clean clipping pipeline returning structured dicts."""
+
+from __future__ import annotations
+
+import gc
+import json
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .config import Config, apply_overrides, resolve_bg_music_config
+from .reframe import (
+    build_blur_stack_filter,
+    build_dual_cam_filter,
+    build_split_stack_filter,
+    detect_dual_cam_regions,
+    detect_facecam_regions,
+    plan_track_sendcmd,
+    render_greenscreen_cutout,
+)
+from .render import (
+    lookup_music_credit,
+    render_clip_nvenc,
+    render_hyperframes_overlay,
+    select_bg_music_track,
+    write_ass_captions,
+    write_clip_metadata,
+)
+from .selector import derive_hook_text, score_windows, select_chat_spike_windows
+from .signals import (
+    WordTiming,
+    compute_chat_bins,
+    download_video_section,
+    find_chat_file,
+    has_audio_stream,
+    ingest_audio_and_chat,
+    load_chat_offsets,
+    load_or_extract_signals,
+    load_yt_heatmap,
+    probe_video,
+    transcribe_audio,
+)
+
+
+def log_err(msg: str) -> None:
+    """Write diagnostic logs to stderr only so stdio MCP remains uncorrupted."""
+    sys.stderr.write(f"{msg.rstrip()}\n")
+    sys.stderr.flush()
+
+
+def is_url(source: str) -> bool:
+    return "://" in source
+
+
+def validate_source(source: str, require_absolute_local: bool = False) -> tuple[bool, str]:
+    """Validate http/https URL or local file path."""
+    s = (source or "").strip()
+    if not s:
+        return False, "Source cannot be empty"
+    if is_url(s):
+        parsed = urlparse(s)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False, f"Unsupported URL scheme or host: {s}"
+        return True, ""
+    p = Path(s)
+    if require_absolute_local and not p.is_absolute():
+        return False, f"Local source path must be absolute: {s}"
+    if not p.exists():
+        return False, f"Source not found: {s}"
+    return True, ""
+
+
+def check_environment(config: Config | None = None) -> dict[str, Any]:
+    """Verify GPU, FFmpeg, and installed CLI dependencies without writing to stdout."""
+    cfg = config or Config()
+    try:
+        import ctranslate2
+        import scenedetect
+        import torch
+        import ultralytics
+
+        cuda_avail = bool(torch.cuda.is_available())
+        gpu_name = torch.cuda.get_device_name(0) if cuda_avail else None
+        tools: dict[str, Any] = {}
+        for name, cmd in [
+            ("auto_editor", ["auto-editor", "--version"]),
+            ("yt_dlp", ["yt-dlp", "--version"]),
+            ("ffmpeg", ["ffmpeg", "-version"]),
+        ]:
+            res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            tools[name] = {
+                "ok": res.returncode == 0,
+                "version": (res.stdout.splitlines()[0].strip() if res.stdout else ""),
+            }
+        hf_bin = cfg.root_dir / "hyperframes" / "node_modules" / ".bin" / "hyperframes"
+        if hf_bin.exists():
+            res = subprocess.run([str(hf_bin), "--version"], check=False, capture_output=True, text=True)
+            tools["hyperframes"] = {"ok": res.returncode == 0, "version": res.stdout.strip()}
+
+        all_ok = all(t["ok"] for t in tools.values())
+        return {
+            "ok": all_ok,
+            "torch": torch.__version__,
+            "cuda": cuda_avail,
+            "gpu": gpu_name,
+            "ctranslate2_cuda_devices": ctranslate2.get_cuda_device_count(),
+            "scenedetect": scenedetect.__version__,
+            "ultralytics": ultralytics.__version__,
+            "tools": tools,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+
+def _cleanup_paths(paths: list[Path | None]) -> None:
+    for p in paths:
+        if p is not None and p.exists() and p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def detect_highlights(
+    source: str,
+    config: Config,
+    work_dir: Path | None = None,
+    whisper_model: str | None = None,
+    no_asr: bool = False,
+    chat_path: str = "",
+    chat_only: bool = False,
+    chat_bin: float | None = None,
+    pre_roll: float | None = None,
+    clip_len: float | None = None,
+    trim_idle: bool = False,
+    require_absolute_local: bool = False,
+) -> dict[str, Any]:
+    """Analyze VOD/video signals and return ranked highlight candidates without rendering."""
+    ok, err = validate_source(source, require_absolute_local=require_absolute_local)
+    if not ok:
+        return {"error": err}
+
+    wdir = (work_dir or config.resolve_path(config.paths.work_dir)).resolve()
+    wdir.mkdir(parents=True, exist_ok=True)
+    eff_chat_bin = config.detection.chat_bin_sec if chat_bin is None else chat_bin
+    eff_pre_roll = config.detection.chat_pre_roll_sec if pre_roll is None else pre_roll
+    eff_asr = config.asr if whisper_model is None else replace(config.asr, model=whisper_model)
+    target_len = clip_len if clip_len is not None else min(
+        config.detection.max_duration_sec,
+        max(config.detection.min_duration_sec, config.detection.clip_len_sec),
+    )
+
+    try:
+        if trim_idle and chat_only:
+            return {"error": "chat_only cannot be combined with trim_idle"}
+
+        url_mode = is_url(source)
+        temp_files: list[Path | None] = []
+        if url_mode:
+            ingested = ingest_audio_and_chat(source, wdir / "ingest")
+            analysis_src = Path(ingested["audio_path"])
+            info_json = ingested.get("info_json")
+            resolved_chat = Path(chat_path) if chat_path else ingested.get("chat_path")
+            temp_files.append(analysis_src)
+        else:
+            analysis_src = Path(source)
+            if trim_idle:
+                trimmed = wdir / f"{analysis_src.stem}_active.mp4"
+                subprocess.run(
+                    [
+                        "auto-editor", str(analysis_src),
+                        "--edit", "motion:threshold=2%",
+                        "--margin", "0.4sec",
+                        "-o", str(trimmed),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                analysis_src = trimmed
+                info_json = None
+                resolved_chat = None
+                temp_files.append(trimmed)
+            else:
+                info_json = analysis_src.with_suffix(".info.json")
+                resolved_chat = find_chat_file(analysis_src, chat_path)
+
+        heatmap = (
+            []
+            if trim_idle or info_json is None
+            else load_yt_heatmap(Path(info_json), lag_shift_sec=config.detection.heatmap_lag_shift_sec)
+        )
+        chat_bins: list[dict[str, float]] = []
+        meta_probe = None
+        if resolved_chat is not None and Path(resolved_chat).exists():
+            chat_offsets = load_chat_offsets(Path(resolved_chat))
+            meta_probe = probe_video(analysis_src)
+            chat_bins = compute_chat_bins(chat_offsets, duration=meta_probe.duration, bin_sec=eff_chat_bin)
+            log_err(f"[info] loaded {len(chat_offsets)} chat messages from {Path(resolved_chat).name}")
+
+        if chat_only:
+            if not chat_bins or meta_probe is None:
+                return {"error": "chat_only requires a chat JSON file"}
+            meta = meta_probe
+            candidates = select_chat_spike_windows(
+                chat_bins=chat_bins,
+                duration=meta.duration,
+                clip_len=target_len,
+                pre_roll=eff_pre_roll,
+                top_k=config.detection.max_clips,
+                bin_sec=eff_chat_bin,
+            )
+            scenes: list[float] = []
+            audio_bins: list[dict[str, float]] = []
+            words: list[WordTiming] = []
+        else:
+            meta, scenes, audio_bins, words = load_or_extract_signals(
+                source=analysis_src,
+                work_dir=wdir,
+                whisper_model=eff_asr.model,
+                no_asr=no_asr,
+                asr_config=eff_asr,
+                detection_config=config.detection,
+            )
+            candidates = score_windows(
+                duration=meta.duration,
+                scenes=scenes,
+                audio_bins=audio_bins,
+                words=words,
+                heatmap=heatmap,
+                chat_bins=chat_bins,
+                chat_bin_sec=eff_chat_bin,
+                clip_len=target_len,
+                top_k=config.detection.max_clips,
+                detection=config.detection,
+            )
+
+        if config.queue.cleanup_temp and url_mode:
+            _cleanup_paths(temp_files)
+
+        return {
+            "ok": True,
+            "source": source,
+            "duration": meta.duration,
+            "is_url": url_mode,
+            "candidates": [
+                {"start": c.start, "end": c.end, "peak": c.peak, "score": c.score}
+                for c in candidates
+            ],
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+
+def _render_one_clip(
+    video_path: Path,
+    clip_start: float,
+    clip_end: float,
+    out_mp4: Path,
+    work_dir: Path,
+    config: Config,
+    mode: str | None = None,
+    hook: str = "",
+    bg_music: bool | None = None,
+    cam_box_tuple: tuple[int, int, int, int] | None = None,
+    words: list[WordTiming] | None = None,
+    scenes: list[float] | None = None,
+    audio_bins: list[dict[str, float]] | None = None,
+    score: float = 0.0,
+    peak: float | None = None,
+    overlay: str | None = None,
+    handle: str | None = None,
+    yolo_det: Any = None,
+    yolo_seg: Any = None,
+    model_path: Path | None = None,
+    seg_model_path: Path | None = None,
+    fps_override: int | None = None,
+    clip_index: int = 0,
+) -> dict[str, Any]:
+    meta = probe_video(video_path)
+    dur = max(0.5, round(clip_end - clip_start, 3))
+    fps = fps_override or config.render.fps
+    eff_mode = mode if mode is not None else config.reframe.default_mode
+    eff_overlay = overlay if overlay is not None else config.reframe.overlay
+    eff_handle = handle if handle is not None else config.reframe.handle
+    clip_words = words or []
+    clip_scenes = scenes or []
+    m_path = model_path or config.resolve_path(config.reframe.det_model)
+    s_path = seg_model_path or config.resolve_path(config.reframe.seg_model)
+
+    clip_hook = hook or derive_hook_text(
+        clip_words,
+        clip_start,
+        clip_end,
+        peak=peak,
+        audio_bins=audio_bins,
+        detection=config.detection,
+    )
+    temp_paths: list[Path | None] = []
+    overlay_webm: Path | None = None
+    if eff_overlay == "hyperframes":
+        overlay_webm = render_hyperframes_overlay(
+            project_dir=config.root_dir / "hyperframes",
+            output_webm=work_dir / f"{out_mp4.stem}_hf_overlay.webm",
+            hook_text=clip_hook,
+            handle=eff_handle,
+            fps=fps,
+        )
+        temp_paths.append(overlay_webm)
+
+    ass_hook = "" if overlay_webm is not None else clip_hook
+    ass_path: Path | None = None
+    if config.captions.enabled:
+        ass_path = write_ass_captions(
+            words=clip_words,
+            clip_start=clip_start,
+            clip_end=clip_end,
+            ass_path=work_dir / f"{out_mp4.stem}.ass",
+            hook_text=ass_hook,
+            captions_config=config.captions,
+            render_config=config.render,
+        )
+        temp_paths.append(ass_path)
+
+    cutout_mkv: Path | None = None
+    effective_mode = eff_mode
+    active_cam_box: tuple[int, int, int, int] | None = None
+    all_cams: list[tuple[int, int, int, int]] = []
+
+    if eff_mode in ("track", "greenscreen", "split"):
+        detected_primary, all_cams = detect_facecam_regions(
+            video_path=video_path,
+            start=clip_start,
+            duration=dur,
+            src_w=meta.width,
+            src_h=meta.height,
+            model_path=m_path,
+            model=yolo_det,
+        )
+        active_cam_box = cam_box_tuple or detected_primary
+        if active_cam_box is None and effective_mode in ("greenscreen", "split"):
+            log_err(f"[info] {out_mp4.stem}: no stationary facecam detected; falling back to track mode")
+            effective_mode = "track"
+        if cam_box_tuple and cam_box_tuple not in all_cams:
+            all_cams = [cam_box_tuple, *all_cams]
+
+    if effective_mode == "greenscreen" and active_cam_box is not None:
+        sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"
+        temp_paths.append(sendcmd_path)
+        layout_filter = plan_track_sendcmd(
+            video_path=video_path,
+            start=clip_start,
+            duration=dur,
+            src_w=meta.width,
+            src_h=meta.height,
+            scenes=clip_scenes,
+            model_path=m_path,
+            sendcmd_path=sendcmd_path,
+            sample_fps=config.reframe.track_sample_fps,
+            output_fps=fps,
+            exclude_boxes=all_cams,
+            primary_cam_box=active_cam_box,
+            out_w=config.render.width,
+            out_h=config.render.height,
+            shift_thresh=config.reframe.shift_thresh,
+            min_hold_sec=config.reframe.min_hold_sec,
+            model=yolo_det,
+        )
+        cutout_mkv = work_dir / f"{out_mp4.stem}_cutout.mkv"
+        temp_paths.append(cutout_mkv)
+        render_greenscreen_cutout(
+            video_path=video_path,
+            start=clip_start,
+            duration=dur,
+            cam_box=active_cam_box,
+            seg_model_path=s_path,
+            output_mkv=cutout_mkv,
+            fps=fps,
+            target_height=config.reframe.cutout_target_height,
+            batch_size=config.reframe.cutout_batch_size,
+            seg_model=yolo_seg,
+        )
+    elif effective_mode == "track":
+        sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"
+        temp_paths.append(sendcmd_path)
+        layout_filter = plan_track_sendcmd(
+            video_path=video_path,
+            start=clip_start,
+            duration=dur,
+            src_w=meta.width,
+            src_h=meta.height,
+            scenes=clip_scenes,
+            model_path=m_path,
+            sendcmd_path=sendcmd_path,
+            sample_fps=config.reframe.track_sample_fps,
+            output_fps=fps,
+            exclude_boxes=all_cams,
+            out_w=config.render.width,
+            out_h=config.render.height,
+            shift_thresh=config.reframe.shift_thresh,
+            min_hold_sec=config.reframe.min_hold_sec,
+            model=yolo_det,
+        )
+    elif effective_mode == "split" and active_cam_box is not None:
+        sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"
+        temp_paths.append(sendcmd_path)
+        split_cam_h = round(config.render.height * 0.35) & ~1
+        split_game_h = config.render.height - split_cam_h
+        game_track = plan_track_sendcmd(
+            video_path=video_path,
+            start=clip_start,
+            duration=dur,
+            src_w=meta.width,
+            src_h=meta.height,
+            scenes=clip_scenes,
+            model_path=m_path,
+            sendcmd_path=sendcmd_path,
+            sample_fps=config.reframe.track_sample_fps,
+            output_fps=fps,
+            exclude_boxes=all_cams,
+            out_w=config.render.width,
+            out_h=split_game_h,
+            shift_thresh=config.reframe.shift_thresh,
+            min_hold_sec=config.reframe.min_hold_sec,
+            model=yolo_det,
+        )
+        layout_filter = build_split_stack_filter(
+            active_cam_box,
+            game_track_filter=game_track,
+            width=config.render.width,
+            height=config.render.height,
+        )
+    elif effective_mode == "dual":
+        top_box, bot_box = detect_dual_cam_regions(
+            video_path=video_path,
+            start=clip_start,
+            duration=dur,
+            src_w=meta.width,
+            src_h=meta.height,
+        )
+        layout_filter = build_dual_cam_filter(
+            top_box,
+            bot_box,
+            width=config.render.width,
+            height=config.render.height,
+        )
+    else:
+        layout_filter = build_blur_stack_filter(
+            width=config.render.width,
+            height=config.render.height,
+            blur_radius=config.reframe.blur_radius,
+            blur_brightness=config.reframe.blur_brightness,
+        )
+
+    use_bg = config.bg_music.enabled if bg_music is None else bool(bg_music)
+    resolved_bg = resolve_bg_music_config(config.bg_music)
+    bg_track: Path | None = None
+    music_credit: str | None = None
+    if use_bg:
+        track_dir = config.resolve_path(resolved_bg.track_dir)
+        mood_dir = (
+            resolved_bg.presets[resolved_bg.preset].mood_dir
+            if resolved_bg.preset in resolved_bg.presets
+            else resolved_bg.preset
+        )
+        bg_track = select_bg_music_track(
+            track_dir,
+            selection=resolved_bg.selection,
+            preset=mood_dir,
+            track=resolved_bg.track,
+            round_robin_idx=clip_index,
+        )
+        if bg_track is not None and resolved_bg.credit_in_meta:
+            music_credit = lookup_music_credit(bg_track, track_dir)
+
+    render_clip_nvenc(
+        video_path=video_path,
+        start=clip_start,
+        duration=dur,
+        layout_filter=layout_filter,
+        ass_path=ass_path,
+        output_path=out_mp4,
+        fps=fps,
+        overlay_path=overlay_webm,
+        cutout_path=cutout_mkv,
+        cutout_xy=(config.reframe.cutout_xy[0], config.reframe.cutout_xy[1]),
+        bg_music_config=resolved_bg if use_bg else None,
+        render_config=config.render,
+        bg_music_path=bg_track,
+        captions_enabled=config.captions.enabled,
+    )
+    meta_path = write_clip_metadata(
+        output_path=out_mp4,
+        start=clip_start,
+        end=clip_end,
+        score=score,
+        hook=clip_hook,
+        hashtags=list(config.render.default_hashtags),
+        bg_track=str(bg_track) if bg_track is not None else None,
+        music_credit=music_credit,
+    )
+    if config.queue.cleanup_temp:
+        _cleanup_paths(temp_paths)
+
+    return {
+        "clip": str(out_mp4),
+        "meta": str(meta_path),
+        "start": clip_start,
+        "end": clip_end,
+        "peak": peak,
+        "score": score,
+        "hook": clip_hook,
+        "mode": effective_mode,
+        "cam_box": list(active_cam_box) if active_cam_box else None,
+        "bg_track": str(bg_track) if bg_track is not None else None,
+        "music_credit": music_credit,
+    }
+
+
+def render_segment(
+    source: str,
+    start: float,
+    end: float,
+    config: Config,
+    mode: str | None = None,
+    hook: str = "",
+    bg_music: bool | None = None,
+    output_dir: Path | None = None,
+    work_dir: Path | None = None,
+    require_absolute_local: bool = False,
+    overrides: dict[str, Any] | None = None,
+    no_asr: bool = False,
+) -> dict[str, Any]:
+    """Render a single [start, end] segment from a local video or URL."""
+    ok, err = validate_source(source, require_absolute_local=require_absolute_local)
+    if not ok:
+        return {"error": err}
+    if end <= start:
+        return {"error": f"Invalid segment range: end ({end}) must be greater than start ({start})"}
+
+    cfg = apply_overrides(config, overrides)
+    wdir = (work_dir or cfg.resolve_path(cfg.paths.work_dir)).resolve()
+    odir = (output_dir or cfg.resolve_path(cfg.paths.output_dir)).resolve()
+    wdir.mkdir(parents=True, exist_ok=True)
+    odir.mkdir(parents=True, exist_ok=True)
+
+    downloaded_seg: Path | None = None
+    seg_wav: Path | None = None
+    try:
+        if is_url(source):
+            downloaded_seg = download_video_section(source, start, end, wdir / "sections", stem=f"seg_{int(start)}_{int(end)}")
+            video_path = downloaded_seg
+            rel_start = 0.0
+            rel_end = end - start
+        else:
+            video_path = Path(source)
+            rel_start = start
+            rel_end = end
+
+        seg_words: list[WordTiming] = []
+        if cfg.asr.enabled and not no_asr and has_audio_stream(video_path):
+            seg_dur = max(0.5, rel_end - rel_start)
+            seg_wav = wdir / f"{video_path.stem}_{int(start)}_{int(end)}_seg.wav"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", f"{rel_start:.3f}", "-t", f"{seg_dur:.3f}",
+                    "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                    str(seg_wav),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            raw_words = transcribe_audio(seg_wav, asr_config=cfg.asr)
+            seg_words = [
+                WordTiming(
+                    start=round(w.start + rel_start, 3),
+                    end=round(w.end + rel_start, 3),
+                    word=w.word,
+                    prob=w.prob,
+                )
+                for w in raw_words
+            ]
+
+        out_mp4 = odir / f"{video_path.stem}_{int(start)}_{int(end)}s.mp4"
+        res = _render_one_clip(
+            video_path=video_path,
+            clip_start=rel_start,
+            clip_end=rel_end,
+            out_mp4=out_mp4,
+            work_dir=wdir,
+            config=cfg,
+            mode=mode,
+            hook=hook,
+            bg_music=bg_music,
+            words=seg_words,
+        )
+        res["start"] = start
+        res["end"] = end
+        return {"ok": True, **res}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+    finally:
+        if cfg.queue.cleanup_temp:
+            _cleanup_paths([downloaded_seg, seg_wav])
+
+
+def run_pipeline(
+    source: str,
+    config: Config,
+    mode: str | None = None,
+    max_clips: int | None = None,
+    section: str = "",
+    cam_box: str = "",
+    clip_len: float | None = None,
+    fps: int | None = None,
+    whisper_model: str | None = None,
+    hook: str = "",
+    overlay: str | None = None,
+    handle: str | None = None,
+    no_asr: bool = False,
+    trim_idle: bool = False,
+    chat_path: str = "",
+    chat_only: bool = False,
+    chat_bin: float | None = None,
+    pre_roll: float | None = None,
+    work_dir: Path | None = None,
+    output_dir: Path | None = None,
+    require_absolute_local: bool = False,
+) -> dict[str, Any]:
+    """Run the full highlight detection and vertical clip rendering pipeline."""
+    ok, err = validate_source(source, require_absolute_local=require_absolute_local)
+    if not ok:
+        return {"error": err}
+    if trim_idle and chat_only:
+        return {"error": "chat_only cannot be combined with trim_idle"}
+
+    cfg = config
+    if max_clips is not None:
+        cfg = apply_overrides(cfg, {"detection": {"max_clips": int(max_clips)}})
+
+    eff_mode = mode if mode is not None else cfg.reframe.default_mode
+    eff_overlay = overlay if overlay is not None else cfg.reframe.overlay
+    eff_handle = handle if handle is not None else cfg.reframe.handle
+    eff_chat_bin = cfg.detection.chat_bin_sec if chat_bin is None else chat_bin
+    eff_pre_roll = cfg.detection.chat_pre_roll_sec if pre_roll is None else pre_roll
+    eff_asr = cfg.asr if whisper_model is None else replace(cfg.asr, model=whisper_model)
+
+    wdir = (work_dir or cfg.resolve_path(cfg.paths.work_dir)).resolve()
+    odir = (output_dir or cfg.resolve_path(cfg.paths.output_dir)).resolve()
+    wdir.mkdir(parents=True, exist_ok=True)
+    odir.mkdir(parents=True, exist_ok=True)
+
+    cam_box_tuple: tuple[int, int, int, int] | None = None
+    if cam_box:
+        parts = [int(x) for x in cam_box.split(",")]
+        if len(parts) != 4:
+            return {"error": "cam_box must be 4 integers: x,y,w,h"}
+        cam_box_tuple = (parts[0], parts[1], parts[2], parts[3])
+
+    target_len = clip_len if clip_len is not None else min(
+        cfg.detection.max_duration_sec,
+        max(cfg.detection.min_duration_sec, cfg.detection.clip_len_sec),
+    )
+
+    url_mode = is_url(source)
+    temp_root_files: list[Path | None] = []
+    yolo_det = None
+    yolo_seg = None
+
+    try:
+        if url_mode and not section:
+            ingested = ingest_audio_and_chat(source, wdir / "ingest")
+            analysis_src = Path(ingested["audio_path"])
+            info_json = ingested.get("info_json")
+            resolved_chat = Path(chat_path) if chat_path else ingested.get("chat_path")
+            temp_root_files.append(analysis_src)
+            src_stem = analysis_src.stem
+        elif url_mode and section:
+            from . import cmd_ingest
+
+            local_vid = cmd_ingest(source, cfg.resolve_path(cfg.paths.input_dir), section=section)
+            analysis_src = local_vid
+            info_json = local_vid.with_suffix(".info.json")
+            resolved_chat = find_chat_file(local_vid, chat_path)
+            src_stem = local_vid.stem
+            url_mode = False
+        else:
+            local_vid = Path(source)
+            if trim_idle:
+                trimmed = wdir / f"{local_vid.stem}_active.mp4"
+                subprocess.run(
+                    [
+                        "auto-editor", str(local_vid),
+                        "--edit", "motion:threshold=2%",
+                        "--margin", "0.4sec",
+                        "-o", str(trimmed),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                analysis_src = trimmed
+                info_json = None
+                resolved_chat = None
+                temp_root_files.append(trimmed)
+            else:
+                analysis_src = local_vid
+                info_json = local_vid.with_suffix(".info.json")
+                resolved_chat = find_chat_file(local_vid, chat_path)
+            src_stem = analysis_src.stem
+
+        heatmap = (
+            []
+            if trim_idle or info_json is None
+            else load_yt_heatmap(Path(info_json), lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
+        )
+        chat_bins: list[dict[str, float]] = []
+        meta_probe = None
+        if resolved_chat is not None and Path(resolved_chat).exists():
+            chat_offsets = load_chat_offsets(Path(resolved_chat))
+            meta_probe = probe_video(analysis_src)
+            chat_bins = compute_chat_bins(chat_offsets, duration=meta_probe.duration, bin_sec=eff_chat_bin)
+            log_err(f"[info] loaded {len(chat_offsets)} chat messages from {Path(resolved_chat).name}")
+
+        if chat_only:
+            if not chat_bins or meta_probe is None:
+                return {"error": "chat_only requires a chat JSON file"}
+            meta = meta_probe
+            candidates = select_chat_spike_windows(
+                chat_bins=chat_bins,
+                duration=meta.duration,
+                clip_len=target_len,
+                pre_roll=eff_pre_roll,
+                top_k=cfg.detection.max_clips,
+                bin_sec=eff_chat_bin,
+            )
+            scenes: list[float] = []
+            audio_bins: list[dict[str, float]] = []
+            words: list[WordTiming] = []
+        else:
+            meta, scenes, audio_bins, words = load_or_extract_signals(
+                source=analysis_src,
+                work_dir=wdir,
+                whisper_model=eff_asr.model,
+                no_asr=no_asr,
+                asr_config=eff_asr,
+                detection_config=cfg.detection,
+            )
+            candidates = score_windows(
+                duration=meta.duration,
+                scenes=scenes,
+                audio_bins=audio_bins,
+                words=words,
+                heatmap=heatmap,
+                chat_bins=chat_bins,
+                chat_bin_sec=eff_chat_bin,
+                clip_len=target_len,
+                top_k=cfg.detection.max_clips,
+                detection=cfg.detection,
+            )
+
+        model_path = cfg.resolve_path(cfg.reframe.det_model)
+        seg_model_path = cfg.resolve_path(cfg.reframe.seg_model)
+        if eff_mode in ("track", "greenscreen", "split") and candidates:
+            from ultralytics import YOLO
+
+            yolo_det = YOLO(str(model_path))
+            if eff_mode == "greenscreen":
+                yolo_seg = YOLO(str(seg_model_path))
+
+        manifest: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+
+        for idx, cand in enumerate(candidates, start=1):
+            dur = round(cand.end - cand.start, 3)
+            seg_file: Path | None = None
+            try:
+                if url_mode:
+                    seg_file = download_video_section(
+                        source,
+                        cand.start,
+                        cand.end,
+                        wdir / "sections",
+                        stem=f"{src_stem}_clip{idx}",
+                    )
+                    render_src = seg_file
+                    r_start = 0.0
+                    r_end = dur
+                    clip_words = [
+                        WordTiming(start=round(w.start - cand.start, 3), end=round(w.end - cand.start, 3), word=w.word, prob=w.prob)
+                        for w in words
+                        if w.end > cand.start and w.start < cand.end
+                    ]
+                else:
+                    render_src = analysis_src
+                    r_start = cand.start
+                    r_end = cand.end
+                    clip_words = words
+                    if chat_only and cfg.asr.enabled and not no_asr and has_audio_stream(analysis_src):
+                        seg_wav = wdir / f"{src_stem}_clip{idx}.wav"
+                        temp_root_files.append(seg_wav)
+                        subprocess.run(
+                            [
+                                "ffmpeg", "-y", "-ss", f"{cand.start:.3f}", "-t", f"{dur:.3f}",
+                                "-i", str(analysis_src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                                str(seg_wav),
+                            ],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        raw_seg_words = transcribe_audio(seg_wav, asr_config=eff_asr)
+                        clip_words = [
+                            WordTiming(
+                                start=round(w.start + cand.start, 3),
+                                end=round(w.end + cand.start, 3),
+                                word=w.word,
+                                prob=w.prob,
+                            )
+                            for w in raw_seg_words
+                        ]
+
+                out_mp4 = odir / f"{src_stem}_clip{idx}_{int(dur)}s.mp4"
+                item = _render_one_clip(
+                    video_path=render_src,
+                    clip_start=r_start,
+                    clip_end=r_end,
+                    out_mp4=out_mp4,
+                    work_dir=wdir,
+                    config=cfg,
+                    mode=eff_mode,
+                    hook=hook,
+                    cam_box_tuple=cam_box_tuple,
+                    words=clip_words,
+                    scenes=scenes,
+                    audio_bins=audio_bins,
+                    score=cand.score,
+                    peak=cand.peak,
+                    overlay=eff_overlay,
+                    handle=eff_handle,
+                    yolo_det=yolo_det,
+                    yolo_seg=yolo_seg,
+                    model_path=model_path,
+                    seg_model_path=seg_model_path,
+                    fps_override=fps,
+                    clip_index=idx - 1,
+                )
+                item["start"] = cand.start
+                item["end"] = cand.end
+                manifest.append(item)
+                log_err(f"[ok] {out_mp4} ({cand.start:.2f}s -> {cand.end:.2f}s, score={cand.score})")
+            except Exception as clip_exc:  # noqa: BLE001
+                errors.append({"clip_index": idx, "start": cand.start, "end": cand.end, "error": str(clip_exc)})
+                log_err(f"[error] clip {idx} failed: {clip_exc}")
+            finally:
+                if cfg.queue.cleanup_temp and seg_file is not None:
+                    _cleanup_paths([seg_file])
+
+        manifest_path = wdir / f"{src_stem}_manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        if cfg.queue.cleanup_temp:
+            _cleanup_paths(temp_root_files)
+            if not url_mode:
+                _cleanup_paths([wdir / f"{src_stem}.wav"])
+
+        return {
+            "ok": True,
+            "clips": manifest,
+            "manifest_path": str(manifest_path),
+            "skipped": skipped,
+            "errors": errors,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+    finally:
+        if yolo_det is not None:
+            del yolo_det
+        if yolo_seg is not None:
+            del yolo_seg
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except (ImportError, RuntimeError) as exc:
+            log_err(f"[warn] failed to clear CUDA cache: {exc}")

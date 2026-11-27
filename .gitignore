@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Caches & Node
+.pytest_cache/
+.ruff_cache/
+node_modules/
+.hyperframes/
+
+# Runtime artifacts, models, and local config
+Output/
+work/
+models/
+config.json
+*.db
+*.sqlite*

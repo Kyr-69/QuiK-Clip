@@ -1,0 +1,36 @@
+[project]
+name = "dropzone-clipper"
+version = "0.1.0"
+description = "Local-first & remote MCP server for automated vertical stream clipping with YOLOv11 tracking, karaoke captions, and NVENC"
+authors = [
+    { name = "Kyr-69", email = "kyrontiodianco7@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "auto-editor>=29.3.1",
+    "faster-whisper>=1.2.1",
+    "lap>=0.5.14",
+    "mcp>=2.3.0",
+    "numpy>=2.5.4",
+    "opencv-python>=5.0.0.93",
+    "scenedetect[opencv]>=0.7.3",
+    "scipy>=1.18.1",
+    "ultralytics>=8.4.213",
+    "yt-dlp>=2026.10.26",
+]
+
+[project.scripts]
+dropzone-clipper = "dropzone_clipper:main"
+dropzone-clipper-mcp = "dropzone_clipper.mcp_server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.3,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

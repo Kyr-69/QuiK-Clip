@@ -1,0 +1,21 @@
+{
+  "name": "hyperframes",
+  "version": "1.0.0",
+  "description": "",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "hyperframes preview",
+    "check": "hyperframes check --json",
+    "render": "hyperframes render",
+    "render:overlay": "hyperframes render --format webm --fps 60"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@hyperframes/shader-transitions": "^0.9.52",
+    "gsap": "^3.15.1",
+    "hyperframes": "^0.9.52"
+  }
+}
