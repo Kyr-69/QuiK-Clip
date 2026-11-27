@@ -55,20 +55,26 @@ export function HeroSection() {
       <div className="mx-auto grid max-w-6xl items-center gap-12 px-5 sm:px-8 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)] lg:gap-10">
         {/* Left Creator Copy */}
         <div className="flex flex-col items-start text-left">
-          {/* ShinyText Badge */}
-          <div className="mb-6 inline-flex items-center gap-2.5 rounded-full border border-[#1E1E24] bg-[#121216]/90 px-3.5 py-1.5 backdrop-blur-md">
-            <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#FF0033] opacity-75" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-[#FF0033]" />
+          {/* Top Status Badges */}
+          <div className="mb-6 flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-2.5 rounded-full border border-[#1E1E24] bg-[#121216]/90 px-3.5 py-1.5 backdrop-blur-md">
+              <span className="relative flex h-2 w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#FF0033] opacity-75" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-[#FF0033]" />
+              </span>
+              <ShinyText
+                text="FREE & OPEN-SOURCE · RUNS ON YOUR OWN PC"
+                color="#A1A1AA"
+                shineColor="#F4F4F5"
+                speed={2.8}
+                shineWidth={38}
+                className="font-mono text-[11px] font-medium tracking-[0.14em]"
+              />
+            </div>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 font-mono text-[11px] font-medium tracking-[0.12em] text-amber-300 backdrop-blur-md">
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true" />
+              ACTIVE DEVELOPMENT · EARLY PREVIEW
             </span>
-            <ShinyText
-              text="FREE & OPEN-SOURCE · RUNS ON YOUR OWN PC"
-              color="#A1A1AA"
-              shineColor="#F4F4F5"
-              speed={2.8}
-              shineWidth={38}
-              className="font-mono text-[11px] font-medium tracking-[0.14em]"
-            />
           </div>
 
           {/* SplitText Primary Headline */}

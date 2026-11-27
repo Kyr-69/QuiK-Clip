@@ -118,11 +118,16 @@ export default function App() {
 
       <footer className="border-t border-[#1E1E24] bg-[#0B0B0D] py-10">
         <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-5 text-xs text-[#A1A1AA] sm:flex-row sm:px-8">
-          <div className="flex flex-wrap items-center justify-center gap-2.5 sm:justify-start">
-            <QuiKClipMark />
-            <span className="font-display font-semibold text-[#F4F4F5]">QuiK-Clip</span>
-            <span className="text-[#3F3F4E]">·</span>
-            <span>Free &amp; open-source · Built for Shorts, TikTok &amp; Reels</span>
+          <div className="flex flex-col items-center gap-1.5 text-center sm:items-start sm:text-left">
+            <div className="flex flex-wrap items-center justify-center gap-2.5 sm:justify-start">
+              <QuiKClipMark />
+              <span className="font-display font-semibold text-[#F4F4F5]">QuiK-Clip</span>
+              <span className="text-[#3F3F4E]">·</span>
+              <span>Free &amp; open-source · Built for Shorts, TikTok &amp; Reels</span>
+            </div>
+            <p className="text-[11px] text-[#8E8E99]">
+              Under active development — features and clip templates are evolving.
+            </p>
           </div>
           <a
             href={GITHUB_URL}
