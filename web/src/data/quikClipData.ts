@@ -32,7 +32,7 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Full vertical gameplay fills the screen, your rounded facecam PiP box floats bottom-left with a subtle border and drop shadow, and bold captions sit right where viewers look.',
     cliFlag: '--mode greenscreen',
     accent: '#FF0033',
-    videoSrc: '/clips/greenscreen.mp4',
+    videoSrc: './clips/greenscreen.mp4',
     sampleHook: 'NO WAY HE HIT THAT',
     sampleCaption: ['CLIP', 'THAT', 'NOW!']
   },
@@ -50,7 +50,7 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Steady, natural camera movement that tracks the action and resets cleanly whenever the scene cuts.',
     cliFlag: '--mode track',
     accent: '#9146FF',
-    videoSrc: '/clips/track.mp4',
+    videoSrc: './clips/track.mp4',
     sampleHook: '1V4 FINAL CIRCLE',
     sampleCaption: ['HOLD', 'THE', 'ANGLE']
   },
@@ -68,7 +68,7 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Your facecam fills the top deck so viewers catch every reaction, with the main action framed clearly below.',
     cliFlag: '--mode split',
     accent: '#9146FF',
-    videoSrc: '/clips/split.mp4',
+    videoSrc: './clips/split.mp4',
     sampleHook: 'CHAT LOST IT',
     sampleCaption: ['WAIT', 'FOR', 'IT...']
   },
@@ -86,7 +86,7 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Zero edges cut off—the full horizontal shot stays sharp in the middle with clean room above and below for titles and captions.',
     cliFlag: '--mode blur',
     accent: '#9146FF',
-    videoSrc: '/clips/blur.mp4',
+    videoSrc: './clips/blur.mp4',
     sampleHook: 'FULL HUD CLUTCH',
     sampleCaption: ['LOOK', 'AT', 'MINIMAP']
   },
@@ -104,7 +104,7 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Balanced 50/50 vertical stack with word-by-word captions sitting cleanly across the center line.',
     cliFlag: '--mode dual',
     accent: '#9146FF',
-    videoSrc: '/clips/dual.mp4',
+    videoSrc: './clips/dual.mp4',
     sampleHook: 'HOT TAKE DEBATE',
     sampleCaption: ['WAIT', 'WHAT', 'BRO?!']
   }
