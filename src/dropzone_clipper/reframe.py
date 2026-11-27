@@ -1,8 +1,9 @@
-"""9:16 layout modes: blur-stack, YOLO+ByteTrack sendcmd crop, split-stack, and AI greenscreen cutout."""
+"""9:16 layout modes: blur-stack, YOLO+ByteTrack sendcmd crop, split-stack, and rounded facecam PiP overlay."""
 
 from __future__ import annotations
 
 import gc
+import math
 import subprocess
 from itertools import pairwise
 from pathlib import Path
@@ -15,15 +16,16 @@ import numpy as np
 def build_blur_stack_filter(
     width: int = 1080,
     height: int = 1920,
-    blur_radius: int = 25,
-    blur_brightness: float = -0.12,
+    blur_radius: int = 36,
+    blur_brightness: float = -0.16,
 ) -> str:
-    """16:9 sharp center overlay over darkened, blurred 9:16 background."""
+    """16:9 sharp center overlay with 2px frame over darkened, blurred 9:16 background."""
+    fg_w = max(64, (width - 4) & ~1)
     return (
         "split=2[bg][fg];"
         f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},boxblur={int(blur_radius)}:5,eq=brightness={blur_brightness:.3f}[bg2];"
-        f"[fg]scale={width}:-2[fg2];"
+        f"crop={width}:{height},gblur=sigma={int(blur_radius)},eq=brightness={blur_brightness:.3f}[bg2];"
+        f"[fg]scale={fg_w}:-2:flags=lanczos,pad=iw+4:ih+4:2:2:color=0x1E1E24[fg2];"
         "[bg2][fg2]overlay=(W-w)/2:(H-h)/2,setsar=1"
     )
 
@@ -41,12 +43,12 @@ def build_split_stack_filter(
     if game_track_filter:
         game_chain = f"[game]{game_track_filter}[game2];"
     else:
-        game_chain = f"[game]scale=-2:{game_h},crop={width}:{game_h}[game2];"
+        game_chain = f"[game]scale=-2:{game_h}:flags=lanczos,crop={width}:{game_h}[game2];"
     return (
         "split=2[cam][game];"
-        f"[cam]crop={cw}:{ch}:{cx}:{cy},scale={width}:{cam_h}:force_original_aspect_ratio=increase,crop={width}:{cam_h}:(iw-{width})/2:(ih-{cam_h})*0.20[cam2];"
+        f"[cam]crop={cw}:{ch}:{cx}:{cy},scale={width}:{cam_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{cam_h}:(iw-{width})/2:(ih-{cam_h})/2[cam2];"
         + game_chain
-        + "[cam2][game2]vstack=inputs=2,setsar=1"
+        + f"[cam2][game2]vstack=inputs=2,drawbox=x=0:y={cam_h - 2}:w={width}:h=4:color=0x0B0B0D:t=fill,setsar=1"
     )
 
 
@@ -62,9 +64,9 @@ def build_dual_cam_filter(
     half_h = (height // 2) & ~1
     return (
         "split=2[top][bot];"
-        f"[top]crop={tw}:{th}:{tx}:{ty},scale={width}:{half_h}:force_original_aspect_ratio=increase,crop={width}:{half_h}:(iw-{width})/2:(ih-{half_h})*0.20[top2];"
-        f"[bot]crop={bw}:{bh}:{bx}:{by},scale={width}:{half_h}:force_original_aspect_ratio=increase,crop={width}:{half_h}:(iw-{width})/2:(ih-{half_h})*0.20[bot2];"
-        "[top2][bot2]vstack=inputs=2,setsar=1"
+        f"[top]crop={tw}:{th}:{tx}:{ty},scale={width}:{half_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{half_h}:(iw-{width})/2:(ih-{half_h})*0.20[top2];"
+        f"[bot]crop={bw}:{bh}:{bx}:{by},scale={width}:{half_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{half_h}:(iw-{width})/2:(ih-{half_h})*0.20[bot2];"
+        f"[top2][bot2]vstack=inputs=2,drawbox=x=0:y={half_h - 2}:w={width}:h=4:color=0x0B0B0D:t=fill,setsar=1"
     )
 
 
@@ -213,9 +215,9 @@ def detect_facecam_regions(
         cys_p = 0.5 * (arr[:, 1] + arr[:, 3]) / float(pipe_h)
         if float(np.std(cxs_p)) > 0.045 or float(np.std(cys_p)) > 0.045:
             continue
-        # Middle-edge buckets (ML/MR) must be flush against the frame edge to count as a cam
+        # Middle-edge buckets (ML/MR) must hug the left/right side to count as a cam
         med = np.median(arr[:, :4], axis=0)
-        if bk in ("ML", "MR") and (med[0] / float(pipe_w) > 0.04 and med[2] / float(pipe_w) < 0.96):
+        if bk in ("ML", "MR") and (med[0] / float(pipe_w) > 0.12 and med[2] / float(pipe_w) < 0.88):
             continue
 
         p10 = np.percentile(arr[:, :2], 10, axis=0)
@@ -238,6 +240,28 @@ def detect_facecam_regions(
         ry1 = int(np.clip(round(y1_s - pad_top), 0, src_h - 64)) & ~1
         rx2 = int(np.clip(round(x2_s + pad_x), rx1 + 64, src_w)) & ~1
         ry2 = int(np.clip(round(y2_s + pad_bot), ry1 + 64, src_h)) & ~1
+
+        # Snap padded crop inward to any strong persistent static webcam border so gameplay doesn't bleed in
+        if arr_frames is not None:
+            mean_f = arr_frames.mean(axis=0)
+            px_lo = int(np.clip(round(x1_s / scale_x), 0, pipe_w - 4))
+            px_hi = int(np.clip(round(x2_s / scale_x), px_lo + 4, pipe_w))
+            ty_lo = int(np.clip(round(ry1 / scale_y) - 2, 0, pipe_h - 2))
+            ty_hi = int(np.clip(round(y1_s / scale_y) + 2, ty_lo + 1, pipe_h - 1))
+            if ty_hi > ty_lo:
+                gy_top = np.abs(np.diff(mean_f[ty_lo : ty_hi + 1, px_lo:px_hi, :], axis=0)).mean(axis=(1, 2))
+                if len(gy_top) > 0 and float(gy_top.max()) >= 12.0:
+                    snap_y1 = int(round((ty_lo + int(np.argmax(gy_top)) + 1.5) * scale_y)) & ~1
+                    if ry1 < snap_y1 <= ry2 - 64:
+                        ry1 = snap_y1
+            by_lo = int(np.clip(round(min(med[3], y2_s / scale_y)) - 12, 0, pipe_h - 2))
+            by_hi = int(np.clip(round(ry2 / scale_y) + 2, by_lo + 1, pipe_h - 1))
+            if by_hi > by_lo:
+                gy_bot = np.abs(np.diff(mean_f[by_lo : by_hi + 1, px_lo:px_hi, :], axis=0)).mean(axis=(1, 2))
+                if len(gy_bot) > 0 and float(gy_bot.max()) >= 12.0:
+                    snap_y2 = int(round((by_lo + int(np.argmax(gy_bot)) - 0.5) * scale_y)) & ~1
+                    if ry1 + 64 <= snap_y2 < ry2:
+                        ry2 = snap_y2
         rect = (rx1, ry1, rx2 - rx1, ry2 - ry1)
         bucket_rects[bk] = rect
         all_cam_boxes.append(rect)
@@ -309,7 +333,7 @@ def _box_overlaps_excluded(
     return False
 
 
-def _segment_lock_cuts(
+def _smooth_track_trajectory(
     targets: np.ndarray,
     cut_times: list[float],
     sample_fps: int,
@@ -318,48 +342,86 @@ def _segment_lock_cuts(
     shift_thresh: float = 160.0,
     min_hold_sec: float = 0.75,
 ) -> list[tuple[float, float]]:
-    """Lock crop X to the median per stable segment and hard-cut at scene/subject shifts (zero scrolling)."""
+    """Smooth crop X trajectory within each scene using deadzone hysteresis + critically-damped glide.
+
+    Scene-cut resets are instantaneous (no panning across a cut); within each scene, tiny jitter is
+    ignored inside the hysteresis deadzone and larger movements glide smoothly at sample_fps (15-20 Hz).
+    """
+    del min_hold_sec  # Kept in signature for compatibility with existing callers/config.
     n_in = len(targets)
     if n_in == 0:
         return [(0.0, float(np.clip(0.0, min_x, max_x)))]
 
-    scene_bounds = sorted({0, n_in} | {max(1, min(n_in - 1, round(ct * sample_fps))) for ct in cut_times})
-    min_hold = max(3, round(sample_fps * min_hold_sec))
-    raw_segs: list[tuple[int, int]] = []
+    fps_eff = max(1, int(sample_fps))
+    dt = 1.0 / float(fps_eff)
+    scene_bounds = sorted({0, n_in} | {max(1, min(n_in - 1, round(ct * fps_eff))) for ct in cut_times})
+
+    deadzone = max(24.0, min(56.0, shift_thresh * 0.28))
+    settle_zone = deadzone * 0.35
+    omega = 6.5  # Critically-damped angular frequency (~0.55s ease-in/out, zero overshoot)
+    max_speed = 900.0  # Velocity clamp in source px/sec
+    max_step = max_speed * dt
+    exp_f = math.exp(-omega * dt)
+
+    keyframes: list[tuple[float, float]] = []
+    last_emitted_x: float | None = None
 
     for a, b in pairwise(scene_bounds):
         if b <= a:
             continue
-        seg_start = a
-        init_end = min(b, a + max(1, round(sample_fps * 0.5)))
-        anchor = float(np.median(targets[a:init_end]))
-        streak = 0
-        for i in range(a, b):
-            if abs(float(targets[i]) - anchor) > shift_thresh:
-                streak += 1
-                if streak >= min_hold:
-                    split_i = max(seg_start + 1, i - min_hold + 1)
-                    raw_segs.append((seg_start, split_i))
-                    seg_start = split_i
-                    look_end = min(b, split_i + min_hold)
-                    anchor = float(np.median(targets[split_i:look_end]))
-                    streak = 0
+        seg = np.clip(targets[a:b], min_x, max_x)
+        seg_len = len(seg)
+
+        # Small per-scene rolling median to suppress single-frame YOLO spikes without crossing cuts
+        half_win = max(1, round(fps_eff * 0.10))
+        filtered = np.empty(seg_len, dtype=np.float64)
+        for k in range(seg_len):
+            lo = max(0, k - half_win)
+            hi = min(seg_len, k + half_win + 1)
+            filtered[k] = float(np.median(seg[lo:hi]))
+
+        init_span = min(seg_len, max(1, round(fps_eff * 0.25)))
+        cur_x = float(np.clip(np.median(filtered[:init_span]), min_x, max_x))
+        goal_x = cur_x
+        vel = 0.0
+        tracking = False
+
+        # Instantaneous reset at scene start (including t=0)
+        t0 = a / float(fps_eff)
+        keyframes.append((t0, cur_x))
+        last_emitted_x = cur_x
+
+        for k in range(1, seg_len):
+            tgt = float(filtered[k])
+            if not tracking:
+                if abs(tgt - goal_x) > deadzone:
+                    tracking = True
+                    goal_x = tgt
             else:
-                streak = 0
-        if seg_start < b:
-            raw_segs.append((seg_start, b))
+                goal_x = tgt
+                if abs(tgt - cur_x) <= settle_zone and abs(vel) < 30.0:
+                    tracking = False
 
-    merged: list[tuple[float, float]] = []
-    for s0, s1 in raw_segs:
-        t_sec = s0 / float(sample_fps)
-        med_x = float(np.clip(np.median(targets[s0:s1]), min_x, max_x))
-        if merged and abs(med_x - merged[-1][1]) < 60.0:
-            continue
-        merged.append((t_sec, med_x))
+            err = cur_x - goal_x
+            next_x = goal_x + (err + (vel + omega * err) * dt) * exp_f
+            next_v = (vel - omega * (vel + omega * err) * dt) * exp_f
 
-    if not merged:
-        merged.append((0.0, float(np.clip(np.median(targets), min_x, max_x))))
-    return merged
+            step = next_x - cur_x
+            if abs(step) > max_step:
+                step = math.copysign(max_step, step)
+                next_x = cur_x + step
+                next_v = math.copysign(max_speed, step)
+
+            cur_x = float(np.clip(next_x, min_x, max_x))
+            vel = next_v if min_x < cur_x < max_x else 0.0
+
+            if last_emitted_x is None or abs(cur_x - last_emitted_x) >= 0.5:
+                keyframes.append(((a + k) / float(fps_eff), cur_x))
+                last_emitted_x = cur_x
+
+    if not keyframes:
+        keyframes.append((0.0, float(np.clip(np.median(targets), min_x, max_x))))
+    return keyframes
 
 
 def plan_track_sendcmd(
@@ -399,7 +461,7 @@ def plan_track_sendcmd(
             primary_cam_box = detected_cam
 
     target_w = crop_w_override or round(src_h * out_w / out_h)
-    target_w -= target_w % 2
+    target_w = min(src_w & ~1, target_w - (target_w % 2))
     target_h = crop_h_override or src_h
     max_x = max(0, src_w - target_w)
     center_x = max_x // 2
@@ -555,7 +617,7 @@ def plan_track_sendcmd(
         raw_xs = [clean_center_x]
 
     xs = np.array(raw_xs, dtype=np.float64)
-    segments = _segment_lock_cuts(
+    segments = _smooth_track_trajectory(
         targets=xs,
         cut_times=local_cuts,
         sample_fps=sample_fps,
@@ -577,7 +639,31 @@ def plan_track_sendcmd(
     escaped_sendcmd = sendcmd_path.as_posix()
     for ch in ("\\", ":", "'", ",", ";", "[", "]", "="):
         escaped_sendcmd = escaped_sendcmd.replace(ch, f"\\{ch}")
-    return f"sendcmd=f={escaped_sendcmd},crop@reframe={target_w}:{target_h}:{init_x:.2f}:0,scale={out_w}:{out_h},setsar=1"
+    return f"sendcmd=f={escaped_sendcmd},crop@reframe={target_w}:{target_h}:{init_x:.2f}:0,scale={out_w}:{out_h}:flags=lanczos,setsar=1"
+
+
+def _rounded_rect_sdf(
+    width: int,
+    height: int,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    radius: float,
+) -> np.ndarray:
+    """Analytical signed distance field for an axis-aligned rounded rectangle (negative inside)."""
+    hx = max(1.0, (x1 - x0) * 0.5)
+    hy = max(1.0, (y1 - y0) * 0.5)
+    cx = (x0 + x1) * 0.5
+    cy = (y0 + y1) * 0.5
+    r = float(np.clip(radius, 0.0, min(hx, hy) - 0.5))
+    px = np.arange(width, dtype=np.float32) + 0.5
+    py = np.arange(height, dtype=np.float32) + 0.5
+    qx = np.abs(px[None, :] - cx) - (hx - r)
+    qy = np.abs(py[:, None] - cy) - (hy - r)
+    outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+    inside = np.minimum(np.maximum(qx, qy), 0.0)
+    return outside + inside - r
 
 
 def render_greenscreen_cutout(
@@ -592,16 +678,56 @@ def render_greenscreen_cutout(
     batch_size: int = 32,
     seg_model: Any = None,
 ) -> Path:
-    """Extract streamer from cam_box with YOLOv11-seg, apply EMA alpha smoothing + rim/shadow, write BGRA MKV."""
-    import torch
-    from ultralytics import YOLO
+    """Render a clean rounded-rectangle facecam PiP overlay (crisp border + soft shadow) to BGRA FFV1 MKV."""
+    del seg_model_path, batch_size, seg_model  # Signature kept compatible; static mask needs no YOLO-seg.
 
     cx, cy, cw, ch = cam_box
     scale = target_height / float(max(64, ch))
     out_w = max(64, round(cw * scale) & ~1)
     out_h = max(64, target_height & ~1)
 
-    # Decode cropped ROI at full output FPS
+    # Small even shadow padding around the rounded PiP box (bottom margin clears cutout_xy H-h+6 cleanly)
+    pad_left = 12
+    pad_top = 12
+    pad_right = 18
+    pad_bottom = 26
+    canvas_w = (out_w + pad_left + pad_right) & ~1
+    canvas_h = (out_h + pad_top + pad_bottom) & ~1
+
+    # Precompute static anti-aliased rounded-rectangle mask, 2px crisp border, and soft drop shadow
+    corner_radius = min(22.0, out_w * 0.18, out_h * 0.18)
+    border_width = 2.0
+    border_mix = 0.85
+    border_bgr = np.array([255.0, 250.0, 246.0], dtype=np.float32)
+
+    x0 = float(pad_left) + 0.5
+    y0 = float(pad_top) + 0.5
+    x1 = float(pad_left + out_w) - 0.5
+    y1 = float(pad_top + out_h) - 0.5
+
+    sdf = _rounded_rect_sdf(canvas_w, canvas_h, x0, y0, x1, y1, corner_radius)
+    box_alpha = np.clip(0.5 - sdf, 0.0, 1.0)
+    inner_alpha = np.clip(0.5 - (sdf + border_width), 0.0, 1.0)
+    border_cov = np.clip(box_alpha - inner_alpha, 0.0, 1.0)
+
+    sdf_sh = _rounded_rect_sdf(canvas_w, canvas_h, x0 + 4.0, y0 + 7.0, x1 + 4.0, y1 + 7.0, corner_radius)
+    sh_raw = np.clip(0.5 - sdf_sh, 0.0, 1.0)
+    sh_alpha = cv2.GaussianBlur(sh_raw, (0, 0), sigmaX=7.0, sigmaY=7.0) * 0.58
+    sh_only = np.clip(sh_alpha * (1.0 - box_alpha), 0.0, 1.0)
+
+    total_a = np.clip(box_alpha + sh_only, 0.0, 1.0)
+    alpha_u8 = np.clip(np.round(total_a * 255.0), 0.0, 255.0).astype(np.uint8)
+    inv_a = np.where(total_a > 1e-5, 1.0 / np.maximum(total_a, 1e-5), 0.0).astype(np.float32)
+
+    y_slice = slice(pad_top, pad_top + out_h)
+    x_slice = slice(pad_left, pad_left + out_w)
+    roi_cam_gain = ((box_alpha - border_mix * border_cov) * inv_a)[y_slice, x_slice, None].astype(np.float32)
+    roi_border_add = (
+        ((border_mix * border_cov) * inv_a)[y_slice, x_slice, None].astype(np.float32)
+        * border_bgr[None, None, :]
+    )
+
+    # Decode cropped webcam ROI at full output FPS
     dec_cmd = [
         "ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
         "-i", str(video_path),
@@ -611,7 +737,7 @@ def render_greenscreen_cutout(
     output_mkv.parent.mkdir(parents=True, exist_ok=True)
     enc_cmd = [
         "ffmpeg", "-y", "-v", "error",
-        "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{out_w}x{out_h}", "-r", str(fps),
+        "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{canvas_w}x{canvas_h}", "-r", str(fps),
         "-i", "-",
         "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
         str(output_mkv),
@@ -621,125 +747,20 @@ def render_greenscreen_cutout(
     enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     frame_bytes = out_w * out_h * 3
 
-    owns_seg_model = seg_model is None
-    if owns_seg_model:
-        seg_model = YOLO(str(seg_model_path))
-    imgsz = max(256, min(480, ((max(out_w, out_h) + 31) // 32) * 32))
-    batch_size = max(1, int(batch_size))
-    prev_mask: np.ndarray | None = None
-    hold_count = 0
-    max_hold = max(4, int(fps * 0.35))
-
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    k_rim = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    y_anchor_shift: int | None = None
-
-    def _process_batch(frames_bgr: list[np.ndarray]) -> None:
-        nonlocal prev_mask, hold_count, y_anchor_shift
-        if not frames_bgr:
-            return
-        preds = seg_model.predict(
-            frames_bgr,
-            classes=[0],
-            conf=0.25,
-            imgsz=imgsz,
-            retina_masks=True,
-            verbose=False,
-        )
-        assert enc_proc.stdin is not None
-        for frame, res in zip(frames_bgr, preds):
-            cur_mask: np.ndarray | None = None
-            if res.masks is not None and len(res.masks.data) > 0:
-                m_data = res.masks.data.cpu().numpy()
-                boxes = res.boxes.xyxy.cpu().numpy()
-                confs = res.boxes.conf.cpu().numpy()
-                # Pick primary streamer mask inside ROI (largest * centered)
-                areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-                cxs = 0.5 * (boxes[:, 0] + boxes[:, 2]) / float(out_w)
-                center_w = 1.0 - 0.5 * np.abs(cxs - 0.5)
-                best_i = int(np.argmax(areas * confs * center_w))
-                raw_m = m_data[best_i]
-                if raw_m.shape[0] != out_h or raw_m.shape[1] != out_w:
-                    raw_m = cv2.resize(raw_m, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-                cur_mask = np.clip((raw_m - 0.25) / 0.50, 0.0, 1.0).astype(np.float32)
-
-            if cur_mask is not None and float((cur_mask > 0.4).sum()) > (out_w * out_h * 0.02):
-                support_u8 = ((cur_mask > 0.35).astype(np.uint8) * 255)
-                support_u8 = cv2.morphologyEx(support_u8, cv2.MORPH_CLOSE, k_close)
-                support_u8 = cv2.morphologyEx(support_u8, cv2.MORPH_OPEN, k_erode)
-                cur_f = np.where(support_u8 > 0, cur_mask, 0.0).astype(np.float32)
-                if prev_mask is not None:
-                    smooth_m = 0.62 * cur_f + 0.38 * prev_mask
-                else:
-                    smooth_m = cur_f
-                prev_mask = smooth_m
-                hold_count = 0
-            elif prev_mask is not None and hold_count < max_hold:
-                smooth_m = prev_mask
-                hold_count += 1
-            else:
-                smooth_m = np.zeros((out_h, out_w), dtype=np.float32)
-
-            # Lock vertical shift once from first valid mask so streamer waist sits flush on bottom border
-            if y_anchor_shift is None and float(smooth_m.sum()) > (out_w * out_h * 0.02):
-                ys = np.where(smooth_m > 0.5)[0]
-                if len(ys) > 0:
-                    y_max = int(np.percentile(ys, 99))
-                    y_anchor_shift = max(0, (out_h - 1) - y_max)
-
-            shift_y = y_anchor_shift or 0
-            if shift_y > 0:
-                frame_s = np.zeros_like(frame)
-                frame_s[shift_y:, :] = frame[: out_h - shift_y, :]
-                mask_s = np.zeros_like(smooth_m)
-                mask_s[shift_y:, :] = smooth_m[: out_h - shift_y, :]
-            else:
-                frame_s = frame
-                mask_s = smooth_m
-
-            bin_u8 = (mask_s >= 0.48).astype(np.uint8) * 255
-            core_u8 = cv2.erode(bin_u8, k_erode, iterations=1)
-            core_soft = cv2.GaussianBlur(core_u8.astype(np.float32) / 255.0, (0, 0), sigmaX=1.2, sigmaY=1.2)
-            alpha_fg = np.clip(np.maximum(core_soft, mask_s * 0.80) * (mask_s > 0.12), 0.0, 1.0)
-
-            # Subtle bright rim + drop shadow for separation over busy gameplay
-            rim_u8 = cv2.dilate(bin_u8, k_rim, iterations=1)
-            rim_alpha = cv2.GaussianBlur(rim_u8.astype(np.float32) / 255.0, (0, 0), sigmaX=1.6, sigmaY=1.6)
-            rim_only = np.clip(rim_alpha - alpha_fg, 0.0, 1.0) * 0.55
-
-            # Drop shadow shifted (+6px, +8px)
-            sh_alpha = np.zeros_like(rim_alpha)
-            sh_alpha[8:, 6:] = cv2.GaussianBlur(rim_u8[:-8, :-6].astype(np.float32) / 255.0, (0, 0), sigmaX=5.0, sigmaY=5.0) * 0.50
-            sh_only = np.clip(sh_alpha * (1.0 - np.clip(alpha_fg + rim_only, 0.0, 1.0)), 0.0, 1.0)
-
-            total_a = np.clip(alpha_fg + rim_only + sh_only, 0.0, 1.0)
-            # Composite BGR: foreground person + subtle cool-white rim (R=240,G=248,B=255) + black shadow
-            fg_f = frame_s.astype(np.float32)
-            rim_color = np.array([255.0, 248.0, 240.0], dtype=np.float32)
-            comp_bgr = (
-                fg_f * alpha_fg[:, :, None]
-                + rim_color[None, None, :] * rim_only[:, :, None]
-            ) / np.maximum(total_a[:, :, None], 1e-4)
-            comp_bgr = np.clip(comp_bgr, 0.0, 255.0).astype(np.uint8)
-
-            bgra = np.dstack((comp_bgr, (total_a * 255.0).astype(np.uint8)))
-            enc_proc.stdin.write(bgra.tobytes())
+    bgra = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
+    bgra[:, :, 3] = alpha_u8
 
     try:
         assert dec_proc.stdout is not None
-        batch: list[np.ndarray] = []
+        assert enc_proc.stdin is not None
         while True:
             buf = dec_proc.stdout.read(frame_bytes)
             if len(buf) < frame_bytes:
                 break
-            fr = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
-            batch.append(fr)
-            if len(batch) >= batch_size:
-                _process_batch(batch)
-                batch = []
-        if batch:
-            _process_batch(batch)
+            fr = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3)).astype(np.float32)
+            comp = fr * roi_cam_gain + roi_border_add
+            bgra[y_slice, x_slice, :3] = np.clip(comp, 0.0, 255.0).astype(np.uint8)
+            enc_proc.stdin.write(bgra.tobytes())
     finally:
         if enc_proc.stdin:
             enc_proc.stdin.close()
@@ -747,11 +768,6 @@ def render_greenscreen_cutout(
         enc_rc = enc_proc.wait()
         dec_err = dec_proc.stderr.read().decode("utf-8", errors="replace").strip() if dec_proc.stderr else ""
         enc_err = enc_proc.stderr.read().decode("utf-8", errors="replace").strip() if enc_proc.stderr else ""
-        if owns_seg_model:
-            del seg_model
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
         if dec_rc != 0:
             raise RuntimeError(f"ffmpeg cutout decode failed (exit {dec_rc}): {dec_err}")
         if enc_rc != 0:

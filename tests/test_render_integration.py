@@ -9,7 +9,14 @@ from dropzone_clipper.config import (
     DuckingConfig,
     RenderConfig,
 )
-from dropzone_clipper.reframe import build_blur_stack_filter
+import numpy as np
+
+from dropzone_clipper.reframe import (
+    _smooth_track_trajectory,
+    build_blur_stack_filter,
+    build_dual_cam_filter,
+    build_split_stack_filter,
+)
 from dropzone_clipper.render import (
     lookup_music_credit,
     render_clip_nvenc,
@@ -160,3 +167,88 @@ def test_render_with_empty_music_dir_ambient_fallback_and_custom_captions(tmp_pa
     assert meta.width == 720
     assert meta.height == 1280
     assert has_audio_stream(out_mp4)
+
+
+def test_smooth_track_trajectory_deadzone_pan_and_scene_cut() -> None:
+    fps = 20
+    # Scene 1 (0..2s): tiny jitter around 200 -> should stay locked inside deadzone
+    jitter = 200.0 + np.array([(-1) ** i * 12.0 for i in range(40)], dtype=np.float64)
+    # Still Scene 1 (2..4s): smooth pan to 650
+    pan = np.full(40, 650.0, dtype=np.float64)
+    # Scene 2 (4..5s): hard scene cut at 4.0s to x=100
+    scene2 = np.full(20, 100.0, dtype=np.float64)
+    targets = np.concatenate([jitter, pan, scene2])
+
+    kfs = _smooth_track_trajectory(
+        targets=targets,
+        cut_times=[4.0],
+        sample_fps=fps,
+        min_x=0.0,
+        max_x=800.0,
+    )
+    # Initial keyframe at 0.0 and no jitter keyframes during first 1.5s
+    early = [x for t, x in kfs if t < 1.5]
+    assert len(early) == 1
+    assert abs(early[0] - 200.0) <= 15.0
+
+    # Within-scene pan produces multiple smooth intermediate steps without overshoot
+    pan_kfs = [(t, x) for t, x in kfs if 1.9 <= t < 4.0]
+    assert len(pan_kfs) >= 8
+    xs_pan = [x for _, x in pan_kfs]
+    assert max(xs_pan) <= 651.0
+    assert xs_pan[-1] > 600.0
+    # No single within-scene step exceeds velocity clamp (900px/s / 20Hz = 45px) + tiny eps
+    for (_, x0), (_, x1) in zip(pan_kfs, pan_kfs[1:]):
+        assert abs(x1 - x0) <= 45.5
+
+    # Instantaneous reset at scene cut t=4.0
+    cut_kfs = [x for t, x in kfs if abs(t - 4.0) < 1e-6]
+    assert len(cut_kfs) == 1
+    assert abs(cut_kfs[0] - 100.0) < 1.0
+
+
+def test_template_filters_render_cleanly(tmp_path: Path) -> None:
+    blur_f = build_blur_stack_filter()
+    assert "gblur=sigma=36" in blur_f
+    assert "eq=brightness=-0.160" in blur_f
+    assert "flags=lanczos" in blur_f
+    assert "0x1E1E24" in blur_f
+
+    split_f = build_split_stack_filter((0, 0, 320, 180))
+    assert split_f.count("flags=lanczos") == 2
+    assert "(ih-672)/2" in split_f
+    assert "0x0B0B0D" in split_f
+
+    dual_f = build_dual_cam_filter((0, 0, 640, 720), (640, 0, 640, 720))
+    assert dual_f.count("flags=lanczos") == 2
+    assert "0x0B0B0D" in dual_f
+
+    src_mp4 = tmp_path / "src.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=0.5:size=1280x720:rate=30",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            str(src_mp4),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    ren_cfg = RenderConfig(width=1080, height=1920, fps=30, encoder="libx264", fallback_encoder="libx264")
+    for name, filt in [("split", split_f), ("dual", dual_f)]:
+        out_mp4 = tmp_path / f"{name}.mp4"
+        render_clip_nvenc(
+            video_path=src_mp4,
+            start=0.0,
+            duration=0.4,
+            layout_filter=filt,
+            ass_path=None,
+            output_path=out_mp4,
+            fps=30,
+            render_config=ren_cfg,
+            captions_enabled=False,
+        )
+        meta = probe_video(out_mp4)
+        assert meta.width == 1080
+        assert meta.height == 1920

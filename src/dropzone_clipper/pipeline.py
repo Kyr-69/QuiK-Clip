@@ -409,6 +409,10 @@ def _render_one_clip(
         temp_paths.append(sendcmd_path)
         split_cam_h = round(config.render.height * 0.35) & ~1
         split_game_h = config.render.height - split_cam_h
+        crop_w_override = min(
+            meta.width & ~1,
+            round(meta.height * (config.render.width / float(split_game_h))) & ~1,
+        )
         game_track = plan_track_sendcmd(
             video_path=video_path,
             start=clip_start,
@@ -421,6 +425,7 @@ def _render_one_clip(
             sample_fps=config.reframe.track_sample_fps,
             output_fps=fps,
             exclude_boxes=all_cams,
+            crop_w_override=crop_w_override,
             out_w=config.render.width,
             out_h=split_game_h,
             shift_thresh=config.reframe.shift_thresh,
@@ -769,8 +774,6 @@ def run_pipeline(
             from ultralytics import YOLO
 
             yolo_det = YOLO(str(model_path))
-            if eff_mode == "greenscreen":
-                yolo_seg = YOLO(str(seg_model_path))
 
         manifest: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []

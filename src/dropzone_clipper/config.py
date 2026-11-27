@@ -96,8 +96,8 @@ class ReframeConfig:
     default_mode: str = "greenscreen"
     overlay: str = "none"
     handle: str = "@dropzoneclips"
-    blur_radius: int = 25
-    blur_brightness: float = -0.12
+    blur_radius: int = 36
+    blur_brightness: float = -0.16
     track_sample_fps: int = 20
     shift_thresh: float = 160.0
     min_hold_sec: float = 0.75
@@ -457,8 +457,8 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         default_mode=str(ref_d.get("default_mode", "greenscreen")),
         overlay=str(ref_d.get("overlay", "none")),
         handle=str(ref_d.get("handle", "@dropzoneclips")),
-        blur_radius=int(ref_d.get("blur_radius", 25)),
-        blur_brightness=float(ref_d.get("blur_brightness", -0.12)),
+        blur_radius=int(ref_d.get("blur_radius", 36)),
+        blur_brightness=float(ref_d.get("blur_brightness", -0.16)),
         track_sample_fps=int(ref_d.get("track_sample_fps", 20)),
         shift_thresh=float(ref_d.get("shift_thresh", 160.0)),
         min_hold_sec=float(ref_d.get("min_hold_sec", 0.75)),
