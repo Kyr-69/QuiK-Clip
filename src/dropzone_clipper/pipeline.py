@@ -311,20 +311,6 @@ def _render_one_clip(
         )
         temp_paths.append(overlay_webm)
 
-    ass_hook = "" if overlay_webm is not None else clip_hook
-    ass_path: Path | None = None
-    if config.captions.enabled:
-        ass_path = write_ass_captions(
-            words=clip_words,
-            clip_start=clip_start,
-            clip_end=clip_end,
-            ass_path=work_dir / f"{out_mp4.stem}.ass",
-            hook_text=ass_hook,
-            captions_config=config.captions,
-            render_config=config.render,
-        )
-        temp_paths.append(ass_path)
-
     cutout_mkv: Path | None = None
     effective_mode = eff_mode
     active_cam_box: tuple[int, int, int, int] | None = None
@@ -346,6 +332,21 @@ def _render_one_clip(
             effective_mode = "track"
         if cam_box_tuple and cam_box_tuple not in all_cams:
             all_cams = [cam_box_tuple, *all_cams]
+
+    ass_hook = "" if overlay_webm is not None else clip_hook
+    ass_path: Path | None = None
+    if config.captions.enabled:
+        ass_path = write_ass_captions(
+            words=clip_words,
+            clip_start=clip_start,
+            clip_end=clip_end,
+            ass_path=work_dir / f"{out_mp4.stem}.ass",
+            hook_text=ass_hook,
+            captions_config=config.captions,
+            render_config=config.render,
+            mode=effective_mode,
+        )
+        temp_paths.append(ass_path)
 
     if effective_mode == "greenscreen" and active_cam_box is not None:
         sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"

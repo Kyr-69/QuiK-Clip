@@ -24,10 +24,17 @@ _AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
 def build_ass_header(
     captions: CaptionsConfig | None = None,
     render: RenderConfig | None = None,
+    mode: str | None = None,
 ) -> str:
-    """Build ASS script header from CaptionsConfig and RenderConfig."""
+    """Build ASS script header from CaptionsConfig, RenderConfig, and layout mode."""
     c = captions or CaptionsConfig()
     r = render or RenderConfig()
+    if mode in ("split", "dual"):
+        hook_align = 5
+        hook_margin_v = 0
+    else:
+        hook_align = 8
+        hook_margin_v = c.hook_margin_v
     return (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -37,7 +44,7 @@ def build_ass_header(
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: WordPop,{c.font},{c.font_size},{c.primary_color},{c.secondary_color},{c.outline_color},{c.back_color},-1,0,0,0,100,100,0,0,1,{c.outline},{c.shadow},2,{c.margin_l},{c.margin_r},{c.margin_v},1\n"
-        f"Style: Hook,{c.font},{c.hook_font_size},{c.secondary_color},{c.secondary_color},{c.outline_color},&HB0000000,-1,0,0,0,100,100,0,0,3,8,0,8,70,70,{c.hook_margin_v},1\n\n"
+        f"Style: Hook,{c.font},{c.hook_font_size},&H00FFFFFF,&H00FFFFFF,{c.outline_color},&H90000000,-1,0,0,0,100,100,1,0,1,7,3,{hook_align},70,70,{hook_margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -72,6 +79,26 @@ def _group_caption_chunks(
     return chunks
 
 
+def _wrap_hook_text(text: str, max_line_chars: int = 20) -> str:
+    """Wrap long hook banners onto 2 balanced lines using ASS \\N break."""
+    cleaned = text.replace("{", "").replace("}", "").strip()
+    if len(cleaned) <= max_line_chars or " " not in cleaned:
+        return cleaned
+    words = cleaned.split()
+    if len(words) < 2:
+        return cleaned
+    best_split = 1
+    best_diff = 10**9
+    for i in range(1, len(words)):
+        l1 = " ".join(words[:i])
+        l2 = " ".join(words[i:])
+        diff = abs(len(l1) - len(l2))
+        if diff < best_diff:
+            best_diff = diff
+            best_split = i
+    return f"{' '.join(words[:best_split])}\\N{' '.join(words[best_split:])}"
+
+
 def write_ass_captions(
     words: list[WordTiming],
     clip_start: float,
@@ -80,15 +107,18 @@ def write_ass_captions(
     hook_text: str = "",
     captions_config: CaptionsConfig | None = None,
     render_config: RenderConfig | None = None,
+    mode: str | None = None,
 ) -> Path:
-    """Generate ASS subtitles with pause/punctuation-aware karaoke chunks + optional top hook."""
+    """Generate ASS subtitles with pause/punctuation-aware karaoke chunks + optional animated hook."""
     c = captions_config or CaptionsConfig()
     events: list[str] = []
     clip_dur = max(0.5, clip_end - clip_start)
 
     if hook_text.strip():
+        wrapped_hook = _wrap_hook_text(hook_text.strip())
+        hook_fx = r"{\fad(150,250)\fscx92\fscy92\t(0,160,\fscx100\fscy100)}"
         events.append(
-            f"Dialogue: 1,{_fmt_ass_time(0.0)},{_fmt_ass_time(min(c.hook_duration_sec, clip_dur))},Hook,,0,0,0,,{hook_text.strip()}"
+            f"Dialogue: 1,{_fmt_ass_time(0.0)},{_fmt_ass_time(min(c.hook_duration_sec, clip_dur))},Hook,,0,0,0,,{hook_fx}{wrapped_hook}"
         )
 
     in_window = [w for w in merge_subwords(words) if w.end > clip_start and w.start < clip_end]
@@ -127,7 +157,7 @@ def write_ass_captions(
         )
 
     ass_path.parent.mkdir(parents=True, exist_ok=True)
-    header = build_ass_header(c, render_config)
+    header = build_ass_header(c, render_config, mode=mode)
     ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return ass_path
 

@@ -18,6 +18,7 @@ from dropzone_clipper.reframe import (
     build_split_stack_filter,
 )
 from dropzone_clipper.render import (
+    build_ass_header,
     lookup_music_credit,
     render_clip_nvenc,
     write_ass_captions,
@@ -252,3 +253,44 @@ def test_template_filters_render_cleanly(tmp_path: Path) -> None:
         meta = probe_video(out_mp4)
         assert meta.width == 1080
         assert meta.height == 1920
+
+
+def test_hook_ass_styling_mode_placement_and_animation(tmp_path: Path) -> None:
+    for top_mode in ("greenscreen", "track", "blur"):
+        hdr = build_ass_header(CaptionsConfig(), RenderConfig(), mode=top_mode)
+        assert (
+            "Style: Hook,Fira Sans,62,&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,"
+            "-1,0,0,0,100,100,1,0,1,7,3,8,70,70,120,1"
+        ) in hdr
+
+    for divider_mode in ("split", "dual"):
+        hdr = build_ass_header(CaptionsConfig(), RenderConfig(), mode=divider_mode)
+        assert (
+            "Style: Hook,Fira Sans,62,&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,"
+            "-1,0,0,0,100,100,1,0,1,7,3,5,70,70,0,1"
+        ) in hdr
+
+    ass_long = tmp_path / "hook_long.ass"
+    write_ass_captions(
+        words=[WordTiming(start=0.2, end=0.8, word="hello", prob=0.98)],
+        clip_start=0.0,
+        clip_end=5.0,
+        ass_path=ass_long,
+        hook_text="YOU WANT XBOX OR PLAYSTATION",
+        mode="dual",
+    )
+    long_txt = ass_long.read_text(encoding="utf-8")
+    assert r"{\fad(150,250)\fscx92\fscy92\t(0,160,\fscx100\fscy100)}" in long_txt
+    assert r"YOU WANT XBOX\NOR PLAYSTATION" in long_txt
+
+    ass_short = tmp_path / "hook_short.ass"
+    write_ass_captions(
+        words=[WordTiming(start=0.2, end=0.8, word="hello", prob=0.98)],
+        clip_start=0.0,
+        clip_end=5.0,
+        ass_path=ass_short,
+        hook_text="I'M BACK AGAIN",
+        mode="blur",
+    )
+    short_txt = ass_short.read_text(encoding="utf-8")
+    assert r"{\fad(150,250)\fscx92\fscy92\t(0,160,\fscx100\fscy100)}I'M BACK AGAIN" in short_txt

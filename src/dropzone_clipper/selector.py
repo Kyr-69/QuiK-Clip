@@ -35,9 +35,64 @@ _FILLER_WORDS = {
     "hey", "man", "guys", "literally", "actually", "honestly", "right",
 }
 
+_DANGLING_END_WORDS = {
+    "or", "and", "but", "the", "a", "an", "to", "of", "in", "on", "at",
+    "for", "with", "from", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did", "don't", "didn't", "can't",
+    "won't", "doesn't", "isn't", "aren't", "wasn't", "weren't", "haven't",
+    "hasn't", "wouldn't", "couldn't", "shouldn't", "i", "you", "we", "they",
+    "he", "she", "it", "my", "your", "our", "their", "his", "her", "its",
+    "this", "that", "these", "those", "whole", "very", "really", "just",
+    "like", "so", "if", "when", "because", "as", "into", "about", "than",
+    "then", "not", "no", "also", "still", "gonna", "wanna", "gotta",
+}
+
+_INTERJECTION_WORDS = {
+    "hold", "on", "wait", "bro", "bruh", "chat", "okay", "ok",
+    "yo", "hey", "whoa", "woah", "uh", "um", "umm", "uhh",
+    "yeah", "yep", "nah", "man", "guys", "alright", "bet", "huh",
+}
+
+_TRAILING_ADDRESS_FILLERS = {"bro", "bruh", "chat", "man", "guys", "yo"}
+
 
 def _clean_token(word: str) -> str:
     return word.strip(",.?!;:\"'()-[]")
+
+
+def _resolve_hook_span(
+    trimmed: list[WordTiming],
+    max_chars: int,
+) -> tuple[list[WordTiming], list[str], bool] | None:
+    """Select a clean 2-6 word span fitting max_chars without dangling trailing words."""
+    pairs = [(w, _clean_token(w.word)) for w in trimmed]
+    pairs = [(w, tok) for w, tok in pairs if tok]
+    if len(pairs) < 2:
+        return None
+
+    max_k = min(len(pairs), 6)
+    best_k = 0
+    for k in range(2, max_k + 1):
+        cand_tokens = [tok for _, tok in pairs[:k]]
+        text = " ".join(t.upper() for t in cand_tokens)
+        if len(text) > max_chars:
+            break
+        end_low = cand_tokens[-1].lower()
+        if end_low in _DANGLING_END_WORDS:
+            continue
+        if k > 2 and end_low in _TRAILING_ADDRESS_FILLERS:
+            continue
+        best_k = k
+
+    if best_k < 2:
+        return None
+
+    span_words = [w for w, _ in pairs[:best_k]]
+    span_tokens = [tok for _, tok in pairs[:best_k]]
+    is_complete = best_k == len(pairs) or (
+        best_k == len(pairs) - 1 and pairs[-1][1].lower() in _TRAILING_ADDRESS_FILLERS
+    )
+    return span_words, span_tokens, is_complete
 
 
 def derive_hook_text(
@@ -49,10 +104,14 @@ def derive_hook_text(
     audio_bins: list[dict[str, float]] | None = None,
     detection: DetectionConfig | None = None,
 ) -> str:
-    """Derive a punchy 3-5 word uppercase hook banner, filtering stream filler and weighting peak energy."""
+    """Derive a punchy 2-6 word uppercase hook banner, avoiding fragments and repetitive filler."""
     eff_fallback = detection.hook_fallback if detection is not None else fallback
-    max_chars = int(detection.hook_max_chars) if detection is not None else 28
+    max_chars = int(detection.hook_max_chars) if detection is not None else 34
     filler_set = ({w.lower() for w in detection.filler_words} if detection is not None else _FILLER_WORDS)
+    combined_filler = filler_set | _INTERJECTION_WORDS
+    raw_keywords = detection.hook_keywords if detection is not None else DetectionConfig.hook_keywords
+    parsed_kws = [tuple(k.strip().lower().split()) for k in raw_keywords if k.strip()]
+
     words = merge_subwords(words)
     in_win = [w for w in words if w.end > clip_start and w.start < clip_end and _clean_token(w.word)]
     if not in_win:
@@ -74,42 +133,85 @@ def derive_hook_text(
     if cur:
         clauses.append(cur)
 
+    # Also consider clean sub-clauses after a short leading interjection/comma
+    candidate_clauses: list[list[WordTiming]] = []
+    for clause in clauses:
+        candidate_clauses.append(clause)
+        for idx in range(min(3, len(clause) - 2)):
+            if clause[idx].word.rstrip("\"')").endswith(","):
+                sub = clause[idx + 1 :]
+                if len(sub) >= 2:
+                    candidate_clauses.append(sub)
+
     best_phrase = ""
     best_score = -1e9
+    min_accept_score = 2.0
     target_t = peak if peak is not None else (clip_start + 3.0)
 
-    for clause in clauses:
+    for clause in candidate_clauses:
         # Strip leading filler tokens
         trimmed = list(clause)
         while len(trimmed) > 2 and _clean_token(trimmed[0].word).lower() in filler_set:
             trimmed.pop(0)
-        if not trimmed:
+        if len(trimmed) < 2:
             continue
-        span = trimmed[:4]
-        tokens = [_clean_token(w.word) for w in span if _clean_token(w.word)]
-        if not tokens:
+
+        resolved = _resolve_hook_span(trimmed, max_chars=max_chars)
+        if resolved is None:
             continue
-        non_filler = sum(1 for t in tokens if t.lower() not in filler_set)
-        if non_filler == 0:
+        span, tokens, is_complete = resolved
+        lower_tokens = [t.lower() for t in tokens]
+
+        # Reject repetitive filler phrases (e.g. 'HOLD ON HOLD ON')
+        unique_ratio = len(set(lower_tokens)) / float(len(lower_tokens))
+        if unique_ratio < 0.7:
             continue
+
+        # Reject phrases composed mostly of filler/interjections
+        non_filler = sum(1 for t in lower_tokens if t not in combined_filler)
+        content_tokens = [
+            t for t in lower_tokens
+            if t not in combined_filler and t not in _DANGLING_END_WORDS
+        ]
+        if non_filler == 0 or not content_tokens or (non_filler / float(len(lower_tokens))) < 0.5:
+            continue
+
         t_mid = 0.5 * (span[0].start + span[-1].end)
         avg_prob = sum(w.prob for w in span) / len(span)
         db_val = db_map.get(int(t_mid), -35.0)
-        # Reward phrases in first 8s or within 4s of peak, high ASR confidence, and loud audio
-        early_bonus = 1.2 if (t_mid - clip_start) <= 8.0 else 0.0
-        peak_bonus = max(0.0, 1.5 - abs(t_mid - target_t) * 0.25)
-        length_bonus = 0.6 if 2 <= len(tokens) <= 4 else 0.0
-        score = early_bonus + peak_bonus + length_bonus + avg_prob * 1.5 + (db_val + 40.0) * 0.05 + non_filler * 0.3
-        candidate_text = ""
-        for tok in tokens:
-            up = tok.upper()
-            nxt = f"{candidate_text} {up}".strip()
-            if len(nxt) <= max_chars:
-                candidate_text = nxt
-            else:
+
+        # Check hook keyword matches
+        kw_bonus = 0.0
+        for kw_tokens in parsed_kws:
+            klen = len(kw_tokens)
+            if klen == 0 or klen > len(lower_tokens):
+                continue
+            if any(
+                tuple(lower_tokens[i : i + klen]) == kw_tokens
+                for i in range(len(lower_tokens) - klen + 1)
+            ):
+                kw_bonus = 1.2
                 break
-        candidate_text = (candidate_text or tokens[0].upper()[:max_chars]).rstrip(",;:.-").strip()
-        if candidate_text and score > best_score:
+
+        has_punct = span[-1].word.rstrip("\"')").endswith((".", "?", "!"))
+        complete_bonus = (1.4 if is_complete else -0.4) + (0.4 if has_punct else 0.0)
+        content_density = len(content_tokens) / float(len(lower_tokens))
+        early_bonus = 1.0 if (t_mid - clip_start) <= 8.0 else 0.0
+        peak_bonus = max(0.0, 1.5 - abs(t_mid - target_t) * 0.25)
+        length_bonus = 0.8 if 3 <= len(tokens) <= 5 else (0.6 if len(tokens) == 6 else 0.35)
+
+        score = (
+            early_bonus
+            + peak_bonus
+            + length_bonus
+            + complete_bonus
+            + kw_bonus
+            + content_density * 1.4
+            + avg_prob * 1.5
+            + (db_val + 40.0) * 0.05
+        )
+        candidate_text = " ".join(t.upper() for t in tokens).rstrip(",;:.-").strip()
+        if candidate_text and score >= min_accept_score and score > best_score:
             best_score = score
             best_phrase = candidate_text
 

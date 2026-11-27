@@ -58,7 +58,7 @@
       "right"
     ],
     "hook_fallback": "WAIT FOR IT",
-    "hook_max_chars": 28,
+    "hook_max_chars": 34,
     "snap_to_sentence": true
   },
   "asr": {
@@ -74,7 +74,7 @@
     "enabled": true,
     "font": "Fira Sans",
     "font_size": 74,
-    "hook_font_size": 68,
+    "hook_font_size": 62,
     "primary_color": "&H0000FFFF",
     "secondary_color": "&H00FFFFFF",
     "outline_color": "&H00000000",
@@ -84,7 +84,7 @@
     "margin_l": 80,
     "margin_r": 150,
     "margin_v": 500,
-    "hook_margin_v": 220,
+    "hook_margin_v": 120,
     "max_words": 3,
     "max_gap_sec": 0.6,
     "uppercase": true,

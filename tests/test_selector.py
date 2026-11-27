@@ -1,5 +1,5 @@
 from dropzone_clipper.config import DetectionConfig, WeightsConfig
-from dropzone_clipper.selector import score_windows
+from dropzone_clipper.selector import derive_hook_text, score_windows
 from dropzone_clipper.signals import WordTiming
 
 
@@ -69,3 +69,41 @@ def test_min_gap_sec_enforces_cooldown() -> None:
     assert len(clips) == 2
     gap = clips[1].start - clips[0].end
     assert gap >= 45.0
+
+
+def _make_words(tokens: list[str], start: float = 1.0, step: float = 0.25) -> list[WordTiming]:
+    return [
+        WordTiming(start=start + i * step, end=start + (i + 1) * step - 0.02, word=tok, prob=0.95)
+        for i, tok in enumerate(tokens)
+    ]
+
+
+def test_derive_hook_text_avoids_dangling_fragments() -> None:
+    words = _make_words(["You", "want", "Xbox", "or", "PlayStation", "on", "the", "stream."], start=1.0)
+    hook = derive_hook_text(words, 0.0, 20.0, detection=DetectionConfig())
+    assert hook == "YOU WANT XBOX OR PLAYSTATION"
+    assert hook != "YOU WANT XBOX OR"
+
+    words2 = _make_words(["might", "have", "a", "whole", "movie", "film."], start=1.0)
+    hook2 = derive_hook_text(words2, 0.0, 20.0, detection=DetectionConfig())
+    assert hook2 == "MIGHT HAVE A WHOLE MOVIE FILM"
+    assert hook2 != "MIGHT HAVE A WHOLE"
+
+    words3 = _make_words(["No", "way,", "I", "don't", "have", "enough", "V", "bucks."], start=1.0)
+    hook3 = derive_hook_text(words3, 0.0, 20.0, detection=DetectionConfig())
+    assert hook3 != "NO WAY I DON'T"
+    assert hook3 == "I DON'T HAVE ENOUGH V BUCKS"
+
+
+def test_derive_hook_text_rejects_repetitive_filler_and_short_leftovers() -> None:
+    filler_only = _make_words(["Hold", "on,", "hold", "on,", "hold", "on!"], start=1.0)
+    assert derive_hook_text(filler_only, 0.0, 20.0, detection=DetectionConfig()) == "WAIT FOR IT"
+
+    mixed = _make_words(["Hold", "on,", "hold", "on!"], start=1.0) + _make_words(
+        ["Barack", "Obama", "pulled", "up!"], start=4.0
+    )
+    hook = derive_hook_text(mixed, 0.0, 20.0, detection=DetectionConfig())
+    assert hook == "BARACK OBAMA PULLED UP"
+
+    dangling_short = _make_words(["Crazy", "and", "the"], start=1.0)
+    assert derive_hook_text(dangling_short, 0.0, 20.0, detection=DetectionConfig()) == "WAIT FOR IT"

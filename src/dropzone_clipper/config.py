@@ -54,7 +54,7 @@ class DetectionConfig:
     )
     filler_words: tuple[str, ...] = DEFAULT_FILLER_WORDS
     hook_fallback: str = "WAIT FOR IT"
-    hook_max_chars: int = 28
+    hook_max_chars: int = 34
     snap_to_sentence: bool = True
 
 
@@ -74,7 +74,7 @@ class CaptionsConfig:
     enabled: bool = True
     font: str = "Fira Sans"
     font_size: int = 74
-    hook_font_size: int = 68
+    hook_font_size: int = 62
     primary_color: str = "&H0000FFFF"
     secondary_color: str = "&H00FFFFFF"
     outline_color: str = "&H00000000"
@@ -84,7 +84,7 @@ class CaptionsConfig:
     margin_l: int = 80
     margin_r: int = 150
     margin_v: int = 500
-    hook_margin_v: int = 220
+    hook_margin_v: int = 120
     max_words: int = 3
     max_gap_sec: float = 0.6
     uppercase: bool = True
@@ -409,7 +409,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         hook_keywords=hook_keywords,
         filler_words=filler_words,
         hook_fallback=str(det_d.get("hook_fallback", "WAIT FOR IT")),
-        hook_max_chars=int(det_d.get("hook_max_chars", 28)),
+        hook_max_chars=int(det_d.get("hook_max_chars", 34)),
         snap_to_sentence=bool(det_d.get("snap_to_sentence", True)),
     )
 
@@ -429,7 +429,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         enabled=bool(cap_d.get("enabled", True)),
         font=str(cap_d.get("font", "Fira Sans")),
         font_size=int(cap_d.get("font_size", 74)),
-        hook_font_size=int(cap_d.get("hook_font_size", 68)),
+        hook_font_size=int(cap_d.get("hook_font_size", 62)),
         primary_color=str(cap_d.get("primary_color", "&H0000FFFF")),
         secondary_color=str(cap_d.get("secondary_color", "&H00FFFFFF")),
         outline_color=str(cap_d.get("outline_color", "&H00000000")),
@@ -439,7 +439,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         margin_l=int(cap_d.get("margin_l", 80)),
         margin_r=int(cap_d.get("margin_r", 150)),
         margin_v=int(cap_d.get("margin_v", 500)),
-        hook_margin_v=int(cap_d.get("hook_margin_v", 220)),
+        hook_margin_v=int(cap_d.get("hook_margin_v", 120)),
         max_words=int(cap_d.get("max_words", 3)),
         max_gap_sec=float(cap_d.get("max_gap_sec", 0.6)),
         uppercase=bool(cap_d.get("uppercase", True)),
