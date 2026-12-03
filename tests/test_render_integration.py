@@ -220,6 +220,7 @@ def test_template_filters_render_cleanly(tmp_path: Path) -> None:
     assert split_f.count("flags=lanczos") == 2
     assert "(ih-672)/2" in split_f
     assert "0x0B0B0D" in split_f
+    assert "cas=strength=" in split_f
 
     dual_f = build_dual_cam_filter((0, 0, 640, 720), (640, 0, 640, 720))
     assert dual_f.count("flags=lanczos") == 2

@@ -372,7 +372,8 @@ def _encoder_args(encoder: str, cq: int, render_cfg: RenderConfig | None = None)
             "-c:v", "h264_nvenc", "-preset", r.nvenc_preset, "-tune", r.nvenc_tune,
             "-rc", "vbr", "-cq", str(eff_cq), "-b:v", "0",
             "-maxrate", r.maxrate, "-bufsize", r.bufsize,
-            "-spatial-aq", "1", "-temporal-aq", "1", "-pix_fmt", "yuv420p",
+            "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
+            "-pix_fmt", "yuv420p",
         ]
     return [
         "-c:v", encoder,

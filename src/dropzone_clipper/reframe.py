@@ -48,7 +48,7 @@ def build_split_stack_filter(
         game_chain = f"[game]scale=-2:{game_h}:flags=lanczos,crop={width}:{game_h}[game2];"
     return (
         "split=2[cam][game];"
-        f"[cam]crop={cw}:{ch}:{cx}:{cy},scale={width}:{cam_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{cam_h}:(iw-{width})/2:(ih-{cam_h})/2[cam2];"
+        f"[cam]crop={cw}:{ch}:{cx}:{cy},hqdn3d=1.5:1.5:3:3,scale={width}:{cam_h}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop={width}:{cam_h}:(iw-{width})/2:(ih-{cam_h})/2,cas=strength=0.55[cam2];"
         + game_chain
         + f"[cam2][game2]vstack=inputs=2,drawbox=x=0:y={cam_h - 2}:w={width}:h=4:color=0x0B0B0D:t=fill,setsar=1"
     )
@@ -718,9 +718,10 @@ def render_greenscreen_cutout(
     del seg_model_path, batch_size, seg_model  # Signature kept compatible; static mask needs no YOLO-seg.
 
     cx, cy, cw, ch = cam_box
-    scale = target_height / float(max(64, ch))
+    eff_target_h = min(int(target_height), max(280, round(max(64, ch) * 1.42)))
+    scale = eff_target_h / float(max(64, ch))
     out_w = max(64, round(cw * scale) & ~1)
-    out_h = max(64, target_height & ~1)
+    out_h = max(64, eff_target_h & ~1)
 
     # Generous even shadow padding around the rounded PiP box so wide ambient blur never clips
     pad_left = 20
@@ -803,7 +804,7 @@ def render_greenscreen_cutout(
     dec_cmd = [
         "ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
         "-i", str(video_path),
-        "-vf", f"fps={fps},crop={cw}:{ch}:{cx}:{cy},scale={out_w}:{out_h}:flags=lanczos",
+        "-vf", f"fps={fps},crop={cw}:{ch}:{cx}:{cy},hqdn3d=1.5:1.5:3:3,scale={out_w}:{out_h}:flags=lanczos+accurate_rnd+full_chroma_int,cas=strength=0.50",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
     ]
     output_mkv.parent.mkdir(parents=True, exist_ok=True)
