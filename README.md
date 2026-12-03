@@ -5,15 +5,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Status-Active%20Development-F59E0B?style=for-the-badge" alt="Status: Active Development" />
-  <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.12+" />
-  <img src="https://img.shields.io/badge/FFmpeg-NVENC%20%2F%20x264-007808?style=for-the-badge&logo=ffmpeg&logoColor=white" alt="FFmpeg" />
-  <img src="https://img.shields.io/badge/YOLOv11-ByteTrack%20%2B%20Seg-9146FF?style=for-the-badge" alt="YOLOv11" />
-  <img src="https://img.shields.io/badge/faster--whisper-Karaoke%20.ass-FF0033?style=for-the-badge" alt="faster-whisper" />
-  <img src="https://img.shields.io/badge/MCP-FastMCP%20Server-18181B?style=for-the-badge" alt="MCP Server" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge" alt="License: MIT" /></a>
-  <a href="https://github.com/Kyr-69/QuiK-Clip/stargazers"><img src="https://img.shields.io/github/stars/Kyr-69/QuiK-Clip?style=for-the-badge&logo=github&color=9146FF" alt="GitHub Stars" /></a>
-  <a href="https://ko-fi.com/YOUR_KOFI_USERNAME"><img src="https://img.shields.io/badge/Ko--fi-Support%20QuiK--Clip-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
+  <a href="https://github.com/Kyr-69/QuiK-Clip/releases/latest"><img src="https://img.shields.io/github/v/release/Kyr-69/QuiK-Clip?style=flat-square&color=FF0033&label=Release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Python-3.12%2B-18181B?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
+  <img src="https://img.shields.io/badge/FFmpeg-NVENC%20%2F%20x264-18181B?style=flat-square&logo=ffmpeg&logoColor=007808" alt="FFmpeg" />
+  <img src="https://img.shields.io/badge/YOLOv11-ByteTrack%20%2B%20Seg-18181B?style=flat-square&logoColor=white" alt="YOLOv11" />
+  <img src="https://img.shields.io/badge/MCP-11%20Tools%20%7C%20FastMCP-9146FF?style=flat-square" alt="MCP Server" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181B?style=flat-square" alt="License: MIT" /></a>
+  <a href="https://github.com/Kyr-69/QuiK-Clip/stargazers"><img src="https://img.shields.io/github/stars/Kyr-69/QuiK-Clip?style=flat-square&logo=github&color=18181B" alt="GitHub Stars" /></a>
 </p>
 
 <p align="center">
@@ -21,16 +19,12 @@
   <a href="#5-clip-styles">5 Clip Styles</a> &nbsp;·&nbsp;
   <a href="#quickstart--cli-reference">Quickstart</a> &nbsp;·&nbsp;
   <a href="#mcp-server">MCP Server</a> &nbsp;·&nbsp;
-  <a href="#static-website-web">Website</a> &nbsp;·&nbsp;
-  <a href="#support">Support</a>
+  <a href="#static-website-web">Website</a>
 </p>
 
-> [!NOTE]
-> **QuiK-Clip is under active development.** This is an early preview—clip templates, highlight detection heuristics, and CLI/MCP flags are evolving rapidly. Feedback and PRs are welcome!
+**QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI + universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with YOLOv11 tracking/segmentation, word-synced `.ass` karaoke captions, DMCA-safe ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, CMX 3600 `.edl`, `.kit.zip`), and NVIDIA NVENC (`libx264` fallback).
 
-**QuiK-Clip** (`dropzone_clipper`) is a local-first and remote-capable automated clipping pipeline (CLI + universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with YOLOv11 tracking/segmentation, word-synced `.ass` karaoke captions, DMCA-safe ducked background audio, and NVIDIA NVENC (`libx264` fallback).
-
-> For AI coding agents and cold-start operators, see [AGENTS.md](AGENTS.md) or the MCP resources `dropzone://guide` and `dropzone://config`.
+> For AI coding agents and cold-start operators, see [AGENTS.md](AGENTS.md), [skills/quik-clip/SKILL.md](skills/quik-clip/SKILL.md), or the MCP resources `quikclip://guide` and `quikclip://config`.
 
 ---
 
@@ -297,21 +291,6 @@ npm run build   # Type-check & production build -> web/dist/
 ```
 
 - **Deploy (Vercel / Cloudflare Pages)**: Set **Root Directory** to `web`, **Build Command** to `npm run build`, and **Output Directory** to `dist`.
-
----
-
-## Support
-
-If QuiK-Clip saves you hours of manual editing, consider supporting ongoing development (new clip styles, faster encoding presets, and GPU testing):
-
-<!-- Maintainer note: Replace YOUR_KOFI_USERNAME below (and in the top badge + .github/FUNDING.yml) with your Ko-fi handle. -->
-<p align="center">
-  <a href="https://ko-fi.com/YOUR_KOFI_USERNAME">
-    <img src="assets/kofi-banner.svg" alt="Support QuiK-Clip on Ko-fi" width="840" />
-  </a>
-</p>
-
-> *Maintainer note: replace `YOUR_KOFI_USERNAME` in `README.md` and uncomment `.github/FUNDING.yml` once your Ko-fi handle is live.*
 
 ---
 
