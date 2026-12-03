@@ -6,6 +6,7 @@ import json
 import random
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +16,10 @@ from .config import (
     RenderConfig,
     resolve_bg_music_config,
 )
+from .paths import resolve_catalog_path, resolve_fonts_dir, resolve_hyperframes_bin
 from .signals import WordTiming, has_audio_stream, merge_subwords, probe_video
 
-_FONTS_DIR = Path(__file__).resolve().parents[2] / "assets" / "fonts"
+_FONTS_DIR = resolve_fonts_dir() or (Path(__file__).resolve().parents[2] / "assets" / "fonts")
 _AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
 
 
@@ -171,20 +173,26 @@ def render_hyperframes_overlay(
     quality: str = "looks",
 ) -> Path:
     """Render a transparent VP9 WebM motion overlay via HyperFrames."""
-    hf_bin = project_dir / "node_modules" / ".bin" / "hyperframes"
-    if not hf_bin.exists():
-        raise FileNotFoundError(f"HyperFrames binary not found at {hf_bin}")
+    hf_bin, resolved_dir = resolve_hyperframes_bin(project_dir.parent)
+    if hf_bin is None:
+        local_bin = project_dir / "node_modules" / ".bin" / "hyperframes"
+        if not local_bin.exists():
+            raise FileNotFoundError(f"HyperFrames binary not found at {local_bin}")
+        hf_bin = local_bin
+    eff_dir = resolved_dir or project_dir
+    if not eff_dir.is_dir():
+        raise FileNotFoundError(f"HyperFrames project directory not found at {eff_dir}")
     output_webm.parent.mkdir(parents=True, exist_ok=True)
     variables = json.dumps({"hookText": hook_text or "WAIT FOR IT", "handle": handle})
     cmd = [
-        str(hf_bin), "render", str(project_dir),
+        str(hf_bin), "render", str(eff_dir),
         "--format", "webm",
         "--fps", str(fps),
         "--quality", quality,
         "--variables", variables,
         "--output", str(output_webm),
     ]
-    subprocess.run(cmd, check=True, cwd=str(project_dir))
+    subprocess.run(cmd, check=True, cwd=str(eff_dir), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     return output_webm
 
 
@@ -239,11 +247,11 @@ def select_bg_music_track(
 
 
 def lookup_music_credit(track_path: Path | None, track_dir: Path) -> str | None:
-    """Look up attribution credit for track_path from track_dir/CATALOG.json."""
+    """Look up attribution credit for track_path from track_dir/CATALOG.json or bundled catalog."""
     if track_path is None:
         return None
-    catalog_path = track_dir / "CATALOG.json"
-    if not catalog_path.exists():
+    catalog_path = resolve_catalog_path(track_dir)
+    if catalog_path is None or not catalog_path.exists():
         return None
     try:
         data = json.loads(catalog_path.read_text(encoding="utf-8"))
@@ -331,6 +339,8 @@ def render_clip_nvenc(
     render_config: RenderConfig | None = None,
     bg_music_path: Path | None = None,
     captions_enabled: bool = True,
+    on_process_start: Callable[[subprocess.Popen[str]], None] | None = None,
+    on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
 ) -> Path:
     """Single-pass FFmpeg render with NVENC/libx264 fallback, optional cutout/overlay/ASS, loudnorm, limiter, and auto-ducked BG music or ambient fallback."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -340,8 +350,9 @@ def render_clip_nvenc(
     ass_filter = ""
     if captions_enabled and ass_path is not None and ass_path.exists():
         escaped = _escape_filter_path(ass_path)
-        if _FONTS_DIR.exists():
-            escaped_fonts = _escape_filter_path(_FONTS_DIR)
+        fonts_dir = resolve_fonts_dir() or _FONTS_DIR
+        if fonts_dir and fonts_dir.exists():
+            escaped_fonts = _escape_filter_path(fonts_dir)
             ass_filter = f",ass={escaped}:fontsdir={escaped_fonts}"
         else:
             ass_filter = f",ass={escaped}"
@@ -495,7 +506,16 @@ def render_clip_nvenc(
             "-map_metadata", "-1", "-map_chapters", "-1",
             str(output_path),
         ])
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if on_process_start is not None:
+            on_process_start(proc)
+        try:
+            _, stderr_out = proc.communicate()
+        finally:
+            if on_process_end is not None:
+                on_process_end(proc)
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output="", stderr=stderr_out)
 
     preferred = ren_cfg.encoder
     fallback = ren_cfg.fallback_encoder

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.kyr-69/quik-clip-mcp",
+  "title": "QuiK-Clip",
+  "description": "Local-first & remote MCP server for automated 16:9 to 9:16 gaming and livestream clipping with YOLOv11 tracking, karaoke captions, Publish Kits, and NVENC.",
+  "version": "0.2.0",
+  "websiteUrl": "https://github.com/Kyr-69/QuiK-Clip",
+  "repository": {
+    "url": "https://github.com/Kyr-69/QuiK-Clip",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "quik-clip-mcp",
+      "version": "0.2.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "QUIK_CLIP_HOME",
+          "description": "Optional writable directory for config.json, work/, output/, and jobs SQLite DB.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "QUIK_CLIP_CONFIG",
+          "description": "Optional path to a custom QuiK-Clip config.json file.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

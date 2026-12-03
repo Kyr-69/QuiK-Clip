@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.kyr-69/quik-clip-mcp -->
+
 <p align="center">
   <img src="assets/banner.svg" alt="QuiK-Clip — Automated 16:9 to 9:16 Short-Form Clipper" width="100%" />
 </p>
@@ -71,18 +73,24 @@ Source (MP4 / URL) ──► CLI (__init__.py) or FastMCP + SQLite Queue (mcp_se
 | Path | Responsibility |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Concise cold-start reference for AI coding agents (module map, run/verify commands, hard invariants) |
+| [server.json](server.json) / [.mcp.json](.mcp.json) | Official MCP Registry manifest (`io.github.kyr-69/quik-clip-mcp`) and zero-clone `uvx quik-clip-mcp` config |
+| [skills/quik-clip/SKILL.md](skills/quik-clip/SKILL.md) | Bundled agent skill + Claude Code / Codex plugin marketplace manifests |
+| [Dockerfile](Dockerfile) | Slim self-hosted container running `quik-clip-mcp` over Streamable HTTP with `/health` |
 | [config.example.json](config.example.json) | 10-section config template (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `tiers`, `server`) |
-| [assets/music/CATALOG.json](assets/music/CATALOG.json) | DMCA-safe music pack attribution catalog written to `{stem}.meta.json` |
-| [clip.py](clip.py) | Repo-root CLI wrapper calling `dropzone_clipper:main` (`check`, `ingest`, `run`) |
-| [src/dropzone_clipper/__init__.py](src/dropzone_clipper/__init__.py) | CLI parser, `build_cli_overrides()`, `cmd_ingest()`, `cmd_run()`, `cmd_check()` |
-| [src/dropzone_clipper/config.py](src/dropzone_clipper/config.py) | Frozen `Config` dataclass, JSON loader, `apply_overrides()`, `resolve_bg_music_config()`, `DROPZONE_API_KEYS_JSON` |
-| [src/dropzone_clipper/pipeline.py](src/dropzone_clipper/pipeline.py) | Stdout-clean orchestration (`check_environment`, `detect_highlights`, `render_segment`, `run_pipeline`, `validate_source`) |
+| [assets/music/CATALOG.json](assets/music/CATALOG.json) | DMCA-safe music pack attribution catalog (also bundled in wheel `data/music/`) |
+| [clip.py](clip.py) | Repo-root CLI wrapper calling `dropzone_clipper:main` (`check`, `ingest`, `detect`, `run`, `outputs`, `mcp`) |
+| [src/dropzone_clipper/__init__.py](src/dropzone_clipper/__init__.py) | `quik-clip` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `mcp`, `--json`, `--version`, `--export-kits`, `--fresh`) |
+| [src/dropzone_clipper/paths.py](src/dropzone_clipper/paths.py) | Relocatable `QUIK_CLIP_HOME` / XDG data + model cache + `importlib.resources` bundled fonts/catalog resolver |
+| [src/dropzone_clipper/resume.py](src/dropzone_clipper/resume.py) | `pipeline_stamp.json` stage-artifact resume and `--fresh` cache invalidation |
+| [src/dropzone_clipper/publish_kit.py](src/dropzone_clipper/publish_kit.py) | Cover frame (`.cover.jpg`), post copy (`.post.txt`), and Publish Kit (`.kit.zip`) generator |
+| [src/dropzone_clipper/config.py](src/dropzone_clipper/config.py) | Frozen `Config` dataclass, JSON loader, `apply_overrides()`, `resolve_bg_music_config()`, `QUIK_CLIP_API_KEYS_JSON` / `DROPZONE_API_KEYS_JSON` |
+| [src/dropzone_clipper/pipeline.py](src/dropzone_clipper/pipeline.py) | Stdout-clean orchestration (`check_environment`, `detect_highlights`, `render_segment`, `run_pipeline`, progress/cancel callbacks) |
 | [src/dropzone_clipper/signals.py](src/dropzone_clipper/signals.py) | `ffprobe`, `yt-dlp` ingest & duration probe, 16 kHz WAV extraction, RMS/centroid bins, PySceneDetect, `faster-whisper` ASR, heatmap & chat parsers |
 | [src/dropzone_clipper/selector.py](src/dropzone_clipper/selector.py) | `score_windows()`, `select_chat_spike_windows()`, cut/speech snapping, filler-filtered `derive_hook_text()` |
 | [src/dropzone_clipper/reframe.py](src/dropzone_clipper/reframe.py) | 5 vertical layouts, 20 Hz YOLOv11n + ByteTrack `sendcmd` panning, facecam/dual detection, YOLO-seg cutouts |
-| [src/dropzone_clipper/render.py](src/dropzone_clipper/render.py) | `.ass` karaoke captions, HyperFrames VP9 overlay runner, BG music + `anoisesrc` + EQ/ducking/loudnorm/limiter filtergraph, NVENC/x264, `.meta.json` |
-| [src/dropzone_clipper/queue.py](src/dropzone_clipper/queue.py) | SQLite WAL `JobQueue`, bounded `ThreadPoolExecutor` (max 2 workers), per-user monthly tier quota enforcement |
-| [src/dropzone_clipper/mcp_server.py](src/dropzone_clipper/mcp_server.py) | Universal FastMCP server (`stdio`, `streamable-http`, `sse`), 7 tools, 2 resources, Bearer auth, `/health` & `/downloads/{filename}` |
+| [src/dropzone_clipper/render.py](src/dropzone_clipper/render.py) | `.ass` karaoke captions, HyperFrames VP9 overlay runner, BG music + `anoisesrc` + EQ/ducking/loudnorm/limiter filtergraph, cancellable NVENC/x264, `.meta.json` |
+| [src/dropzone_clipper/queue.py](src/dropzone_clipper/queue.py) | SQLite WAL `JobQueue`, bounded `ThreadPoolExecutor`, stage/ETA/`poll_after_sec`, `cancel_job` subprocess kill, `partial`/`interrupted` recovery, quotas |
+| [src/dropzone_clipper/mcp_server.py](src/dropzone_clipper/mcp_server.py) | Universal FastMCP server (`stdio`, `streamable-http`, `sse`), 11 tools, 4 resources, 3 prompts, Bearer auth, `/health` & `/downloads/{filename}` |
 | [hyperframes/compositions/hook-banner.html](hyperframes/compositions/hook-banner.html) | Animated top hook pill (0–4s) + persistent `@handle` watermark driven by GSAP |
 
 ---
@@ -179,20 +187,42 @@ uv run python clip.py run work/seg_815.mp4 --overlay hyperframes --top 1 --outpu
 
 `dropzone-clipper-mcp` exposes the full pipeline to AI agents over **stdio** (local desktop/CLI clients) and **Streamable HTTP / SSE** (remote/hosted clients).
 
-### Exposed Tools (7) & Resources (2)
+### Exposed Tools (11), Resources (4) & Prompts (3)
 
 | Tool | Access | Description |
 | --- | --- | --- |
-| `check_health()` | Read | Verifies CUDA GPU, PyTorch, FFmpeg, `yt-dlp`, `faster-whisper`, and binary readiness |
+| `get_version()` | Read | Returns installed `quik-clip-mcp` version, install mode (`repo`/`package`), and data/cache roots |
+| `check_health()` | Read | Verifies CUDA GPU, PyTorch, FFmpeg, `yt-dlp`, `faster-whisper`, model cache, and binary readiness |
 | `get_config()` | Read | Returns the active 10-section config dict with `server.api_keys` redacted |
+| `list_styles()` | Read | Lists all 5 vertical layout modes and 6 DMCA-safe background audio presets |
+| `list_recordings(directory?, limit?, since_hours?)` | Read | Scans local OBS/recording folder newest-first (local `stdio` only; disabled for remote HTTP callers) |
 | `detect_highlights(source, overrides?)` | Read | Previews ranked `[start, end]` highlight candidates without rendering |
-| `submit_clip_job(source, user_id?, tier?, mode?, max_clips?, overrides?)` | Write | Enqueues an async multi-clip render job in the SQLite WAL queue with tier quota enforcement |
-| `get_job_status(job_id)` | Read | Polls job progress, rendered MP4 paths, music credits, and `download_url` links |
+| `submit_clip_job(source, ..., export_kits?, fresh?)` | Write | Enqueues an async multi-clip render job in the SQLite WAL queue with tier quota enforcement |
+| `get_job_status(job_id, export_kits?)` | Read | Polls `status`, `stage`, `progress`, `eta_sec`, `poll_after_sec`, rendered clips, and optional Publish Kits |
+| `cancel_job(job_id)` | Write | Safely terminates active FFmpeg/`yt-dlp` subprocesses and keeps already-rendered clips |
 | `list_jobs(user_id?, limit?, tier?)` | Read | Lists recent tenant-scoped jobs and remaining monthly tier quota |
-| `render_segment(source, start, end, ...)` | Write | Synchronously renders one exact `[start, end]` clip with per-call deep config overrides |
+| `render_segment(source, start, end, ..., export_kits?)` | Write | Synchronously renders one exact `[start, end]` clip with optional Publish Kit |
 
-- **Resources**: `dropzone://guide` (cold-start operator guide) and `dropzone://config` (live redacted JSON config).
-- **HTTP Routes**: `GET /health` and `GET /downloads/{filename}` (`.mp4` and `.json` only, Bearer-protected when API keys are configured).
+- **Resources**: `quikclip://guide`, `quikclip://config` (plus `dropzone://guide` and `dropzone://config` aliases).
+- **Prompts**: `clip_gaming_vod`, `clip_chat_spikes`, `batch_clip_folder`.
+- **HTTP Routes**: `GET /health` and `GET /downloads/{filename}` (`.mp4`, `.json`, `.jpg`, `.zip` only, Bearer-protected when API keys are configured).
+
+### Zero-Clone Install (`uvx` / PyPI / Plugin)
+
+```bash
+# Run MCP server directly with uvx (no git clone needed once published)
+uvx quik-clip-mcp
+
+# Or install CLI + MCP globally
+pip install quik-clip-mcp
+quik-clip --version
+quik-clip check --json
+quik-clip run input.mp4 --mode greenscreen --export-kits --json
+quik-clip mcp
+
+# Claude Code
+claude mcp add quik-clip -- uvx quik-clip-mcp
+```
 
 ### Local Clients (`stdio`)
 

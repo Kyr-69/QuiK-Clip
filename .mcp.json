@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "quik-clip": {
+      "command": "uvx",
+      "args": ["quik-clip-mcp"],
+      "startup_timeout_sec": 120
+    }
+  }
+}

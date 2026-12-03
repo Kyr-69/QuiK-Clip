@@ -17,6 +17,7 @@ from scenedetect import SceneManager, open_video
 from scenedetect.detectors import AdaptiveDetector
 
 from .config import AsrConfig, DetectionConfig
+from .resume import load_stamp, record_stage, source_fingerprint, stage_hash, stamp_matches
 
 
 @dataclass(frozen=True)
@@ -382,14 +383,27 @@ def load_or_extract_signals(
     no_asr: bool = False,
     asr_config: AsrConfig | None = None,
     detection_config: DetectionConfig | None = None,
+    force: bool = False,
 ) -> tuple[VideoMeta, list[float], list[dict[str, float]], list[WordTiming]]:
-    """Load cached signals from work_dir if source mtime/size match, else extract and cache."""
+    """Load cached signals from work_dir if source mtime/size and stage stamp match, else extract and cache."""
     stat = source.stat()
     effective_no_asr = no_asr or (asr_config is not None and not asr_config.enabled)
     effective_model = asr_config.model if asr_config is not None else whisper_model
+    min_scene_len = detection_config.min_scene_len if detection_config is not None else 30
+    scene_threshold = detection_config.scene_threshold if detection_config is not None else 3.0
     asr_tag = "noasr" if effective_no_asr else effective_model.replace("/", "_")
     cache_path = work_dir / f"{source.stem}_{asr_tag}_signals.json"
-    if cache_path.exists():
+    fp = source_fingerprint(str(source), source)
+    sig_digest = stage_hash({
+        "source": fp,
+        "no_asr": effective_no_asr,
+        "model": effective_model,
+        "min_scene_len": min_scene_len,
+        "scene_threshold": scene_threshold,
+    })
+    stamp = {} if force else load_stamp(work_dir, source.stem)
+    stamp_ok = (not stamp.get("stages")) or stamp_matches(stamp, "signals", sig_digest)
+    if not force and stamp_ok and cache_path.exists():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             if (
@@ -413,8 +427,6 @@ def load_or_extract_signals(
         wav_path = source
     else:
         wav_path = extract_audio_wav(source, work_dir / f"{source.stem}.wav")
-    min_scene_len = detection_config.min_scene_len if detection_config is not None else 30
-    scene_threshold = detection_config.scene_threshold if detection_config is not None else 3.0
     scenes = (
         detect_scenes(source, min_scene_len=min_scene_len, threshold=scene_threshold)
         if meta.width > 0 and meta.height > 0
@@ -432,6 +444,7 @@ def load_or_extract_signals(
         "words": [{"start": w.start, "end": w.end, "word": w.word, "prob": w.prob} for w in words],
     }
     cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    record_stage(work_dir, source.stem, "signals", sig_digest, artifact=cache_path, fingerprint=fp)
     return meta, scenes, audio_bins, words
 
 

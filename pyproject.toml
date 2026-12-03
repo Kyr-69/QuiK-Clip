@@ -1,9 +1,19 @@
 [project]
-name = "dropzone-clipper"
-version = "0.1.0"
-description = "Local-first & remote MCP server for automated vertical stream clipping with YOLOv11 tracking, karaoke captions, and NVENC"
+name = "quik-clip-mcp"
+version = "0.2.0"
+description = "QuiK-Clip — Packaged local-first & remote MCP server and CLI for automated 16:9 to 9:16 stream clipping with YOLOv11 tracking, karaoke captions, Publish Kits, and NVENC"
+readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Kyr-69", email = "kyrontiodianco7@gmail.com" }
+]
+keywords = ["mcp", "video", "clipping", "shorts", "ffmpeg", "yolov11", "whisper", "livestream"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Video",
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -19,13 +29,24 @@ dependencies = [
     "yt-dlp>=2026.10.26",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Kyr-69/QuiK-Clip"
+Repository = "https://github.com/Kyr-69/QuiK-Clip"
+Issues = "https://github.com/Kyr-69/QuiK-Clip/issues"
+
 [project.scripts]
+quik-clip = "dropzone_clipper:main"
+quik-clip-mcp = "dropzone_clipper.mcp_server:main"
 dropzone-clipper = "dropzone_clipper:main"
 dropzone-clipper-mcp = "dropzone_clipper.mcp_server:main"
 
 [build-system]
 requires = ["uv_build>=0.13.3,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "dropzone_clipper"
+module-root = "src"
 
 [dependency-groups]
 dev = [

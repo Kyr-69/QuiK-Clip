@@ -1,8 +1,9 @@
-"""Automated 30-second vertical clipping pipeline CLI."""
+"""Automated 30-second vertical clipping pipeline CLI (quik-clip / dropzone-clipper)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import DEFAULT_ROOT_DIR, apply_overrides, load_config
-from .pipeline import check_environment, run_pipeline
+from .paths import PACKAGE_DIST_NAME, get_version
+from .pipeline import check_environment, detect_highlights, run_pipeline
+from .publish_kit import build_publish_kit
+from .queue import JobQueue
 
 ROOT_DIR = DEFAULT_ROOT_DIR
 
@@ -48,11 +52,18 @@ def cmd_ingest(url: str, input_dir: Path, section: str = "") -> Path:
     return mp4
 
 
-def cmd_check() -> None:
-    res = check_environment()
+def cmd_check(as_json: bool = False, config_path: str | None = None) -> None:
+    cfg = load_config(config_path)
+    res = check_environment(cfg)
+    if as_json:
+        print(json.dumps(res, indent=2))
+        if "error" in res or not res.get("ok"):
+            raise SystemExit(1)
+        return
     if "error" in res:
         print(f"error: {res['error']}", file=sys.stderr)
         raise SystemExit(1)
+    print(f"quik-clip={res.get('version', get_version())} mode={res.get('install_mode', 'unknown')} root={res.get('data_root', '')}")
     print(f"torch={res['torch']} cuda={res['cuda']}")
     if res.get("gpu"):
         print(f"gpu={res['gpu']}")
@@ -79,6 +90,34 @@ def build_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "fps", None) is not None:
         overrides.setdefault("render", {})["fps"] = int(args.fps)
     return overrides
+
+
+def cmd_detect(args: argparse.Namespace) -> None:
+    cfg = load_config(getattr(args, "config", None))
+    cli_ov = build_cli_overrides(args)
+    if cli_ov:
+        cfg = apply_overrides(cfg, cli_ov)
+    work_dir = Path(args.work_dir) if args.work_dir is not None else cfg.resolve_path(cfg.paths.work_dir)
+    res = detect_highlights(
+        source=args.source,
+        config=cfg,
+        max_clips=args.top,
+        clip_len=args.len,
+        no_asr=args.no_asr,
+        chat_path=args.chat,
+        chat_only=args.chat_only,
+        work_dir=work_dir,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        if "error" in res:
+            raise SystemExit(1)
+        return
+    if "error" in res:
+        print(f"error: {res['error']}", file=sys.stderr)
+        raise SystemExit(1)
+    for idx, cand in enumerate(res.get("candidates", []), start=1):
+        print(f"[{idx}] {cand['start']:.2f}s -> {cand['end']:.2f}s (score={cand['score']}, hook={cand.get('hook', '')})")
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -111,23 +150,105 @@ def cmd_run(args: argparse.Namespace) -> None:
         pre_roll=args.pre_roll,
         work_dir=work_dir,
         output_dir=output_dir,
+        export_kits=bool(getattr(args, "export_kits", False)),
+        fresh=bool(getattr(args, "fresh", False)),
     )
-    if "error" in res:
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+        if "error" in res and not res.get("ok"):
+            raise SystemExit(1)
+        return
+    if "error" in res and not res.get("ok"):
         print(f"error: {res['error']}", file=sys.stderr)
         raise SystemExit(1)
     for item in res.get("clips", []):
-        print(f"[ok] {item['clip']} ({item['start']:.2f}s -> {item['end']:.2f}s, score={item['score']}, cam={item['cam_box']})")
+        kit_note = f", kit={item['kit_path']}" if item.get("kit_path") else ""
+        print(
+            f"[ok] {item['clip']} ({item['start']:.2f}s -> {item['end']:.2f}s, "
+            f"score={item['score']}, cam={item['cam_box']}{kit_note})"
+        )
+
+
+def cmd_outputs(args: argparse.Namespace) -> None:
+    cfg = load_config(getattr(args, "config", None))
+    queue = JobQueue(cfg)
+    try:
+        if args.job_id:
+            res = queue.get_status(args.job_id)
+            if "error" in res:
+                if args.json:
+                    print(json.dumps(res, indent=2))
+                else:
+                    print(f"error: {res['error']}", file=sys.stderr)
+                raise SystemExit(1)
+            clips = (res.get("result") or {}).get("clips") if isinstance(res.get("result"), dict) else []
+            if args.export_kits and isinstance(clips, list):
+                for item in clips:
+                    if isinstance(item, dict) and not item.get("kit_path"):
+                        item.update(build_publish_kit(item, default_hashtags=cfg.render.default_hashtags))
+            if args.json:
+                print(json.dumps(res, indent=2))
+                return
+            print(f"job={res['job_id']} status={res['status']} stage={res['stage']} progress={res['progress']}")
+            for item in clips or []:
+                kit = f" kit={item['kit_path']}" if item.get("kit_path") else ""
+                print(f"  - {item.get('clip')}{kit}")
+            return
+
+        # List rendered clips in output_dir when no job_id is specified
+        out_dir = Path(args.output_dir) if args.output_dir else cfg.resolve_path(cfg.paths.output_dir)
+        mp4s = sorted(out_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True) if out_dir.is_dir() else []
+        items: list[dict[str, Any]] = []
+        for mp4 in mp4s[: args.limit]:
+            meta_p = mp4.with_suffix(".meta.json")
+            entry: dict[str, Any] = {"clip": str(mp4), "meta": str(meta_p) if meta_p.is_file() else None}
+            if meta_p.is_file():
+                try:
+                    mdata = json.loads(meta_p.read_text(encoding="utf-8"))
+                    entry["hook"] = mdata.get("hook", "")
+                    entry["music_credit"] = mdata.get("music_credit")
+                except (OSError, json.JSONDecodeError):
+                    pass
+            if args.export_kits:
+                entry.update(build_publish_kit(entry, default_hashtags=cfg.render.default_hashtags))
+            items.append(entry)
+        payload = {"ok": True, "output_dir": str(out_dir), "clips": items}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+            return
+        for item in items:
+            kit = f" kit={item['kit_path']}" if item.get("kit_path") else ""
+            print(f"- {item['clip']}{kit}")
+    finally:
+        queue.shutdown(wait=False)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="dropzone-clipper", description="Dropzone automated vertical clip pipeline")
+    parser = argparse.ArgumentParser(prog="quik-clip", description="QuiK-Clip automated vertical clipping pipeline & MCP server")
+    parser.add_argument("-V", "--version", action="version", version=f"{PACKAGE_DIST_NAME} {get_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("check", help="Verify GPU, FFmpeg NVENC, and installed tools")
+    p_chk = sub.add_parser("check", help="Verify GPU, FFmpeg NVENC, model cache, and installed tools")
+    p_chk.add_argument("--config", default=None, help="Optional path to config.json")
+    p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     p_ing = sub.add_parser("ingest", help="Download VOD + heatmap via yt-dlp into input/")
     p_ing.add_argument("url", help="YouTube/Twitch/Kick URL")
+    p_ing.add_argument("--config", default=None, help="Optional path to config.json")
     p_ing.add_argument("--section", default="", help="Optional yt-dlp --download-sections range (e.g. '*815-850')")
+    p_ing.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_det = sub.add_parser("detect", help="Preview ranked highlight windows without rendering MP4s")
+    p_det.add_argument("source", help="Local video path or URL")
+    p_det.add_argument("--config", default=None, help="Optional path to config.json")
+    p_det.add_argument("--len", type=float, default=None, help="Target clip length in seconds")
+    p_det.add_argument("--top", type=int, default=None, help="Max candidate windows")
+    p_det.add_argument("--whisper", default=None, help="faster-whisper model size")
+    p_det.add_argument("--no-asr", action="store_true", help="Skip Whisper transcription")
+    p_det.add_argument("--chat", default="", help="Path to chat JSON")
+    p_det.add_argument("--chat-only", action="store_true", help="Select from chat spikes only")
+    p_det.add_argument("--work-dir", default=None)
+    p_det.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     p_run = sub.add_parser("run", help="Run clipping pipeline on a local video or URL")
     p_run.add_argument("source", help="Local video path or URL")
@@ -150,22 +271,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--pre-roll", type=float, default=None, help="Seconds before chat spike to start clip")
     p_run.add_argument("--bg-preset", default=None, help="Background music / ambient preset name")
     p_run.add_argument("--no-bg-music", action="store_true", help="Disable background music and ambient fallback")
+    p_run.add_argument("--export-kits", action="store_true", help="Generate cover.jpg, post.txt, and .kit.zip Publish Kits")
+    p_run.add_argument("--fresh", action="store_true", help="Bypass cached signal/stamp files and re-analyze from scratch")
     p_run.add_argument("--work-dir", default=None)
     p_run.add_argument("--output-dir", default=None)
+    p_run.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_out = sub.add_parser("outputs", help="Inspect rendered clips or a queued job and optionally build Publish Kits")
+    p_out.add_argument("job_id", nargs="?", default=None, help="Optional MCP/queue job_id (omit to list output_dir)")
+    p_out.add_argument("--config", default=None, help="Optional path to config.json")
+    p_out.add_argument("--output-dir", default=None, help="Override output directory to list")
+    p_out.add_argument("--limit", type=int, default=20, help="Max clips to list when job_id is omitted")
+    p_out.add_argument("--export-kits", action="store_true", help="Generate Publish Kits (.cover.jpg, .post.txt, .kit.zip)")
+    p_out.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_mcp = sub.add_parser("mcp", help="Launch the universal FastMCP server (stdio, streamable-http, sse)")
+    p_mcp.add_argument("mcp_args", nargs=argparse.REMAINDER, help="Flags forwarded to quik-clip-mcp")
     return parser
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Forward `quik-clip mcp ...` directly to mcp_server.main so flags like --transport/--help work transparently.
+    if raw_argv and raw_argv[0] == "mcp":
+        from .mcp_server import main as mcp_main
+
+        mcp_main(raw_argv[1:])
+        return
+
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(raw_argv)
     if args.command == "check":
-        cmd_check()
+        cmd_check(as_json=args.json, config_path=args.config)
     elif args.command == "ingest":
-        cfg = load_config()
+        cfg = load_config(args.config)
         path = cmd_ingest(args.url, cfg.resolve_path(cfg.paths.input_dir), section=args.section)
-        print(f"Downloaded: {path}")
+        if args.json:
+            print(json.dumps({"ok": True, "path": str(path)}))
+        else:
+            print(f"Downloaded: {path}")
+    elif args.command == "detect":
+        cmd_detect(args)
     elif args.command == "run":
         cmd_run(args)
+    elif args.command == "outputs":
+        cmd_outputs(args)
 
 
 if __name__ == "__main__":

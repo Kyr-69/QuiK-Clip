@@ -6,12 +6,23 @@ import gc
 import json
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from .config import Config, apply_overrides, resolve_bg_music_config
+from .paths import (
+    get_cache_root,
+    get_install_mode,
+    get_version,
+    resolve_fonts_dir,
+    resolve_hyperframes_bin,
+)
+from .publish_kit import build_publish_kit
+from .resume import clear_pipeline_cache
 from .reframe import (
     build_blur_stack_filter,
     build_dual_cam_filter,
@@ -43,6 +54,10 @@ from .signals import (
     probe_video,
     transcribe_audio,
 )
+
+
+class PipelineCancelledError(RuntimeError):
+    """Raised when an active pipeline job is cancelled mid-execution."""
 
 
 def log_err(msg: str) -> None:
@@ -90,19 +105,35 @@ def check_environment(config: Config | None = None) -> dict[str, Any]:
             ("yt_dlp", ["yt-dlp", "--version"]),
             ("ffmpeg", ["ffmpeg", "-version"]),
         ]:
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True)
-            tools[name] = {
-                "ok": res.returncode == 0,
-                "version": (res.stdout.splitlines()[0].strip() if res.stdout else ""),
-            }
-        hf_bin = cfg.root_dir / "hyperframes" / "node_modules" / ".bin" / "hyperframes"
-        if hf_bin.exists():
+            try:
+                res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+                tools[name] = {
+                    "ok": res.returncode == 0,
+                    "version": (res.stdout.splitlines()[0].strip() if res.stdout else ""),
+                }
+            except FileNotFoundError:
+                tools[name] = {"ok": False, "version": "", "error": f"{cmd[0]} not found on PATH"}
+        hf_bin, _hf_dir = resolve_hyperframes_bin(cfg.root_dir)
+        if hf_bin is not None and hf_bin.exists():
             res = subprocess.run([str(hf_bin), "--version"], check=False, capture_output=True, text=True)
             tools["hyperframes"] = {"ok": res.returncode == 0, "version": res.stdout.strip()}
+
+        fonts_dir = resolve_fonts_dir(cfg.root_dir)
+        det_model = cfg.resolve_model(cfg.reframe.det_model)
+        seg_model = cfg.resolve_model(cfg.reframe.seg_model)
 
         all_ok = all(t["ok"] for t in tools.values())
         return {
             "ok": all_ok,
+            "version": get_version(),
+            "install_mode": get_install_mode(),
+            "data_root": str(cfg.root_dir),
+            "cache_root": str(get_cache_root()),
+            "fonts_dir": str(fonts_dir) if fonts_dir else None,
+            "models": {
+                "det": {"path": str(det_model), "cached": det_model.is_file()},
+                "seg": {"path": str(seg_model), "cached": seg_model.is_file()},
+            },
             "torch": torch.__version__,
             "cuda": cuda_avail,
             "gpu": gpu_name,
@@ -279,6 +310,9 @@ def _render_one_clip(
     seg_model_path: Path | None = None,
     fps_override: int | None = None,
     clip_index: int = 0,
+    export_kits: bool = False,
+    on_process_start: Callable[[subprocess.Popen[str]], None] | None = None,
+    on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
 ) -> dict[str, Any]:
     meta = probe_video(video_path)
     dur = max(0.5, round(clip_end - clip_start, 3))
@@ -288,8 +322,8 @@ def _render_one_clip(
     eff_handle = handle if handle is not None else config.reframe.handle
     clip_words = words or []
     clip_scenes = scenes or []
-    m_path = model_path or config.resolve_path(config.reframe.det_model)
-    s_path = seg_model_path or config.resolve_path(config.reframe.seg_model)
+    m_path = model_path or config.resolve_model(config.reframe.det_model)
+    s_path = seg_model_path or config.resolve_model(config.reframe.seg_model)
 
     clip_hook = hook or derive_hook_text(
         clip_words,
@@ -302,14 +336,18 @@ def _render_one_clip(
     temp_paths: list[Path | None] = []
     overlay_webm: Path | None = None
     if eff_overlay == "hyperframes":
-        overlay_webm = render_hyperframes_overlay(
-            project_dir=config.root_dir / "hyperframes",
-            output_webm=work_dir / f"{out_mp4.stem}_hf_overlay.webm",
-            hook_text=clip_hook,
-            handle=eff_handle,
-            fps=fps,
-        )
-        temp_paths.append(overlay_webm)
+        hf_bin, hf_dir = resolve_hyperframes_bin(config.root_dir)
+        if hf_bin is None or hf_dir is None:
+            log_err("[warn] hyperframes binary/project not available; falling back to ASS hook banner")
+        else:
+            overlay_webm = render_hyperframes_overlay(
+                project_dir=hf_dir,
+                output_webm=work_dir / f"{out_mp4.stem}_hf_overlay.webm",
+                hook_text=clip_hook,
+                handle=eff_handle,
+                fps=fps,
+            )
+            temp_paths.append(overlay_webm)
 
     cutout_mkv: Path | None = None
     effective_mode = eff_mode
@@ -497,6 +535,8 @@ def _render_one_clip(
         render_config=config.render,
         bg_music_path=bg_track,
         captions_enabled=config.captions.enabled,
+        on_process_start=on_process_start,
+        on_process_end=on_process_end,
     )
     meta_path = write_clip_metadata(
         output_path=out_mp4,
@@ -508,10 +548,7 @@ def _render_one_clip(
         bg_track=str(bg_track) if bg_track is not None else None,
         music_credit=music_credit,
     )
-    if config.queue.cleanup_temp:
-        _cleanup_paths(temp_paths)
-
-    return {
+    result_item: dict[str, Any] = {
         "clip": str(out_mp4),
         "meta": str(meta_path),
         "start": clip_start,
@@ -524,6 +561,16 @@ def _render_one_clip(
         "bg_track": str(bg_track) if bg_track is not None else None,
         "music_credit": music_credit,
     }
+    if ass_path is not None and ass_path.is_file():
+        result_item["ass"] = str(ass_path)
+    if export_kits:
+        kit = build_publish_kit(result_item, default_hashtags=config.render.default_hashtags)
+        result_item.update(kit)
+
+    if config.queue.cleanup_temp:
+        _cleanup_paths(temp_paths)
+
+    return result_item
 
 
 def render_segment(
@@ -539,6 +586,7 @@ def render_segment(
     require_absolute_local: bool = False,
     overrides: dict[str, Any] | None = None,
     no_asr: bool = False,
+    export_kits: bool = False,
 ) -> dict[str, Any]:
     """Render a single [start, end] segment from a local video or URL."""
     ok, err = validate_source(source, require_absolute_local=require_absolute_local)
@@ -603,6 +651,7 @@ def render_segment(
             hook=hook,
             bg_music=bg_music,
             words=seg_words,
+            export_kits=export_kits,
         )
         res["start"] = start
         res["end"] = end
@@ -636,13 +685,30 @@ def run_pipeline(
     work_dir: Path | None = None,
     output_dir: Path | None = None,
     require_absolute_local: bool = False,
+    export_kits: bool = False,
+    fresh: bool = False,
+    progress_cb: Callable[[str, float, float | None], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    on_process_start: Callable[[subprocess.Popen[str]], None] | None = None,
+    on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
+    on_clip_done: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run the full highlight detection and vertical clip rendering pipeline."""
+    def _report(stage: str, pct: float, eta: float | None = None) -> None:
+        if progress_cb is not None:
+            progress_cb(stage, pct, eta)
+
+    def _check_cancel() -> None:
+        if cancel_check is not None and cancel_check():
+            raise PipelineCancelledError("Cancelled by user")
+
     ok, err = validate_source(source, require_absolute_local=require_absolute_local)
     if not ok:
         return {"error": err}
     if trim_idle and chat_only:
         return {"error": "chat_only cannot be combined with trim_idle"}
+    _report("probing", 0.05)
+    _check_cancel()
 
     cfg = config
     if max_clips is not None:
@@ -748,6 +814,10 @@ def run_pipeline(
             audio_bins: list[dict[str, float]] = []
             words: list[WordTiming] = []
         else:
+            if fresh:
+                clear_pipeline_cache(wdir, analysis_src.stem)
+            _report("analyzing", 0.25)
+            _check_cancel()
             meta, scenes, audio_bins, words = load_or_extract_signals(
                 source=analysis_src,
                 work_dir=wdir,
@@ -755,7 +825,10 @@ def run_pipeline(
                 no_asr=no_asr,
                 asr_config=eff_asr,
                 detection_config=cfg.detection,
+                force=fresh,
             )
+            _report("selecting", 0.40)
+            _check_cancel()
             candidates = score_windows(
                 duration=meta.duration,
                 scenes=scenes,
@@ -769,8 +842,8 @@ def run_pipeline(
                 detection=cfg.detection,
             )
 
-        model_path = cfg.resolve_path(cfg.reframe.det_model)
-        seg_model_path = cfg.resolve_path(cfg.reframe.seg_model)
+        model_path = cfg.resolve_model(cfg.reframe.det_model)
+        seg_model_path = cfg.resolve_model(cfg.reframe.seg_model)
         if eff_mode in ("track", "greenscreen", "split") and candidates:
             from ultralytics import YOLO
 
@@ -779,8 +852,20 @@ def run_pipeline(
         manifest: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
+        render_t0 = time.monotonic()
+        total_cands = max(1, len(candidates))
 
         for idx, cand in enumerate(candidates, start=1):
+            if cancel_check is not None and cancel_check():
+                return {
+                    "ok": False,
+                    "status": "cancelled",
+                    "clips": manifest,
+                    "skipped": skipped,
+                    "errors": errors,
+                    "error": "Cancelled by user",
+                }
+            _report("rendering", round(0.45 + 0.50 * ((idx - 1) / total_cands), 3))
             dur = round(cand.end - cand.start, 3)
             seg_file: Path | None = None
             try:
@@ -853,12 +938,39 @@ def run_pipeline(
                     seg_model_path=seg_model_path,
                     fps_override=fps,
                     clip_index=idx - 1,
+                    export_kits=export_kits,
+                    on_process_start=on_process_start,
+                    on_process_end=on_process_end,
                 )
                 item["start"] = cand.start
                 item["end"] = cand.end
                 manifest.append(item)
+                if on_clip_done is not None:
+                    on_clip_done(item)
+                elapsed = time.monotonic() - render_t0
+                avg_per_clip = elapsed / idx
+                rem_eta = round(avg_per_clip * max(0, len(candidates) - idx), 1)
+                _report("rendering", round(0.45 + 0.50 * (idx / total_cands), 3), rem_eta)
                 log_err(f"[ok] {out_mp4} ({cand.start:.2f}s -> {cand.end:.2f}s, score={cand.score})")
+            except PipelineCancelledError:
+                return {
+                    "ok": False,
+                    "status": "cancelled",
+                    "clips": manifest,
+                    "skipped": skipped,
+                    "errors": errors,
+                    "error": "Cancelled by user",
+                }
             except Exception as clip_exc:  # noqa: BLE001
+                if cancel_check is not None and cancel_check():
+                    return {
+                        "ok": False,
+                        "status": "cancelled",
+                        "clips": manifest,
+                        "skipped": skipped,
+                        "errors": errors,
+                        "error": "Cancelled by user",
+                    }
                 errors.append({"clip_index": idx, "start": cand.start, "end": cand.end, "error": str(clip_exc)})
                 log_err(f"[error] clip {idx} failed: {clip_exc}")
             finally:
@@ -873,13 +985,27 @@ def run_pipeline(
             if not url_mode:
                 _cleanup_paths([wdir / f"{src_stem}.wav"])
 
+        if errors and not manifest:
+            return {
+                "error": f"All {len(errors)} clip render(s) failed: {errors[0]['error']}",
+                "clips": manifest,
+                "manifest_path": str(manifest_path),
+                "skipped": skipped,
+                "errors": errors,
+            }
+
+        status_val = "partial" if errors else "completed"
+        _report(status_val, 1.0, 0.0)
         return {
             "ok": True,
+            "status": status_val,
             "clips": manifest,
             "manifest_path": str(manifest_path),
             "skipped": skipped,
             "errors": errors,
         }
+    except PipelineCancelledError:
+        return {"ok": False, "status": "cancelled", "clips": [], "error": "Cancelled by user"}
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)}
     finally:

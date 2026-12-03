@@ -140,10 +140,11 @@ def test_mcp_get_config_redacts_api_keys_and_tool_annotations(tmp_path: Path) ->
 
         tools = {t.name: t for t in server._tool_manager.list_tools()}
         assert set(tools.keys()) == {
-            "check_health", "get_config", "get_job_status", "list_jobs",
+            "get_version", "check_health", "get_config", "list_styles", "list_recordings",
+            "get_job_status", "list_jobs", "cancel_job",
             "detect_highlights", "submit_clip_job", "render_segment",
         }
-        for ro_local in ("check_health", "get_config", "get_job_status", "list_jobs"):
+        for ro_local in ("get_version", "check_health", "get_config", "list_styles", "list_recordings", "get_job_status", "list_jobs"):
             ann = tools[ro_local].annotations
             assert ann is not None
             assert ann.read_only_hint is True
@@ -152,6 +153,8 @@ def test_mcp_get_config_redacts_api_keys_and_tool_annotations(tmp_path: Path) ->
             assert ann.open_world_hint is False
         assert tools["detect_highlights"].annotations.read_only_hint is True
         assert tools["detect_highlights"].annotations.open_world_hint is True
+        assert tools["cancel_job"].annotations.read_only_hint is False
+        assert tools["cancel_job"].annotations.destructive_hint is True
         for wr in ("submit_clip_job", "render_segment"):
             ann = tools[wr].annotations
             assert ann is not None
@@ -327,6 +330,33 @@ def test_mcp_http_health_downloads_auth_and_public_urls(tmp_path: Path, monkeypa
                 rej_data = _parse_mcp_response(rej)["result"]["structuredContent"]
                 assert rej_data == {"error": "Remote authenticated callers must provide an http(s) URL"}
 
+            # Remote authenticated callers cannot scan local recordings or cancel another tenant's job
+            rec_rej = client.post(
+                "/mcp",
+                headers=auth_hdrs,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 44,
+                    "method": "tools/call",
+                    "params": {"name": "list_recordings", "arguments": {"directory": str(tmp_path)}},
+                },
+            )
+            assert rec_rej.status_code == 200
+            assert "disabled for remote" in _parse_mcp_response(rec_rej)["result"]["structuredContent"]["error"]
+
+            cancel_other = client.post(
+                "/mcp",
+                headers=other_hdrs,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 45,
+                    "method": "tools/call",
+                    "params": {"name": "cancel_job", "arguments": {"job_id": job_id}},
+                },
+            )
+            assert cancel_other.status_code == 200
+            assert _parse_mcp_response(cancel_other)["result"]["structuredContent"] == {"error": f"Job not found: {job_id}"}
+
             # render_segment also gets download_url
             seg = client.post(
                 "/mcp",
@@ -360,13 +390,16 @@ def test_mcp_schema_descriptions_and_resources(tmp_path: Path) -> None:
     async def _inspect():
         tools = await server.list_tools()
         resources = await server.list_resources()
+        prompts = await server.list_prompts()
         guide = list(await server.read_resource("dropzone://guide"))
+        qguide = list(await server.read_resource("quikclip://guide"))
         conf = list(await server.read_resource("dropzone://config"))
-        return tools, resources, guide, conf
+        qconf = list(await server.read_resource("quikclip://config"))
+        return tools, resources, prompts, guide, qguide, conf, qconf
 
     try:
-        tools, resources, guide_items, conf_items = asyncio.run(_inspect())
-        assert len(tools) == 7
+        tools, resources, prompts, guide_items, qguide_items, conf_items, qconf_items = asyncio.run(_inspect())
+        assert len(tools) == 11
         for tool in tools:
             assert tool.description and tool.description.strip()
             props = (tool.input_schema or {}).get("properties", {})
@@ -375,15 +408,21 @@ def test_mcp_schema_descriptions_and_resources(tmp_path: Path) -> None:
                 assert isinstance(desc, str) and desc.strip(), f"{tool.name}.{param_name} missing description"
 
         uris = {str(r.uri) for r in resources}
-        assert {"dropzone://guide", "dropzone://config"}.issubset(uris)
+        assert {"dropzone://guide", "dropzone://config", "quikclip://guide", "quikclip://config"}.issubset(uris)
+
+        prompt_names = {p.name for p in prompts}
+        assert {"clip_gaming_vod", "clip_chat_spikes", "batch_clip_folder"}.issubset(prompt_names)
 
         guide_text = str(guide_items[0].content)
+        assert guide_text == str(qguide_items[0].content)
         assert "check_health" in guide_text
+        assert "cancel_job" in guide_text
         assert "greenscreen" in guide_text
         assert "chill_ukulele" in guide_text
         assert "cozy_lofi" in guide_text
 
         conf_text = str(conf_items[0].content)
+        assert conf_text == str(qconf_items[0].content)
         assert "secret_tok_xyz" not in conf_text
         conf_data = json.loads(conf_text)
         assert "api_keys" not in conf_data["server"]

@@ -1,4 +1,4 @@
-"""Universal FastMCP (MCPServer) entrypoint for dropzone_clipper (stdio, Streamable HTTP, SSE)."""
+"""Universal FastMCP (MCPServer) entrypoint for QuiK-Clip / dropzone_clipper (stdio, Streamable HTTP, SSE)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import argparse
 import asyncio
 import json
 import os
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -21,6 +23,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 
 from .config import Config, apply_overrides, config_to_dict, load_config
+from .paths import PACKAGE_DIST_NAME, get_cache_root, get_install_mode, get_version
 from .pipeline import (
     check_environment,
     is_url,
@@ -32,8 +35,9 @@ from .pipeline import (
 from .pipeline import (
     render_segment as pipeline_render_segment,
 )
+from .publish_kit import build_publish_kit
 from .queue import JobQueue
-from .signals import probe_url_duration, probe_video
+from .signals import find_chat_file, probe_url_duration, probe_video
 
 FastMCP = MCPServer
 _VALID_MODES = {"blur", "track", "split", "greenscreen", "dual"}
@@ -41,28 +45,63 @@ _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
 _DOWNLOAD_MEDIA_TYPES = {
     ".mp4": "video/mp4",
     ".json": "application/json",
+    ".jpg": "image/jpeg",
+    ".zip": "application/zip",
 }
+_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".flv", ".ts", ".m4v"}
 _REMOTE_URL_ERROR = "Remote authenticated callers must provide an http(s) URL"
+_REMOTE_LOCAL_SCAN_ERROR = "list_recordings is disabled for remote authenticated callers"
+
+_LAYOUT_MODE_CATALOG: tuple[dict[str, str], ...] = (
+    {
+        "id": "greenscreen",
+        "label": "Facecam PiP / Cutout",
+        "description": "YOLO11-seg speaker cutout layered over YOLOv11-tracked vertical gameplay (auto-falls back to track if no facecam).",
+        "best_for": "Gaming streams, live reactions, commentary",
+    },
+    {
+        "id": "track",
+        "label": "Auto-Follow",
+        "description": "20 Hz YOLOv11n + ByteTrack fluid-head virtual camera with deadband, challenger hysteresis, and hard-cut resets.",
+        "best_for": "IRL streams, vlogs, tutorials, solo commentary",
+    },
+    {
+        "id": "split",
+        "label": "Cam + Game Split",
+        "description": "Auto-detected corner facecam stacked above tracked gameplay in a classic 9:16 split.",
+        "best_for": "Twitch VODs, horror games, reaction moments",
+    },
+    {
+        "id": "blur",
+        "label": "Cinema Blur",
+        "description": "Full 16:9 frame centered sharp over a darkened blurred 9:16 backdrop (zero crop).",
+        "best_for": "HUD-heavy games, esports plays, slides, cinematic clips",
+    },
+    {
+        "id": "dual",
+        "label": "Two-Person Split",
+        "description": "Auto-detected two-speaker 50/50 top-and-bottom vertical stack.",
+        "best_for": "Podcasts, interviews, co-op streams, debates",
+    },
+)
 
 _SERVER_INSTRUCTIONS = (
-    "Dropzone Stream Clipper turns 16:9 videos/livestreams into 9:16 vertical short-form clips "
+    "QuiK-Clip (dropzone_clipper) turns 16:9 videos/livestreams into 9:16 vertical short-form clips "
     "(1080x1920, YOLOv11 tracking/cutout, faster-whisper karaoke captions, DMCA-safe ducked BG audio, NVENC).\n"
-    "Workflow: 1) Call check_health to verify GPU/FFmpeg readiness. "
-    "2) Call get_config (or read dropzone://config and dropzone://guide) to inspect active defaults. "
-    "3) Call detect_highlights to preview ranked [start, end] windows without rendering, or submit_clip_job to queue "
-    "async multi-clip rendering, then poll get_job_status(job_id) until status is 'completed' or 'failed'. "
-    "For a single known window, call render_segment directly.\n"
-    "Layout modes: blur (16:9 over blurred 9:16), track (YOLOv11+ByteTrack pan), split (facecam+gameplay stack), "
-    "greenscreen (default; YOLO-seg speaker cutout over tracked gameplay), dual (two-speaker vertical split).\n"
+    "Workflow: 1) Call get_version and check_health to verify package version and GPU/FFmpeg readiness. "
+    "2) Call list_styles or get_config (or read quikclip://guide and quikclip://config) to inspect modes and defaults. "
+    "3) Optionally call list_recordings (local stdio only) to discover recent OBS/local captures. "
+    "4) Call detect_highlights to preview ranked [start, end] windows without rendering, or submit_clip_job to queue "
+    "async multi-clip rendering, then poll get_job_status(job_id) every poll_after_sec until terminal "
+    "('completed', 'partial', 'failed', 'cancelled', 'interrupted'). Call cancel_job(job_id) to abort an active job. "
+    "For a single known window, call render_segment directly. Pass export_kits=true to emit cover.jpg, post.txt, and .kit.zip.\n"
+    "Layout modes: greenscreen (default), track, split, blur, dual.\n"
     "DMCA-safe BG audio presets (auto-fallback to FFmpeg anoisesrc when assets/music/ is empty): "
     "chill_ukulele (default), cozy_lofi, ambient_brown, ambient_rain, comedy_gaming, dreamy_ambient.\n"
-    "Overrides: pass a partial nested dict that deep-merges into config.json for that call, e.g. "
-    "{\"bg_music\": {\"preset\": \"cozy_lofi\"}, \"render\": {\"fps\": 60}}.\n"
     "Source & auth rules: local stdio callers may pass http(s) URLs or existing absolute local paths; "
-    "authenticated remote HTTP callers must pass http(s) URLs only (local host paths are rejected) and their "
-    "user_id/tier/jobs are scoped to their Bearer token.\n"
-    "Outputs: clip dicts include clip (MP4 path), download_url (when server.public_base_url is set), "
-    "meta (.meta.json path), music_credit, start, end, hook, and mode. Tool failures always return {\"error\": \"...\"}."
+    "authenticated remote HTTP callers must pass http(s) URLs only (local host paths and list_recordings are rejected) "
+    "and their user_id/tier/jobs are strictly scoped to their Bearer token.\n"
+    "Tool failures always return {\"error\": \"...\"}."
 )
 
 _READ_ONLY_LOCAL = ToolAnnotations(
@@ -82,6 +121,12 @@ _WRITE_OPEN = ToolAnnotations(
     destructive_hint=False,
     idempotent_hint=False,
     open_world_hint=True,
+)
+_WRITE_CANCEL = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=True,
+    open_world_hint=False,
 )
 
 
@@ -135,17 +180,20 @@ def _build_operator_guide(config: Config) -> str:
         preset_lines.append(f"- `{name}` (vol={preset.base_volume}, ambient={preset.ambient_type}){note}")
     presets_block = "\n".join(preset_lines)
     return (
-        "# Dropzone Stream Clipper — Operator Guide\n\n"
+        "# QuiK-Clip (Dropzone Stream Clipper) — Operator Guide\n\n"
+        f"Version: `{get_version()}` (`{PACKAGE_DIST_NAME}`, mode=`{get_install_mode()}`)\n\n"
         "Turns 16:9 videos and livestreams into 9:16 vertical short-form clips with YOLOv11 tracking/segmentation, "
         "faster-whisper karaoke captions, DMCA-safe ducked background audio, and NVENC/x264 encoding.\n\n"
         "## Recommended Workflow\n"
-        "1. `check_health()` — verify GPU, FFmpeg, yt-dlp, and pipeline tool readiness.\n"
-        "2. `get_config()` (or read `dropzone://config`) — inspect active defaults (secrets redacted).\n"
-        "3. `detect_highlights(source, overrides?)` — preview ranked `[start, end]` windows without rendering.\n"
-        "4. `submit_clip_job(source, ...)` — enqueue async multi-clip rendering with tier quota enforcement, "
-        "then poll `get_job_status(job_id)` until `status` is `completed` or `failed`.\n"
-        "5. `render_segment(source, start, end, ...)` — synchronously render one exact `[start, end]` clip.\n"
-        "6. `list_jobs(user_id?, limit?, tier?)` — inspect recent jobs and remaining monthly tier quota.\n\n"
+        "1. `get_version()` & `check_health()` — verify installed package version, GPU, FFmpeg, yt-dlp, and cache readiness.\n"
+        "2. `list_styles()` & `get_config()` (or read `quikclip://config`) — inspect layout modes, BG presets, and active defaults.\n"
+        "3. `list_recordings(directory?, limit?, since_hours?)` — discover local OBS/capture files sorted newest-first (local stdio only).\n"
+        "4. `detect_highlights(source, overrides?)` — preview ranked `[start, end]` windows without rendering.\n"
+        "5. `submit_clip_job(source, ..., export_kits?)` — enqueue async multi-clip rendering with tier quota enforcement, "
+        "then poll `get_job_status(job_id, export_kits?)` every `poll_after_sec` until `status` is terminal "
+        "(`completed`, `partial`, `failed`, `cancelled`, `interrupted`). Use `cancel_job(job_id)` to stop an active job safely.\n"
+        "6. `render_segment(source, start, end, ..., export_kits?)` — synchronously render one exact `[start, end]` clip.\n"
+        "7. `list_jobs(user_id?, limit?, tier?)` — inspect recent jobs and remaining monthly tier quota.\n\n"
         "## Layout Modes (`mode`)\n"
         "- `greenscreen` (default): YOLO-seg speaker cutout overlaid on YOLOv11-tracked gameplay (falls back to `track` if no facecam).\n"
         "- `track`: YOLOv11 + ByteTrack pan/crop following the primary subject.\n"
@@ -155,6 +203,8 @@ def _build_operator_guide(config: Config) -> str:
         "## DMCA-Safe BG Audio Presets (`bg_music.preset`)\n"
         f"{presets_block}\n"
         "When `assets/music/` has no matching track, FFmpeg `anoisesrc` synthesizes low-volume ambient noise automatically.\n\n"
+        "## Publish Kits (`export_kits=true`)\n"
+        "Generates `{stem}.cover.jpg`, `{stem}.post.txt` (caption + 3–4 hashtags), and `{stem}.kit.zip` bundling clip, cover, metadata, and subtitles.\n\n"
         "## Per-Call `overrides` Examples\n"
         "`overrides` deep-merges into the active `config.json` for a single call:\n"
         "```json\n"
@@ -163,10 +213,10 @@ def _build_operator_guide(config: Config) -> str:
         "Disable background music/ambient fallback for a call: `{\"bg_music\": {\"enabled\": false}}`.\n\n"
         "## Auth, Remote URLs & Output Fields\n"
         "- **Local (`stdio`)**: `source` may be an `http(s)` URL or an existing absolute local file path.\n"
-        "- **Remote (Bearer token over HTTP)**: `source` MUST be an `http(s)` URL (local host paths are rejected). "
-        "`user_id`, `tier`, `list_jobs`, and `get_job_status` are strictly scoped to the caller's Bearer token.\n"
-        "- **Outputs**: clip objects include `clip` (local MP4), `download_url` (when `public_base_url` is configured; "
-        "serves `.mp4` and `.json` only), `meta` (`.meta.json`), `music_credit`, `start`, `end`, `hook`, `mode`.\n\n"
+        "- **Remote (Bearer token over HTTP)**: `source` MUST be an `http(s)` URL (local host paths and `list_recordings` are rejected). "
+        "`user_id`, `tier`, `list_jobs`, `get_job_status`, and `cancel_job` are strictly scoped to the caller's Bearer token.\n"
+        "- **Outputs**: clip objects include `clip`, `download_url`, `meta`, `music_credit`, `start`, `end`, `hook`, `mode`, "
+        "and when `export_kits=true`: `cover`, `cover_download_url`, `post_text`, `kit_path`, `kit_download_url`.\n\n"
         "## Error Contract\n"
         "All tools return structured dicts and never raise raw errors to the caller: failures return `{\"error\": \"...\"}`.\n"
     )
@@ -181,6 +231,12 @@ def _attach_download_urls(payload: dict[str, Any], public_base_url: str) -> dict
         mp4_path = item.get("clip") or item.get("mp4")
         if isinstance(mp4_path, str) and mp4_path:
             item["download_url"] = f"{base}/downloads/{Path(mp4_path).name}"
+        cover_path = item.get("cover")
+        if isinstance(cover_path, str) and cover_path:
+            item["cover_download_url"] = f"{base}/downloads/{Path(cover_path).name}"
+        kit_path = item.get("kit_path")
+        if isinstance(kit_path, str) and kit_path:
+            item["kit_download_url"] = f"{base}/downloads/{Path(kit_path).name}"
 
     _enrich_clip(payload)
     res = payload.get("result")
@@ -189,6 +245,47 @@ def _attach_download_urls(payload: dict[str, Any], public_base_url: str) -> dict
             if isinstance(clip_item, dict):
                 _enrich_clip(clip_item)
     return payload
+
+
+def _scan_recordings(directory: Path, limit: int, since_hours: float | None) -> dict[str, Any]:
+    if not directory.exists():
+        return {"ok": True, "directory": str(directory), "recordings": []}
+    if not directory.is_dir():
+        return {"error": f"Not a directory: {directory}"}
+
+    lim = max(1, min(100, int(limit)))
+    cutoff = (time.time() - float(since_hours) * 3600.0) if since_hours is not None else None
+    found: list[tuple[float, Path]] = []
+    for entry in directory.iterdir():
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in _VIDEO_EXTS:
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if cutoff is not None and st.st_mtime < cutoff:
+            continue
+        found.append((st.st_mtime, entry))
+
+    found.sort(key=lambda item: item[0], reverse=True)
+    recordings: list[dict[str, Any]] = []
+    for mtime, path in found[:lim]:
+        try:
+            size_mb = round(path.stat().st_size / (1024 * 1024), 2)
+        except OSError:
+            size_mb = 0.0
+        recordings.append(
+            {
+                "path": str(path.resolve()),
+                "name": path.name,
+                "size_mb": size_mb,
+                "modified_at": datetime.fromtimestamp(mtime, tz=UTC).isoformat(),
+                "has_chat": find_chat_file(path) is not None,
+            }
+        )
+    return {"ok": True, "directory": str(directory.resolve()), "recordings": recordings}
 
 
 def _build_transport_security(config: Config) -> TransportSecuritySettings | None:
@@ -211,7 +308,7 @@ def _build_transport_security(config: Config) -> TransportSecuritySettings | Non
 
 
 def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
-    """Construct and register all MCP tools, resources, and HTTP routes on a fresh MCPServer instance."""
+    """Construct and register all MCP tools, resources, prompts, and HTTP routes on a fresh MCPServer instance."""
     api_keys = config.server.api_keys
     verifier = ApiKeyTokenVerifier(api_keys) if api_keys else None
     auth_settings: AuthSettings | None = None
@@ -223,13 +320,11 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         auth_settings = AuthSettings(
             issuer_url=base_url,
             resource_server_url=base_url,
-            validate_token_resource=False,
+            required_scopes=["clip"],
         )
 
-    server = MCPServer(
-        name="dropzone-clipper",
-        title="Dropzone Stream Clipper",
-        description="Automated 9:16 vertical stream clipper with YOLOv11 tracking, karaoke captions, and NVENC.",
+    server = FastMCP(
+        name="quik-clip",
         instructions=_SERVER_INSTRUCTIONS,
         token_verifier=verifier,
         auth=auth_settings,
@@ -247,18 +342,18 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             token = ""
             if auth_hdr.lower().startswith("bearer "):
                 token = auth_hdr[7:].strip()
-            if not token:
+            else:
                 token = request.query_params.get("token", "").strip()
             if not token or token not in api_keys:
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
 
         filename = request.path_params.get("filename", "")
-        if not filename or filename in (".", "..") or "/" in filename or "\\" in filename:
+        if not filename or "/" in filename or "\\" in filename or ".." in filename:
             return JSONResponse({"error": "Invalid filename"}, status_code=400)
 
         out_dir = config.resolve_path(config.paths.output_dir).resolve()
         target = (out_dir / filename).resolve()
-        if not target.is_relative_to(out_dir) or target.parent != out_dir:
+        if not target.is_relative_to(out_dir):
             return JSONResponse({"error": "Invalid path"}, status_code=400)
 
         media_type = _DOWNLOAD_MEDIA_TYPES.get(target.suffix.lower())
@@ -268,11 +363,32 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             return JSONResponse({"error": "File not found"}, status_code=404)
         return FileResponse(target, media_type=media_type, filename=target.name)
 
+    # Resources (canonical quikclip:// + backwards-compatible dropzone://)
+    @server.resource(
+        "quikclip://guide",
+        name="quikclip_operator_guide",
+        title="QuiK-Clip Operator Guide",
+        description="Cold-start guide covering QuiK-Clip workflow, 5 layout modes, 6 DMCA-safe BG presets, Publish Kits, and error contract.",
+        mime_type="text/markdown",
+    )
+    def resource_quikclip_guide() -> str:
+        return _build_operator_guide(config)
+
+    @server.resource(
+        "quikclip://config",
+        name="quikclip_active_config",
+        title="QuiK-Clip Active Config (Redacted)",
+        description="Live 10-section QuiK-Clip config JSON with server API keys redacted.",
+        mime_type="application/json",
+    )
+    def resource_quikclip_config() -> str:
+        return json.dumps(_redacted_config_dict(config), indent=2)
+
     @server.resource(
         "dropzone://guide",
-        name="dropzone-guide",
-        title="Dropzone Operator Guide",
-        description="Cold-start operator guide: workflow, layout modes, BG audio presets, overrides, auth/remote rules, and error contract.",
+        name="operator_guide",
+        title="Dropzone Stream Clipper Operator Guide",
+        description="Backwards-compatible alias for quikclip://guide.",
         mime_type="text/markdown",
     )
     def resource_guide() -> str:
@@ -280,17 +396,87 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
 
     @server.resource(
         "dropzone://config",
-        name="dropzone-config",
-        title="Dropzone Active Configuration",
-        description="Live resolved configuration JSON with server.api_keys redacted.",
+        name="active_config",
+        title="Active Pipeline Config (Redacted)",
+        description="Backwards-compatible alias for quikclip://config.",
         mime_type="application/json",
     )
     def resource_config() -> str:
         return json.dumps(_redacted_config_dict(config), indent=2)
 
+    # Prompts (reusable agent recipes)
+    @server.prompt(
+        name="clip_gaming_vod",
+        description="Clip a 16:9 gaming/livestream VOD or URL into 9:16 vertical shorts with Publish Kits.",
+    )
+    def prompt_clip_gaming_vod(
+        source: str,
+        mode: str = "greenscreen",
+        max_clips: int = 5,
+        bg_preset: str = "chill_ukulele",
+    ) -> str:
+        return (
+            f"Use QuiK-Clip to turn `{source}` into vertical 9:16 shorts:\n"
+            f"1. Call `get_version()` and `check_health()` to confirm GPU/NVENC and tool readiness.\n"
+            f"2. Call `submit_clip_job(source=\"{source}\", mode=\"{mode}\", max_clips={max_clips}, "
+            f"export_kits=true, overrides={{\"bg_music\": {{\"preset\": \"{bg_preset}\"}}}})`.\n"
+            f"3. Poll `get_job_status(job_id=...)` every `poll_after_sec` seconds, reporting `stage`, `progress`, and `eta_sec`.\n"
+            f"4. Once terminal (`completed` or `partial`), deliver each clip's `clip`, `cover`, `kit_path`, and one combined description + hashtags block (3-4 hashtags max)."
+        )
+
+    @server.prompt(
+        name="clip_chat_spikes",
+        description="Fast-path clip a Twitch/YouTube VOD using chat-spike density without full-VOD scan.",
+    )
+    def prompt_clip_chat_spikes(
+        source: str,
+        mode: str = "greenscreen",
+        max_clips: int = 5,
+    ) -> str:
+        return (
+            f"Use QuiK-Clip to extract top hype moments from `{source}`:\n"
+            f"1. Call `detect_highlights(source=\"{source}\")` to preview ranked highlight windows and chat/audio peaks.\n"
+            f"2. Pick the strongest moments or submit `submit_clip_job(source=\"{source}\", mode=\"{mode}\", max_clips={max_clips}, export_kits=true)`.\n"
+            f"3. Poll `get_job_status` until terminal and return clip paths, covers, and publish copy."
+        )
+
+    @server.prompt(
+        name="batch_clip_folder",
+        description="Scan a local OBS/recordings folder and sequentially clip recent captures into Publish Kits.",
+    )
+    def prompt_batch_clip_folder(
+        directory: str = "",
+        mode: str = "greenscreen",
+        max_clips: int = 3,
+    ) -> str:
+        dir_arg = f'directory="{directory}", ' if directory else ""
+        return (
+            "Batch-clip recent local recordings one at a time (never in parallel):\n"
+            f"1. Call `list_recordings({dir_arg}limit=20)` and confirm the shortlist with the user.\n"
+            f"2. For each approved file, call `submit_clip_job(source=..., mode=\"{mode}\", max_clips={max_clips}, export_kits=true)` "
+            "and poll `get_job_status` until terminal before moving to the next file.\n"
+            "3. Summarize results in a table (source, job_id, status, clip/kit paths) and list any failed files separately."
+        )
+
+    # Tools
+    @server.tool(name="get_version", annotations=_READ_ONLY_LOCAL)
+    async def get_version_info() -> dict[str, Any]:
+        """Return the installed QuiK-Clip package version, install mode ('repo' or 'package'), and data/cache roots."""
+        try:
+            return {
+                "ok": True,
+                "name": PACKAGE_DIST_NAME,
+                "version": get_version(),
+                "install_mode": get_install_mode(),
+                "data_root": str(config.root_dir),
+                "cache_root": str(get_cache_root()),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
     @server.tool(annotations=_READ_ONLY_LOCAL)
     async def check_health() -> dict[str, Any]:
-        """Check GPU, FFmpeg, yt-dlp, and pipeline tool readiness. Returns {ok, torch, cuda, gpu, tools} or {error}."""
+        """Verify CUDA GPU, PyTorch, FFmpeg, yt-dlp, faster-whisper, model cache, and pipeline tool readiness."""
         try:
             return await asyncio.to_thread(check_environment, config)
         except Exception as exc:  # noqa: BLE001
@@ -298,9 +484,62 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
 
     @server.tool(annotations=_READ_ONLY_LOCAL)
     async def get_config() -> dict[str, Any]:
-        """Return the active 10-section resolved config dict (server.api_keys redacted) as {ok, config} or {error}."""
+        """Return the active 10-section pipeline config (detection, asr, captions, reframe, bg_music, render, queue, paths, tiers, server) with API keys redacted."""
         try:
             return {"ok": True, "config": _redacted_config_dict(config)}
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
+    @server.tool(annotations=_READ_ONLY_LOCAL)
+    async def list_styles() -> dict[str, Any]:
+        """List all 5 vertical 9:16 layout modes and 6 DMCA-safe background audio presets with active defaults."""
+        try:
+            presets = [
+                {
+                    "id": name,
+                    "mood_dir": p.mood_dir,
+                    "base_volume": p.base_volume,
+                    "ambient_type": p.ambient_type,
+                    "ducking_ratio": p.ducking_ratio,
+                    "notes": p.notes,
+                }
+                for name, p in config.bg_music.presets.items()
+            ]
+            return {
+                "ok": True,
+                "default_mode": config.reframe.default_mode,
+                "modes": [dict(m) for m in _LAYOUT_MODE_CATALOG],
+                "default_bg_preset": config.bg_music.preset,
+                "bg_presets": presets,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
+    @server.tool(annotations=_READ_ONLY_LOCAL)
+    async def list_recordings(
+        directory: Annotated[
+            str,
+            Field(description="Optional absolute local directory to scan (defaults to configured input_dir)."),
+        ] = "",
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of video files to return sorted newest-first (clamped to 1..100, default 20)."),
+        ] = 20,
+        since_hours: Annotated[
+            float | None,
+            Field(description="Optional filter returning only recordings modified within the last N hours."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Scan a local OBS/recording folder newest-first (local stdio only; disabled for remote authenticated callers)."""
+        try:
+            if get_access_token() is not None:
+                return {"error": _REMOTE_LOCAL_SCAN_ERROR}
+            target_dir = (
+                Path(directory).expanduser().resolve()
+                if directory and directory.strip()
+                else config.resolve_path(config.paths.input_dir)
+            )
+            return await asyncio.to_thread(_scan_recordings, target_dir, limit, since_hours)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
@@ -317,39 +556,24 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         ],
         user_id: Annotated[
             str,
-            Field(
-                description=(
-                    "Tenant identifier for monthly quota tracking (default 'default'). "
-                    "Overridden by Bearer token claims on authenticated HTTP calls."
-                )
-            ),
+            Field(description="Tenant/user identifier for quota tracking (overridden by Bearer token when authenticated)."),
         ] = "default",
         tier: Annotated[
             str,
-            Field(
-                description=(
-                    "Quota tier name from config.tiers ('free', 'pro', 'enterprise'; default 'free'). "
-                    "Overridden by Bearer token claims on authenticated HTTP calls."
-                )
-            ),
+            Field(description="Quota tier ('free', 'pro', or 'enterprise'; overridden by Bearer token when authenticated)."),
         ] = "free",
         mode: Annotated[
             str | None,
             Field(
                 description=(
-                    "9:16 layout mode: 'greenscreen', 'track', 'split', 'blur', or 'dual'. "
-                    "Defaults to config.reframe.default_mode ('greenscreen')."
+                    "9:16 layout mode: 'greenscreen' (default; YOLO-seg cutout over tracked gameplay), "
+                    "'track', 'split', 'blur', or 'dual'. Omit to use config.reframe.default_mode."
                 )
             ),
         ] = None,
         max_clips: Annotated[
             int | None,
-            Field(
-                description=(
-                    "Maximum number of non-overlapping clips to render. "
-                    "Defaults to config.detection.max_clips (8)."
-                )
-            ),
+            Field(description="Maximum number of non-overlapping highlight clips to render. Defaults to config.detection.max_clips."),
         ] = None,
         overrides: Annotated[
             dict[str, Any] | None,
@@ -360,18 +584,27 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 )
             ),
         ] = None,
+        export_kits: Annotated[
+            bool,
+            Field(description="When true, generate cover.jpg, post.txt, and .kit.zip Publish Kits for each rendered clip."),
+        ] = False,
+        fresh: Annotated[
+            bool,
+            Field(description="When true, bypass cached pipeline_stamp/signal artifacts and re-analyze from scratch."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Enqueue an async multi-clip rendering job with tier quota enforcement. Returns {ok, job_id, status, user_id, tier} or {error}."""
+        """Enqueue an async multi-clip vertical render job with monthly tier quota enforcement. Poll get_job_status(job_id) every poll_after_sec."""
         try:
             tok = get_access_token()
-            eff_user_id = user_id
-            eff_tier = tier
             if tok is not None:
+                claims = tok.claims or {}
+                eff_user_id = _token_user_id(tok) or "default"
+                eff_tier = str(claims.get("tier") or "free")
                 if not _is_http_url(source):
                     return {"error": _REMOTE_URL_ERROR}
-                claims = tok.claims or {}
-                eff_user_id = str(claims.get("user_id") or tok.client_id or user_id)
-                eff_tier = str(claims.get("tier") or tier)
+            else:
+                eff_user_id = user_id
+                eff_tier = tier
 
             eff_mode = mode if mode is not None else config.reframe.default_mode
             if eff_mode not in _VALID_MODES:
@@ -381,6 +614,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 return {"error": err}
 
             def _submit() -> dict[str, Any]:
+                vod_dur: float | None = None
                 if is_url(source):
                     vod_dur = probe_url_duration(source)
                 else:
@@ -394,6 +628,8 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                     overrides=overrides,
                     vod_duration_sec=vod_dur,
                     require_absolute_local=True,
+                    export_kits=bool(export_kits),
+                    fresh=bool(fresh),
                 )
 
             return await asyncio.to_thread(_submit)
@@ -404,18 +640,57 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     async def get_job_status(
         job_id: Annotated[
             str,
-            Field(description="Job identifier returned by submit_clip_job. Scoped to the caller's Bearer token when authenticated."),
+            Field(description="Job ID returned by submit_clip_job."),
         ],
+        export_kits: Annotated[
+            bool,
+            Field(description="When true on a finished/partial job, build missing Publish Kits (.cover.jpg, .post.txt, .kit.zip) on demand."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Fetch status, progress, and clip outputs (with download_url when configured) for a job. Returns {ok, job_id, status, progress, result, ...} or {error}."""
+        """Fetch status, stage, progress, eta_sec, poll_after_sec, and clip outputs for a job. Returns {ok, job_id, status, stage, progress, eta_sec, poll_after_sec, result, ...} or {error}."""
         try:
-            if not job_id or not job_id.strip():
+            clean_id = (job_id or "").strip()
+            if not clean_id:
                 return {"error": "job_id cannot be empty"}
-            clean_id = job_id.strip()
             res = await asyncio.to_thread(job_queue.get_status, clean_id)
             tok = get_access_token()
-            if tok is not None and res.get("ok") and res.get("user_id") != _token_user_id(tok):
-                return {"error": f"Job not found: {clean_id}"}
+            if tok is not None and res.get("ok"):
+                if res.get("user_id") != _token_user_id(tok):
+                    return {"error": f"Job not found: {clean_id}"}
+
+            if export_kits and res.get("ok") and isinstance(res.get("result"), dict):
+                clips = res["result"].get("clips")
+                if isinstance(clips, list):
+                    def _ensure_kits() -> None:
+                        for clip_item in clips:
+                            if isinstance(clip_item, dict) and not clip_item.get("kit_path"):
+                                kit = build_publish_kit(
+                                    clip_item,
+                                    default_hashtags=config.render.default_hashtags,
+                                )
+                                clip_item.update(kit)
+
+                    await asyncio.to_thread(_ensure_kits)
+
+            return _attach_download_urls(res, config.server.public_base_url)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
+    @server.tool(annotations=_WRITE_CANCEL)
+    async def cancel_job(
+        job_id: Annotated[
+            str,
+            Field(description="Job ID returned by submit_clip_job to cancel."),
+        ],
+    ) -> dict[str, Any]:
+        """Safely cancel an active job, terminate child FFmpeg/yt-dlp processes, and preserve any already-completed clips."""
+        try:
+            clean_id = (job_id or "").strip()
+            if not clean_id:
+                return {"error": "job_id cannot be empty"}
+            tok = get_access_token()
+            scoped_user = _token_user_id(tok) if tok is not None else None
+            res = await asyncio.to_thread(job_queue.cancel_job, clean_id, scoped_user)
             return _attach_download_urls(res, config.server.public_base_url)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
@@ -424,12 +699,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     async def list_jobs(
         user_id: Annotated[
             str | None,
-            Field(
-                description=(
-                    "Optional tenant user_id filter (returns monthly quota summary when set). "
-                    "Locked to Bearer token user_id on authenticated HTTP calls."
-                )
-            ),
+            Field(description="Optional user ID filter (overridden by Bearer token when authenticated)."),
         ] = None,
         limit: Annotated[
             int,
@@ -437,23 +707,19 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         ] = 20,
         tier: Annotated[
             str | None,
-            Field(
-                description=(
-                    "Optional tier name ('free', 'pro', 'enterprise') used to compute quota.limit/remaining. "
-                    "Locked to Bearer token tier on authenticated HTTP calls."
-                )
-            ),
+            Field(description="Optional tier used to compute remaining monthly quota (overridden by Bearer token when authenticated)."),
         ] = None,
     ) -> dict[str, Any]:
-        """List recent clipping jobs and optional monthly quota summary. Returns {ok, jobs, quota?} or {error}."""
+        """List recent clip jobs (most recent first) and monthly tier quota usage/remaining."""
         try:
             tok = get_access_token()
-            eff_user_id = user_id
-            eff_tier = tier
             if tok is not None:
                 claims = tok.claims or {}
-                eff_user_id = str(claims.get("user_id") or tok.client_id or "default")
-                eff_tier = str(claims.get("tier") or tier or "free")
+                eff_user_id: str | None = _token_user_id(tok) or "default"
+                eff_tier: str | None = str(claims.get("tier") or "free")
+            else:
+                eff_user_id = user_id
+                eff_tier = tier
             return await asyncio.to_thread(job_queue.list_jobs, eff_user_id, limit, eff_tier)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
@@ -474,12 +740,12 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             Field(
                 description=(
                     "Optional nested dict deep-merged into config.json for analysis, e.g. "
-                    "{'detection': {'max_clips': 5, 'clip_len_sec': 25}, 'asr': {'model': 'small'}}."
+                    "{'detection': {'max_clips': 5}, 'asr': {'model': 'small'}}."
                 )
             ),
         ] = None,
     ) -> dict[str, Any]:
-        """Detect and rank candidate [start, end] highlight windows without rendering video. Returns {ok, source, duration, candidates} or {error}."""
+        """Analyze a video/VOD and return ranked highlight [start, end] candidates without rendering MP4s."""
         try:
             if get_access_token() is not None and not _is_http_url(source):
                 return {"error": _REMOTE_URL_ERROR}
@@ -538,8 +804,12 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 )
             ),
         ] = None,
+        export_kits: Annotated[
+            bool,
+            Field(description="When true, generate cover.jpg, post.txt, and .kit.zip Publish Kit alongside the MP4."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Synchronously render one [start, end] 9:16 vertical clip. Returns {ok, clip, download_url?, meta, music_credit, start, end, hook, mode} or {error}."""
+        """Synchronously render one [start, end] 9:16 vertical clip. Returns {ok, clip, download_url?, meta, music_credit, start, end, hook, mode, kit_path?} or {error}."""
         try:
             if get_access_token() is not None and not _is_http_url(source):
                 return {"error": _REMOTE_URL_ERROR}
@@ -557,6 +827,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 bg_music=bg_music,
                 require_absolute_local=True,
                 overrides=overrides,
+                export_kits=bool(export_kits),
             )
             return _attach_download_urls(res, config.server.public_base_url)
         except Exception as exc:  # noqa: BLE001
@@ -571,8 +842,17 @@ def _parse_bool_env(val: str | None) -> bool | None:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_first(*names: str) -> str | None:
+    for name in names:
+        val = os.environ.get(name)
+        if val is not None and val.strip():
+            return val.strip()
+    return None
+
+
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Dropzone Stream Clipper MCP Server")
+    parser = argparse.ArgumentParser(prog="quik-clip-mcp", description="QuiK-Clip Universal MCP Server")
+    parser.add_argument("-V", "--version", action="version", version=f"{PACKAGE_DIST_NAME} {get_version()}")
     parser.add_argument("--config", default=None, help="Path to config.json")
     parser.add_argument("--transport", choices=_VALID_TRANSPORTS, default=None)
     parser.add_argument("--host", default=None)
@@ -582,22 +862,22 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--public-base-url", default=None)
     args = parser.parse_args(argv)
 
-    cfg_path = args.config or os.environ.get("DROPZONE_CONFIG")
+    cfg_path = args.config or _env_first("QUIK_CLIP_CONFIG", "DROPZONE_CONFIG")
     cfg = load_config(cfg_path)
 
-    transport = args.transport or os.environ.get("DROPZONE_TRANSPORT") or cfg.server.transport
-    host = args.host or os.environ.get("DROPZONE_HOST") or cfg.server.host
-    env_port = os.environ.get("DROPZONE_PORT")
+    transport = args.transport or _env_first("QUIK_CLIP_TRANSPORT", "DROPZONE_TRANSPORT") or cfg.server.transport
+    host = args.host or _env_first("QUIK_CLIP_HOST", "DROPZONE_HOST") or cfg.server.host
+    env_port = _env_first("QUIK_CLIP_PORT", "DROPZONE_PORT")
     port = args.port if args.port is not None else (int(env_port) if env_port else cfg.server.port)
-    path = args.path or os.environ.get("DROPZONE_MCP_PATH") or cfg.server.path
-    env_stateless = _parse_bool_env(os.environ.get("DROPZONE_STATELESS_HTTP"))
+    path = args.path or _env_first("QUIK_CLIP_MCP_PATH", "DROPZONE_MCP_PATH") or cfg.server.path
+    env_stateless = _parse_bool_env(_env_first("QUIK_CLIP_STATELESS_HTTP", "DROPZONE_STATELESS_HTTP"))
     stateless = args.stateless if args.stateless is not None else (
         env_stateless if env_stateless is not None else cfg.server.stateless_http
     )
     public_base_url = (
         args.public_base_url
         if args.public_base_url is not None
-        else (os.environ.get("DROPZONE_PUBLIC_BASE_URL") or cfg.server.public_base_url)
+        else (_env_first("QUIK_CLIP_PUBLIC_BASE_URL", "DROPZONE_PUBLIC_BASE_URL") or cfg.server.public_base_url)
     )
 
     cfg = apply_overrides(

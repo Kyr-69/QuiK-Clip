@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ROOT_DIR = Path(__file__).resolve().parents[2]
+from .paths import get_data_root, resolve_model_path
+
+DEFAULT_ROOT_DIR = get_data_root()
 
 DEFAULT_FILLER_WORDS: tuple[str, ...] = (
     "uh", "um", "umm", "uhh", "er", "ah", "yeah", "yep", "nah",
@@ -356,6 +358,9 @@ class Config:
         p = Path(raw)
         return p if p.is_absolute() else (self.root_dir / p).resolve()
 
+    def resolve_model(self, raw: str | Path) -> Path:
+        return resolve_model_path(raw, self.root_dir)
+
 
 def _merge_dict(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     out = dict(base)
@@ -593,7 +598,11 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
                     "user_id": str(meta.get("user_id", "default")),
                     "tier": str(meta.get("tier", "free")),
                 }
-    env_keys_raw = os.environ.get("DROPZONE_API_KEYS_JSON", "").strip()
+    env_keys_raw = (
+        os.environ.get("QUIK_CLIP_API_KEYS_JSON")
+        or os.environ.get("DROPZONE_API_KEYS_JSON")
+        or ""
+    ).strip()
     if env_keys_raw:
         env_keys = json.loads(env_keys_raw)
         if isinstance(env_keys, dict):
@@ -817,7 +826,7 @@ def load_config(
     overrides: dict[str, Any] | None = None,
     root_dir: Path | None = None,
 ) -> Config:
-    base_root = (root_dir or DEFAULT_ROOT_DIR).resolve()
+    base_root = (root_dir or get_data_root()).resolve()
     data: dict[str, Any] = {}
     if path is not None:
         cfg_path = Path(path)

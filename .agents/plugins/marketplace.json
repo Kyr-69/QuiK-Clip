@@ -1,0 +1,20 @@
+{
+  "name": "quik-clip",
+  "interface": {
+    "displayName": "QuiK-Clip"
+  },
+  "plugins": [
+    {
+      "name": "quik-clip",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "NONE"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
