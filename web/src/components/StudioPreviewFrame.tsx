@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { Volume2, VolumeX } from 'lucide-react';
+import DecryptedText from '@/components/DecryptedText';
 import type { ReframeModeSpec } from '@/data/quikClipData';
 
 interface StudioPreviewFrameProps {
@@ -64,7 +65,14 @@ export function StudioPreviewFrame({ mode }: StudioPreviewFrameProps) {
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#FF0033]" aria-hidden="true" />
           <span className="truncate text-xs font-medium text-[#F4F4F5]">{mode.shortLabel}</span>
           <span className="hidden font-mono text-[11px] tabular-nums text-[#A1A1AA] sm:inline">
-            {mode.timecode}
+            <DecryptedText
+              key={mode.timecode}
+              text={mode.timecode}
+              animateOn="view"
+              sequential
+              speed={28}
+              scrambleColor="#FF0033"
+            />
           </span>
         </div>
 

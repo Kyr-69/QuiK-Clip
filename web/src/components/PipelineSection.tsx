@@ -1,3 +1,5 @@
+import SpotlightCard from '@/components/SpotlightCard';
+import DecryptedText from '@/components/DecryptedText';
 import { PIPELINE_STAGES } from '@/data/quikClipData';
 
 export function PipelineSection() {
@@ -18,20 +20,36 @@ export function PipelineSection() {
         </div>
 
         <div className="mt-10 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-          {PIPELINE_STAGES.map(stage => (
-            <div
+          {PIPELINE_STAGES.map((stage, idx) => (
+            <SpotlightCard
               key={stage.step}
-              className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-[#111114] p-5"
+              theme="dark"
+              spotlightColor={idx % 2 === 0 ? '#FF0033' : '#9146FF'}
+              intensity={0.4}
+              spotlightSize={280}
+              borderGlow={0.45}
+              ambient={false}
+              flare={false}
+              grain={0}
+              className="flex flex-col justify-between"
             >
               <div>
-                <span className="font-mono text-xs tabular-nums text-[#71717A]">{stage.step}</span>
+                <span className="font-mono text-xs tabular-nums text-[#71717A]">
+                  <DecryptedText
+                    text={stage.step}
+                    animateOn="inViewHover"
+                    sequential
+                    speed={40}
+                    scrambleColor={idx % 2 === 0 ? '#FF0033' : '#9146FF'}
+                  />
+                </span>
                 <h3 className="mt-3 text-base font-medium text-[#F4F4F5]">{stage.title}</h3>
                 <p className="mt-2 text-sm leading-relaxed text-[#A1A1AA]">{stage.detail}</p>
               </div>
               <p className="mt-6 border-t border-white/[0.08] pt-3 font-mono text-[11px] text-[#71717A]">
                 {stage.artifacts}
               </p>
-            </div>
+            </SpotlightCard>
           ))}
         </div>
       </div>

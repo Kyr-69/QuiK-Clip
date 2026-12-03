@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Github, Menu, X } from 'lucide-react';
+import ClickSpark from '@/components/ClickSpark';
 import { HeroSection } from '@/components/HeroSection';
 import { MetricsAndStack } from '@/components/MetricsAndStack';
 import { ReframeModesSection } from '@/components/ReframeModesSection';
@@ -52,7 +53,14 @@ export default function App() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-[#0B0B0D] text-[#F4F4F5]">
+    <ClickSpark
+      sparkColor={['#FF0033', '#9146FF', '#F4F4F5']}
+      sparkSize={8}
+      sparkRadius={16}
+      sparkCount={7}
+      duration={360}
+    >
+      <div className="min-h-screen bg-[#0B0B0D] text-[#F4F4F5]">
       <header className="sticky top-0 z-50 border-b border-white/[0.08] bg-[#0B0B0D]/90 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-6">
           <a href="#overview" className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#F4F4F5]">
@@ -158,5 +166,6 @@ export default function App() {
         </div>
       </footer>
     </div>
+    </ClickSpark>
   );
 }
