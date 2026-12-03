@@ -294,6 +294,23 @@ npm run build   # Type-check & production build -> web/dist/
 
 ---
 
+## Privacy
+
+QuiK-Clip runs **100% locally** with **zero telemetry, analytics, or user tracking**. Network requests only occur when you pass a remote URL to `yt-dlp`, download Whisper/YOLO weights on first run, or explicitly opt into `QUIK_CLIP_LLM_BASE_URL` for hook polishing.
+
+---
+
+## Credits & Acknowledgments
+
+QuiK-Clip builds on and draws inspiration from these open-source projects:
+
+- **Packaging & MCP Inspiration**: [AutoClip](https://github.com/zhouxiaoka/autoclip) (`zhouxiaoka/autoclip`) — inspired `uvx` / MCP Registry packaging (`server.json`, `.mcp.json`), stage-stamp resume (`pipeline_stamp.json`), async `cancel_job` / `poll_after_sec` lifecycle, local recording discovery, and Publish Kits / CMX 3600 EDL exports.
+- **Core Pipeline**: [FFmpeg](https://ffmpeg.org/), [Ultralytics YOLOv11](https://github.com/ultralytics/ultralytics), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [PySceneDetect](https://github.com/Breakthrough/PySceneDetect), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [auto-editor](https://github.com/WyattBlue/auto-editor), [TwitchDownloader](https://github.com/lay295/TwitchDownloader), [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk), and [HyperFrames](https://www.npmjs.com/package/hyperframes).
+- **Web UI & Design**: [React Bits](https://github.com/DavidHDev/react-bits) (`DotGrid`, `RotatingText`, `SpotlightCard`, `DecryptedText`, `ClickSpark`), [Lucide](https://lucide.dev/), and [unslop](https://heydamir.design/unslop) by Damir Sokolovsky (`@heydamir`, CC BY 4.0).
+- **Fonts & Audio Attribution**: [Fira Sans](https://github.com/mozilla/Fira) & [Noto Sans](https://github.com/notofonts/noto-fonts) (OFL), plus DMCA-safe attribution templates for StreamBeats, Lukrembo, massobeats, and Kevin MacLeod (Incompetech) in [`assets/music/CATALOG.json`](assets/music/CATALOG.json).
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE) — Copyright (c) 2026 Kyr-69.
