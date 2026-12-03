@@ -1,33 +1,77 @@
+/* Hallmark · v2.0.0 · genre: atmospheric · redesign: polish · theme: brand · signature: live 9:16 NLE studio monitor */
+/* Hallmark · critique: replaced hex literals with @theme tokens, switched to overflow-x: clip, added poster frames, themed selection/scrollbar, added reduced-motion & control states */
 @import "tailwindcss";
 
 @theme {
   --color-bg-base: #0B0B0D;
   --color-bg-surface: #111114;
   --color-bg-raised: #17171C;
-  --color-border-hairline: rgba(244, 244, 245, 0.08);
+  --color-bg-hover: #1F1F26;
+  --color-border-hairline: rgba(244, 244, 245, 0.09);
+  --color-border-strong: rgba(244, 244, 245, 0.16);
   --color-text-primary: #F4F4F5;
   --color-text-secondary: #A1A1AA;
   --color-text-muted: #71717A;
   --color-accent: #FF0033;
+  --color-accent-ink: #0B0B0D;
   --color-stream: #9146FF;
+  --color-mask: #0B0B0D;
   --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 @layer base {
   html {
-    background-color: #0B0B0D;
-    color: #F4F4F5;
+    background-color: var(--color-bg-base);
+    color: var(--color-text-primary);
     scroll-behavior: smooth;
     color-scheme: dark;
+    overflow-x: clip;
+    scrollbar-color: var(--color-border-strong) var(--color-bg-base);
   }
 
   body {
-    background-color: #0B0B0D;
-    color: #F4F4F5;
+    background-color: var(--color-bg-base);
+    color: var(--color-text-primary);
     font-family: var(--font-sans);
-    overflow-x: hidden;
+    overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: var(--color-accent);
+    color: var(--color-accent-ink);
+  }
+
+  button:active:not(:disabled),
+  a:active {
+    transform: scale(0.985);
+  }
+
+  button:disabled,
+  [aria-disabled="true"] {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-text-primary);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }

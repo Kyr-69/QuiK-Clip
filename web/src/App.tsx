@@ -17,9 +17,9 @@ const NAV_LINKS = [
 
 function QuiKClipMark() {
   return (
-    <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5" aria-hidden="true">
-      <rect x="4" y="2" width="16" height="20" rx="3.5" stroke="#F4F4F5" strokeWidth="1.75" />
-      <path d="M10 8.5L16 12L10 15.5V8.5Z" fill="#FF0033" />
+    <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5 text-text-primary" aria-hidden="true">
+      <rect x="4" y="2" width="16" height="20" rx="3.5" stroke="currentColor" strokeWidth="1.75" />
+      <path d="M10 8.5L16 12L10 15.5V8.5Z" fill="var(--color-accent)" />
     </svg>
   );
 }
@@ -60,10 +60,13 @@ export default function App() {
       sparkCount={7}
       duration={360}
     >
-      <div className="min-h-screen bg-[#0B0B0D] text-[#F4F4F5]">
-      <header className="sticky top-0 z-50 border-b border-white/[0.08] bg-[#0B0B0D]/90 backdrop-blur-md">
+      <div className="min-h-screen bg-bg-base text-text-primary">
+      <header className="sticky top-0 z-50 border-b border-border-hairline bg-bg-base/90 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-6">
-          <a href="#overview" className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#F4F4F5]">
+          <a
+            href="#overview"
+            className="inline-flex items-center gap-2.5 rounded-md text-sm font-semibold text-text-primary transition-transform duration-150 active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40"
+          >
             <QuiKClipMark />
             <span>QuiK-Clip</span>
           </a>
@@ -76,8 +79,8 @@ export default function App() {
                   key={item.href}
                   href={item.href}
                   onClick={() => setActiveHref(item.href)}
-                  className={`text-sm transition-colors duration-150 ${
-                    active ? 'text-[#F4F4F5]' : 'text-[#A1A1AA] hover:text-[#F4F4F5]'
+                  className={`rounded-md text-sm transition-colors duration-150 active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40 ${
+                    active ? 'text-text-primary' : 'text-text-secondary hover:text-text-primary'
                   }`}
                 >
                   {item.label}
@@ -91,9 +94,9 @@ export default function App() {
               href={GITHUB_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex h-8 items-center gap-2 rounded-lg border border-white/[0.1] bg-[#111114] px-3 text-xs font-medium text-[#F4F4F5] transition-colors duration-150 hover:bg-[#17171C] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F4F4F5]/40"
+              className="inline-flex h-8 items-center gap-2 rounded-lg border border-border-strong bg-bg-surface px-3 text-xs font-medium text-text-primary transition-colors duration-150 hover:bg-bg-hover active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40"
             >
-              <Github className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} aria-hidden="true" />
+              <Github className="h-4 w-4 text-text-secondary" strokeWidth={1.5} aria-hidden="true" />
               <span>GitHub</span>
             </a>
 
@@ -102,7 +105,7 @@ export default function App() {
               onClick={() => setMenuOpen(prev => !prev)}
               aria-label={menuOpen ? 'Close menu' : 'Open menu'}
               aria-expanded={menuOpen}
-              className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/[0.1] bg-[#111114] text-[#F4F4F5] md:hidden"
+              className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-border-strong bg-bg-surface text-text-primary transition-colors duration-150 hover:bg-bg-hover active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40 md:hidden"
             >
               {menuOpen ? (
                 <X className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
@@ -115,7 +118,7 @@ export default function App() {
 
         {menuOpen && (
           <nav
-            className="border-t border-white/[0.08] bg-[#0B0B0D] px-6 py-3 md:hidden"
+            className="border-t border-border-hairline bg-bg-base px-6 py-3 md:hidden"
             aria-label="Mobile navigation"
           >
             <div className="flex flex-col gap-1">
@@ -127,7 +130,7 @@ export default function App() {
                     setActiveHref(item.href);
                     setMenuOpen(false);
                   }}
-                  className="rounded-lg px-2 py-2 text-sm text-[#A1A1AA] transition-colors hover:bg-[#17171C] hover:text-[#F4F4F5]"
+                  className="rounded-lg px-2 py-2 text-sm text-text-secondary transition-colors duration-150 hover:bg-bg-hover hover:text-text-primary active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40"
                 >
                   {item.label}
                 </a>
@@ -145,22 +148,26 @@ export default function App() {
         <QuickstartMcpSection />
       </main>
 
-      <footer className="border-t border-white/[0.08] bg-[#0B0B0D] py-8">
-        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-4 px-6 text-xs text-[#71717A] sm:flex-row sm:items-center">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <QuiKClipMark />
-            <span className="font-medium text-[#F4F4F5]">QuiK-Clip</span>
-            <span className="font-mono tabular-nums">v{PACKAGE_VERSION}</span>
-            <span>·</span>
-            <span>MIT license · Local-first stream clipper and MCP server</span>
+      <footer className="border-t border-border-hairline bg-bg-base py-8">
+        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-4 px-6 text-xs text-text-muted sm:flex-row sm:items-center">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <span className="inline-flex items-center gap-2">
+              <QuiKClipMark />
+              <span className="font-medium text-text-primary">QuiK-Clip</span>
+              <span className="tabular-nums text-text-secondary">v{PACKAGE_VERSION}</span>
+            </span>
+            <span className="sm:border-l sm:border-border-hairline sm:pl-4">MIT license</span>
+            <span className="sm:border-l sm:border-border-hairline sm:pl-4">
+              Local-first stream clipper and MCP server
+            </span>
           </div>
           <a
             href={GITHUB_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 font-mono text-xs text-[#A1A1AA] transition-colors duration-150 hover:text-[#F4F4F5]"
+            className="inline-flex items-center gap-1.5 rounded-md text-xs text-text-secondary transition-colors duration-150 hover:text-text-primary active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40"
           >
-            <Github className="h-4 w-4 text-[#71717A]" strokeWidth={1.5} aria-hidden="true" />
+            <Github className="h-4 w-4 text-text-muted" strokeWidth={1.5} aria-hidden="true" />
             <span>github.com/Kyr-69/QuiK-Clip</span>
           </a>
         </div>

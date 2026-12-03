@@ -669,7 +669,7 @@ const DotGrid = ({
 
   return (
     <div className={`dot-grid ${className}`.trim()} style={style}>
-      <canvas ref={canvasRef} className="dot-grid__canvas" />
+      <canvas ref={canvasRef} className="dot-grid__canvas" aria-hidden="true" />
     </div>
   );
 };

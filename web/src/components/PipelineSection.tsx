@@ -4,16 +4,15 @@ import { PIPELINE_STAGES } from '@/data/quikClipData';
 
 export function PipelineSection() {
   return (
-    <section id="pipeline" className="border-b border-white/[0.08] bg-[#0B0B0D] py-20">
+    <section id="pipeline" className="border-b border-border-hairline bg-bg-base py-20">
       <div className="mx-auto max-w-6xl px-6">
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-          <div>
-            <p className="text-sm font-medium text-[#A1A1AA]">Pipeline</p>
-            <h2 className="mt-2 text-3xl font-semibold tracking-[-0.02em] text-[#F4F4F5]">
+          <div className="min-w-0">
+            <h2 className="min-w-0 break-words text-3xl font-semibold tracking-[-0.02em] text-text-primary">
               Four deterministic stages from VOD to Publish Kit
             </h2>
           </div>
-          <p className="max-w-sm text-sm leading-relaxed text-[#A1A1AA]">
+          <p className="max-w-sm text-sm leading-relaxed text-text-secondary">
             Stage stamps cache audio and ASR work in your data folder, so switching clip modes or
             background presets skips upstream analysis.
           </p>
@@ -24,7 +23,7 @@ export function PipelineSection() {
             <SpotlightCard
               key={stage.step}
               theme="dark"
-              spotlightColor={idx % 2 === 0 ? '#FF0033' : '#9146FF'}
+              spotlightColor={idx % 2 === 0 ? 'var(--color-accent)' : 'var(--color-stream)'}
               intensity={0.4}
               spotlightSize={280}
               borderGlow={0.45}
@@ -34,21 +33,28 @@ export function PipelineSection() {
               className="flex flex-col justify-between"
             >
               <div>
-                <span className="font-mono text-xs tabular-nums text-[#71717A]">
+                <span className="font-mono text-xs tabular-nums text-text-muted">
                   <DecryptedText
                     text={stage.step}
                     animateOn="inViewHover"
                     sequential
                     speed={40}
-                    scrambleColor={idx % 2 === 0 ? '#FF0033' : '#9146FF'}
+                    scrambleColor={idx % 2 === 0 ? 'var(--color-accent)' : 'var(--color-stream)'}
                   />
                 </span>
-                <h3 className="mt-3 text-base font-medium text-[#F4F4F5]">{stage.title}</h3>
-                <p className="mt-2 text-sm leading-relaxed text-[#A1A1AA]">{stage.detail}</p>
+                <h3 className="mt-3 text-base font-medium text-text-primary">{stage.title}</h3>
+                <p className="mt-2 text-sm leading-relaxed text-text-secondary">{stage.detail}</p>
               </div>
-              <p className="mt-6 border-t border-white/[0.08] pt-3 font-mono text-[11px] text-[#71717A]">
-                {stage.artifacts}
-              </p>
+              <div className="mt-6 flex flex-wrap gap-1.5 border-t border-border-hairline pt-3">
+                {stage.artifacts.map(artifact => (
+                  <code
+                    key={artifact}
+                    className="rounded border border-border-hairline bg-bg-raised px-1.5 py-0.5 font-mono text-[11px] text-text-muted"
+                  >
+                    {artifact}
+                  </code>
+                ))}
+              </div>
             </SpotlightCard>
           ))}
         </div>

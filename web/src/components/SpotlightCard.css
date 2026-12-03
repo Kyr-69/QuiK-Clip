@@ -34,12 +34,12 @@
   z-index: 1;
   padding: 1px;
   -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
+    linear-gradient(var(--color-mask) 0 0) content-box,
+    linear-gradient(var(--color-mask) 0 0);
   -webkit-mask-composite: xor;
   mask:
-    linear-gradient(#000 0 0) content-box exclude,
-    linear-gradient(#000 0 0);
+    linear-gradient(var(--color-mask) 0 0) content-box exclude,
+    linear-gradient(var(--color-mask) 0 0);
 }
 
 .spotlight-card__border {

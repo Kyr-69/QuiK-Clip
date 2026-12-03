@@ -10,13 +10,14 @@ export interface ReframeModeSpec {
   cliFlag: string;
   timecode: string;
   videoSrc: string;
+  posterSrc: string;
 }
 
 export interface PipelineStageSpec {
   step: string;
   title: string;
   detail: string;
-  artifacts: string;
+  artifacts: string[];
 }
 
 export interface SpecMetric {
@@ -52,7 +53,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     bestFor: 'Gaming streams, live reactions, commentary',
     cliFlag: '--mode greenscreen',
     timecode: '00:13:35 -> 00:14:05',
-    videoSrc: './clips/greenscreen.mp4'
+    videoSrc: './clips/greenscreen.mp4',
+    posterSrc: './clips/greenscreen.jpg'
   },
   {
     id: 'track',
@@ -64,7 +66,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     bestFor: 'IRL streams, vlogs, tutorials, solo commentary',
     cliFlag: '--mode track',
     timecode: '00:08:12 -> 00:08:42',
-    videoSrc: './clips/track.mp4'
+    videoSrc: './clips/track.mp4',
+    posterSrc: './clips/track.jpg'
   },
   {
     id: 'split',
@@ -76,7 +79,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     bestFor: 'Twitch VODs, horror games, reaction moments',
     cliFlag: '--mode split',
     timecode: '00:41:10 -> 00:41:40',
-    videoSrc: './clips/split.mp4'
+    videoSrc: './clips/split.mp4',
+    posterSrc: './clips/split.jpg'
   },
   {
     id: 'blur',
@@ -88,7 +92,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     bestFor: 'HUD-heavy esports, slides, cinematic plays',
     cliFlag: '--mode blur',
     timecode: '01:02:18 -> 01:02:48',
-    videoSrc: './clips/blur.mp4'
+    videoSrc: './clips/blur.mp4',
+    posterSrc: './clips/blur.jpg'
   },
   {
     id: 'dual',
@@ -100,7 +105,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     bestFor: 'Podcasts, interviews, co-op streams, debates',
     cliFlag: '--mode dual',
     timecode: '00:24:05 -> 00:24:35',
-    videoSrc: './clips/dual.mp4'
+    videoSrc: './clips/dual.mp4',
+    posterSrc: './clips/dual.jpg'
   }
 ];
 
@@ -144,28 +150,28 @@ export const PIPELINE_STAGES: PipelineStageSpec[] = [
     title: 'Ingest & stage cache',
     detail:
       'Accepts local OBS recordings or YouTube/Twitch URLs. Pulls audio, heatmaps, and live chat first and records a pipeline stamp so reruns skip completed stages.',
-    artifacts: '16 kHz WAV · live_chat · pipeline_stamp.json'
+    artifacts: ['16 kHz WAV', 'live_chat', 'pipeline_stamp.json']
   },
   {
     step: '02',
     title: 'Multi-signal scoring',
     detail:
       'Combines RMS dBFS energy, spectral centroid peaks, PySceneDetect cuts, YouTube most-replayed heatmaps, chat spike velocity, and word-level Whisper transcripts.',
-    artifacts: 'Ranked [start, end] windows · sentence snap'
+    artifacts: ['Ranked [start, end] windows', 'sentence snap']
   },
   {
     step: '03',
     title: 'Vertical reframing',
     detail:
       'Runs corner facecam detection, YOLOv11-seg person cutout with temporal smoothing, or 20 Hz ByteTrack fluid-head panning tailored to the selected layout mode.',
-    artifacts: 'greenscreen · track · split · blur · dual'
+    artifacts: ['greenscreen', 'track', 'split', 'blur', 'dual']
   },
   {
     step: '04',
     title: 'Single-pass master & kit',
     detail:
       'Burns word-synced ASS karaoke captions, ducks DMCA-safe music with sidechain compression and limiter, and exports a Publish Kit with cover frame, post copy, and CMX 3600 EDL.',
-    artifacts: '.mp4 · .cover.jpg · .post.txt · .edl · .kit.zip'
+    artifacts: ['.mp4', '.cover.jpg', '.post.txt', '.edl', '.kit.zip']
   }
 ];
 
