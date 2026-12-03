@@ -11,6 +11,8 @@ from typing import Any
 
 import cv2
 import numpy as np
+from scipy.interpolate import PchipInterpolator
+from scipy.ndimage import gaussian_filter1d
 
 
 def build_blur_stack_filter(
@@ -341,11 +343,13 @@ def _smooth_track_trajectory(
     max_x: float,
     shift_thresh: float = 160.0,
     min_hold_sec: float = 0.75,
+    output_fps: int | None = None,
 ) -> list[tuple[float, float]]:
-    """Smooth crop X trajectory within each scene using deadzone hysteresis + critically-damped glide.
+    """Smooth crop X trajectory within each scene using median+Gaussian denoise and a cinema fluid-head spring.
 
     Scene-cut resets are instantaneous (no panning across a cut); within each scene, tiny jitter is
-    ignored inside the hysteresis deadzone and larger movements glide smoothly at sample_fps (15-20 Hz).
+    ignored inside the hysteresis deadzone, larger movements ease in/out smoothly with velocity and
+    acceleration limits (zero overshoot), and curves optionally upsample to output_fps via PCHIP.
     """
     del min_hold_sec  # Kept in signature for compatibility with existing callers/config.
     n_in = len(targets)
@@ -356,29 +360,34 @@ def _smooth_track_trajectory(
     dt = 1.0 / float(fps_eff)
     scene_bounds = sorted({0, n_in} | {max(1, min(n_in - 1, round(ct * fps_eff))) for ct in cut_times})
 
-    deadzone = max(24.0, min(56.0, shift_thresh * 0.28))
-    settle_zone = deadzone * 0.35
-    omega = 6.5  # Critically-damped angular frequency (~0.55s ease-in/out, zero overshoot)
-    max_speed = 900.0  # Velocity clamp in source px/sec
+    deadzone = max(28.0, min(64.0, shift_thresh * 0.30))
+    settle_zone = deadzone * 0.32
+    omega = 4.2  # Critically-damped angular frequency (~0.85s fluid-head glide, zero overshoot)
+    max_speed = 480.0  # Velocity clamp in source px/sec
+    max_accel = 1400.0  # Acceleration clamp in source px/sec^2
     max_step = max_speed * dt
+    max_dv = max_accel * dt
     exp_f = math.exp(-omega * dt)
 
+    out_fps_eff = int(output_fps) if output_fps is not None else None
     keyframes: list[tuple[float, float]] = []
-    last_emitted_x: float | None = None
 
     for a, b in pairwise(scene_bounds):
         if b <= a:
             continue
-        seg = np.clip(targets[a:b], min_x, max_x)
+        seg = np.asarray(np.clip(targets[a:b], min_x, max_x), dtype=np.float64)
         seg_len = len(seg)
 
-        # Small per-scene rolling median to suppress single-frame YOLO spikes without crossing cuts
-        half_win = max(1, round(fps_eff * 0.10))
+        # Per-scene rolling median + light Gaussian smooth to remove YOLO box jitter without crossing cuts
+        half_win = max(1, round(fps_eff * 0.14))
         filtered = np.empty(seg_len, dtype=np.float64)
         for k in range(seg_len):
             lo = max(0, k - half_win)
             hi = min(seg_len, k + half_win + 1)
             filtered[k] = float(np.median(seg[lo:hi]))
+        if seg_len >= 2:
+            sigma = max(0.8, fps_eff * 0.08)
+            filtered = np.clip(gaussian_filter1d(filtered, sigma=sigma, mode="nearest"), min_x, max_x)
 
         init_span = min(seg_len, max(1, round(fps_eff * 0.25)))
         cur_x = float(np.clip(np.median(filtered[:init_span]), min_x, max_x))
@@ -386,10 +395,9 @@ def _smooth_track_trajectory(
         vel = 0.0
         tracking = False
 
-        # Instantaneous reset at scene start (including t=0)
-        t0 = a / float(fps_eff)
-        keyframes.append((t0, cur_x))
-        last_emitted_x = cur_x
+        t_in = (a + np.arange(seg_len, dtype=np.float64)) / float(fps_eff)
+        x_in = np.empty(seg_len, dtype=np.float64)
+        x_in[0] = cur_x
 
         for k in range(1, seg_len):
             tgt = float(filtered[k])
@@ -406,6 +414,12 @@ def _smooth_track_trajectory(
             next_x = goal_x + (err + (vel + omega * err) * dt) * exp_f
             next_v = (vel - omega * (vel + omega * err) * dt) * exp_f
 
+            dv = float(np.clip(next_v - vel, -max_dv, max_dv))
+            clamped_v = float(np.clip(vel + dv, -max_speed, max_speed))
+            if clamped_v != next_v:
+                next_x = cur_x + 0.5 * (vel + clamped_v) * dt
+                next_v = clamped_v
+
             step = next_x - cur_x
             if abs(step) > max_step:
                 step = math.copysign(max_step, step)
@@ -414,10 +428,31 @@ def _smooth_track_trajectory(
 
             cur_x = float(np.clip(next_x, min_x, max_x))
             vel = next_v if min_x < cur_x < max_x else 0.0
+            x_in[k] = cur_x
 
-            if last_emitted_x is None or abs(cur_x - last_emitted_x) >= 0.5:
-                keyframes.append(((a + k) / float(fps_eff), cur_x))
-                last_emitted_x = cur_x
+        # Instantaneous reset at scene start (including t=0)
+        t0 = float(t_in[0])
+        x0_val = float(x_in[0])
+        keyframes.append((t0, x0_val))
+        last_emitted_x = x0_val
+
+        if seg_len >= 2:
+            if out_fps_eff is not None and out_fps_eff > fps_eff:
+                pchip = PchipInterpolator(t_in, x_in)
+                n_out = max(1, int(math.floor((t_in[-1] - t0) * out_fps_eff + 1e-9)))
+                t_emit = t0 + np.arange(1, n_out + 1, dtype=np.float64) / float(out_fps_eff)
+                if t_emit[-1] < t_in[-1] - 1e-6:
+                    t_emit = np.append(t_emit, t_in[-1])
+                x_emit = np.clip(pchip(t_emit), min_x, max_x)
+            else:
+                t_emit = t_in[1:]
+                x_emit = x_in[1:]
+
+            for t_val, x_val in zip(t_emit, x_emit):
+                xf = float(x_val)
+                if abs(xf - last_emitted_x) >= 0.25:
+                    keyframes.append((float(t_val), xf))
+                    last_emitted_x = xf
 
     if not keyframes:
         keyframes.append((0.0, float(np.clip(np.median(targets), min_x, max_x))))
@@ -625,6 +660,7 @@ def plan_track_sendcmd(
         max_x=clean_max_x,
         shift_thresh=shift_thresh,
         min_hold_sec=min_hold_sec,
+        output_fps=output_fps,
     )
 
     lines: list[str] = []
@@ -678,7 +714,7 @@ def render_greenscreen_cutout(
     batch_size: int = 32,
     seg_model: Any = None,
 ) -> Path:
-    """Render a clean rounded-rectangle facecam PiP overlay (crisp border + soft shadow) to BGRA FFV1 MKV."""
+    """Render a clean rounded-rectangle facecam PiP overlay (studio dual bezel + dual-stage shadow) to BGRA FFV1 MKV."""
     del seg_model_path, batch_size, seg_model  # Signature kept compatible; static mask needs no YOLO-seg.
 
     cx, cy, cw, ch = cam_box
@@ -686,46 +722,82 @@ def render_greenscreen_cutout(
     out_w = max(64, round(cw * scale) & ~1)
     out_h = max(64, target_height & ~1)
 
-    # Small even shadow padding around the rounded PiP box (bottom margin clears cutout_xy H-h+6 cleanly)
-    pad_left = 12
-    pad_top = 12
-    pad_right = 18
-    pad_bottom = 26
+    # Generous even shadow padding around the rounded PiP box so wide ambient blur never clips
+    pad_left = 20
+    pad_top = 16
+    pad_right = 20
+    pad_bottom = 34
     canvas_w = (out_w + pad_left + pad_right) & ~1
     canvas_h = (out_h + pad_top + pad_bottom) & ~1
 
-    # Precompute static anti-aliased rounded-rectangle mask, 2px crisp border, and soft drop shadow
-    corner_radius = min(22.0, out_w * 0.18, out_h * 0.18)
-    border_width = 2.0
-    border_mix = 0.85
-    border_bgr = np.array([255.0, 250.0, 246.0], dtype=np.float32)
+    # Precompute smoothstep-AA rounded-rectangle SDF, dual-layer studio bezel, and dual-stage shadow
+    corner_radius = min(28.0, out_w * 0.20, out_h * 0.20)
+    outer_rim_bgr = np.array([13.0, 11.0, 11.0], dtype=np.float32)  # #0B0B0D matte dark hairline
+    inner_rim_bgr = np.array([245.0, 244.0, 244.0], dtype=np.float32)  # Cool off-white glass sheen
+    shadow_bgr = np.array([8.0, 8.0, 10.0], dtype=np.float32)
 
     x0 = float(pad_left) + 0.5
     y0 = float(pad_top) + 0.5
     x1 = float(pad_left + out_w) - 0.5
     y1 = float(pad_top + out_h) - 0.5
 
+    def _smoothstep_aa(dist: np.ndarray) -> np.ndarray:
+        t = np.clip((0.625 - dist) / 1.25, 0.0, 1.0)
+        return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
     sdf = _rounded_rect_sdf(canvas_w, canvas_h, x0, y0, x1, y1, corner_radius)
-    box_alpha = np.clip(0.5 - sdf, 0.0, 1.0)
-    inner_alpha = np.clip(0.5 - (sdf + border_width), 0.0, 1.0)
-    border_cov = np.clip(box_alpha - inner_alpha, 0.0, 1.0)
+    box_alpha = _smoothstep_aa(sdf)
+    mid_alpha = _smoothstep_aa(sdf + 1.5)
+    inner_alpha = _smoothstep_aa(sdf + 3.0)
 
-    sdf_sh = _rounded_rect_sdf(canvas_w, canvas_h, x0 + 4.0, y0 + 7.0, x1 + 4.0, y1 + 7.0, corner_radius)
-    sh_raw = np.clip(0.5 - sdf_sh, 0.0, 1.0)
-    sh_alpha = cv2.GaussianBlur(sh_raw, (0, 0), sigmaX=7.0, sigmaY=7.0) * 0.58
-    sh_only = np.clip(sh_alpha * (1.0 - box_alpha), 0.0, 1.0)
+    # Outer 1.5px dark matte hairline rim (sdf in [-1.5, 0]) + inner 1.5px glass sheen rim (sdf in [-3.0, -1.5])
+    outer_rim_cov = np.clip(box_alpha - mid_alpha, 0.0, 1.0)
+    inner_rim_cov = np.clip(mid_alpha - inner_alpha, 0.0, 1.0)
 
+    py = np.arange(canvas_h, dtype=np.float32) + 0.5
+    v_grad = np.clip((py - y0) / max(1.0, y1 - y0), 0.0, 1.0)
+    inner_rim_opacity = (0.42 + (0.16 - 0.42) * v_grad)[:, None]
+
+    outer_rim_a = outer_rim_cov * np.float32(0.80)
+    inner_rim_a = inner_rim_cov * inner_rim_opacity
+    cam_a = np.clip(box_alpha - outer_rim_a - inner_rim_a, 0.0, 1.0)
+
+    # Dual-stage drop shadow: tight contact shadow + wide soft ambient shadow, masked outside box_alpha
+    sdf_sh1 = _rounded_rect_sdf(canvas_w, canvas_h, x0, y0 + 2.5, x1, y1 + 2.5, corner_radius)
+    sh1_raw = _smoothstep_aa(sdf_sh1)
+    s1 = np.clip(
+        cv2.GaussianBlur(sh1_raw, (0, 0), sigmaX=3.5, sigmaY=3.5, borderType=cv2.BORDER_CONSTANT) * 0.38,
+        0.0,
+        1.0,
+    )
+
+    sdf_sh2 = _rounded_rect_sdf(canvas_w, canvas_h, x0, y0 + 9.0, x1, y1 + 9.0, corner_radius)
+    sh2_raw = _smoothstep_aa(sdf_sh2)
+    s2 = np.clip(
+        cv2.GaussianBlur(sh2_raw, (0, 0), sigmaX=13.0, sigmaY=13.0, borderType=cv2.BORDER_CONSTANT) * 0.34,
+        0.0,
+        1.0,
+    )
+
+    sh_combined = 1.0 - (1.0 - s1) * (1.0 - s2)
+    sh_only = np.clip(sh_combined * (1.0 - box_alpha), 0.0, 1.0)
+
+    # Premultiplied composite (cam + inner rim + outer rim + shadow) cleanly un-premultiplied by total_a
     total_a = np.clip(box_alpha + sh_only, 0.0, 1.0)
     alpha_u8 = np.clip(np.round(total_a * 255.0), 0.0, 255.0).astype(np.uint8)
     inv_a = np.where(total_a > 1e-5, 1.0 / np.maximum(total_a, 1e-5), 0.0).astype(np.float32)
 
+    static_premul = (
+        inner_rim_a[:, :, None] * inner_rim_bgr[None, None, :]
+        + outer_rim_a[:, :, None] * outer_rim_bgr[None, None, :]
+        + sh_only[:, :, None] * shadow_bgr[None, None, :]
+    )
+    static_straight = static_premul * inv_a[:, :, None]
+
     y_slice = slice(pad_top, pad_top + out_h)
     x_slice = slice(pad_left, pad_left + out_w)
-    roi_cam_gain = ((box_alpha - border_mix * border_cov) * inv_a)[y_slice, x_slice, None].astype(np.float32)
-    roi_border_add = (
-        ((border_mix * border_cov) * inv_a)[y_slice, x_slice, None].astype(np.float32)
-        * border_bgr[None, None, :]
-    )
+    roi_cam_gain = (cam_a * inv_a)[y_slice, x_slice, None].astype(np.float32)
+    roi_static_add = static_straight[y_slice, x_slice, :].astype(np.float32)
 
     # Decode cropped webcam ROI at full output FPS
     dec_cmd = [
@@ -748,6 +820,7 @@ def render_greenscreen_cutout(
     frame_bytes = out_w * out_h * 3
 
     bgra = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
+    bgra[:, :, :3] = np.clip(np.round(static_straight), 0.0, 255.0).astype(np.uint8)
     bgra[:, :, 3] = alpha_u8
 
     try:
@@ -758,7 +831,7 @@ def render_greenscreen_cutout(
             if len(buf) < frame_bytes:
                 break
             fr = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3)).astype(np.float32)
-            comp = fr * roi_cam_gain + roi_border_add
+            comp = fr * roi_cam_gain + roi_static_add
             bgra[y_slice, x_slice, :3] = np.clip(comp, 0.0, 255.0).astype(np.uint8)
             enc_proc.stdin.write(bgra.tobytes())
     finally:

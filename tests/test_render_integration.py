@@ -16,6 +16,7 @@ from dropzone_clipper.reframe import (
     build_blur_stack_filter,
     build_dual_cam_filter,
     build_split_stack_filter,
+    render_greenscreen_cutout,
 )
 from dropzone_clipper.render import (
     build_ass_header,
@@ -256,19 +257,27 @@ def test_template_filters_render_cleanly(tmp_path: Path) -> None:
 
 
 def test_hook_ass_styling_mode_placement_and_animation(tmp_path: Path) -> None:
+    expected_hook_bg = (
+        "Style: HookBg,Fira Sans,58,&H24100C0B,&H24100C0B,&H40342C2A,&H00000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,7,0,0,0,1"
+    )
     for top_mode in ("greenscreen", "track", "blur"):
         hdr = build_ass_header(CaptionsConfig(), RenderConfig(), mode=top_mode)
         assert (
-            "Style: Hook,Fira Sans,62,&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,"
-            "-1,0,0,0,100,100,1,0,1,7,3,8,70,70,120,1"
+            "Style: Hook,Fira Sans,58,&H00FFFFFF,&H00FFFFFF,&H00000000,&H70000000,"
+            "-1,0,0,0,100,100,1,0,1,3,2,8,80,80,210,1"
         ) in hdr
+        assert expected_hook_bg in hdr
 
     for divider_mode in ("split", "dual"):
         hdr = build_ass_header(CaptionsConfig(), RenderConfig(), mode=divider_mode)
         assert (
-            "Style: Hook,Fira Sans,62,&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,"
-            "-1,0,0,0,100,100,1,0,1,7,3,5,70,70,0,1"
+            "Style: Hook,Fira Sans,58,&H00FFFFFF,&H00FFFFFF,&H00000000,&H70000000,"
+            "-1,0,0,0,100,100,1,0,1,3,2,5,80,80,0,1"
         ) in hdr
+        assert expected_hook_bg in hdr
+
+    pop_fx = r"\fad(100,220)\fscx86\fscy86\t(0,110,\fscx104\fscy104)\t(110,190,\fscx100\fscy100)"
 
     ass_long = tmp_path / "hook_long.ass"
     write_ass_captions(
@@ -279,9 +288,17 @@ def test_hook_ass_styling_mode_placement_and_animation(tmp_path: Path) -> None:
         hook_text="YOU WANT XBOX OR PLAYSTATION",
         mode="dual",
     )
-    long_txt = ass_long.read_text(encoding="utf-8")
-    assert r"{\fad(150,250)\fscx92\fscy92\t(0,160,\fscx100\fscy100)}" in long_txt
-    assert r"YOU WANT XBOX\NOR PLAYSTATION" in long_txt
+    long_lines = ass_long.read_text(encoding="utf-8").splitlines()
+    layer1_long = [ln for ln in long_lines if ln.startswith("Dialogue: 1,") and ",HookBg," in ln]
+    layer2_long = [ln for ln in long_lines if ln.startswith("Dialogue: 2,") and ",HookBg," in ln]
+    layer3_long = [ln for ln in long_lines if ln.startswith("Dialogue: 3,") and ",Hook," in ln]
+    assert len(layer1_long) == 1
+    assert len(layer2_long) == 1
+    assert len(layer3_long) == 1
+    assert r"\p1}" in layer1_long[0] and pop_fx in layer1_long[0]
+    assert r"\1c&H003300FF&" in layer2_long[0] and r"\p1}" in layer2_long[0] and pop_fx in layer2_long[0]
+    assert pop_fx in layer3_long[0]
+    assert r"YOU WANT XBOX\N{\1c&H0026E0FF&}OR PLAYSTATION" in layer3_long[0]
 
     ass_short = tmp_path / "hook_short.ass"
     write_ass_captions(
@@ -293,4 +310,140 @@ def test_hook_ass_styling_mode_placement_and_animation(tmp_path: Path) -> None:
         mode="blur",
     )
     short_txt = ass_short.read_text(encoding="utf-8")
-    assert r"{\fad(150,250)\fscx92\fscy92\t(0,160,\fscx100\fscy100)}I'M BACK AGAIN" in short_txt
+    short_lines = short_txt.splitlines()
+    layer1_short = [ln for ln in short_lines if ln.startswith("Dialogue: 1,") and ",HookBg," in ln]
+    layer2_short = [ln for ln in short_lines if ln.startswith("Dialogue: 2,") and ",HookBg," in ln]
+    layer3_short = [ln for ln in short_lines if ln.startswith("Dialogue: 3,") and ",Hook," in ln]
+    assert len(layer1_short) == 1 and r"\p1}" in layer1_short[0]
+    assert len(layer2_short) == 1 and r"\1c&H003300FF&" in layer2_short[0]
+    assert len(layer3_short) == 1 and pop_fx in layer3_short[0] and "I'M BACK AGAIN" in layer3_short[0]
+    assert r"\1c&H0026E0FF&" not in short_txt
+
+
+def test_smooth_track_trajectory_output_fps_upsampling_and_accel_clamp() -> None:
+    sample_fps = 20
+    output_fps = 60
+    # Scene 1 (0..3.0s): hold at 120 for 0.5s, then pan smoothly to 720
+    # Scene 2 (3.0..4.0s): hard scene cut to 180
+    targets = np.concatenate([
+        np.full(10, 120.0, dtype=np.float64),
+        np.full(50, 720.0, dtype=np.float64),
+        np.full(20, 180.0, dtype=np.float64),
+    ])
+
+    kfs_20 = _smooth_track_trajectory(
+        targets=targets,
+        cut_times=[3.0],
+        sample_fps=sample_fps,
+        min_x=0.0,
+        max_x=800.0,
+        output_fps=20,
+    )
+    kfs_60 = _smooth_track_trajectory(
+        targets=targets,
+        cut_times=[3.0],
+        sample_fps=sample_fps,
+        min_x=0.0,
+        max_x=800.0,
+        output_fps=output_fps,
+    )
+
+    pan_20 = [(t, x) for t, x in kfs_20 if 0.0 < t < 3.0]
+    pan_60 = [(t, x) for t, x in kfs_60 if 0.0 < t < 3.0]
+    assert len(pan_60) > len(pan_20)
+
+    xs_60 = [x for _, x in pan_60]
+    assert max(xs_60) <= 720.5  # zero overshoot
+    assert min(xs_60) >= 119.5
+    assert xs_60[-1] > 690.0
+
+    # Smooth 60Hz per-frame velocity clamp (480 px/s / 60Hz + 1px margin)
+    for (_, x0), (_, x1) in zip(pan_60, pan_60[1:]):
+        assert abs(x1 - x0) <= (480.0 / output_fps) + 1.0
+
+    # Instant scene-cut reset at t=3.0
+    cut_kfs = [x for t, x in kfs_60 if abs(t - 3.0) < 1e-6]
+    assert len(cut_kfs) == 1
+    assert abs(cut_kfs[0] - 180.0) < 1.0
+
+
+def test_render_greenscreen_cutout_studio_bezel_and_hook_render(tmp_path: Path) -> None:
+    src_mp4 = tmp_path / "gs_src.mp4"
+    cutout_mkv = tmp_path / "cutout.mkv"
+    ass_path = tmp_path / "hook.ass"
+    out_mp4 = tmp_path / "gs_composite.mp4"
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=0.5:size=1280x720:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(src_mp4),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    cam_box = (20, 480, 320, 220)
+    target_height = 220
+    expected_out_w = max(64, round(cam_box[2] * (target_height / float(cam_box[3]))) & ~1)
+    expected_out_h = target_height & ~1
+
+    render_greenscreen_cutout(
+        video_path=src_mp4,
+        start=0.0,
+        duration=0.5,
+        cam_box=cam_box,
+        seg_model_path=tmp_path / "unused_seg.pt",
+        output_mkv=cutout_mkv,
+        fps=30,
+        target_height=target_height,
+    )
+    assert cutout_mkv.exists()
+
+    cutout_meta = probe_video(cutout_mkv)
+    assert cutout_meta.width == expected_out_w + 40
+    assert cutout_meta.height == expected_out_h + 50
+
+    stream_probe = json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,pix_fmt",
+                "-of", "json", str(cutout_mkv),
+            ],
+            text=True,
+        )
+    )
+    assert stream_probe["streams"][0]["codec_name"] == "ffv1"
+    assert stream_probe["streams"][0]["pix_fmt"] == "bgra"
+
+    ren_cfg = RenderConfig(width=1080, height=1920, fps=30, encoder="libx264", fallback_encoder="libx264")
+    write_ass_captions(
+        words=[WordTiming(start=0.05, end=0.45, word="clutch", prob=0.99)],
+        clip_start=0.0,
+        clip_end=0.5,
+        ass_path=ass_path,
+        hook_text="WAIT FOR THIS INSANE CLUTCH",
+        render_config=ren_cfg,
+        mode="greenscreen",
+    )
+
+    render_clip_nvenc(
+        video_path=src_mp4,
+        start=0.0,
+        duration=0.5,
+        layout_filter=build_blur_stack_filter(),
+        ass_path=ass_path,
+        output_path=out_mp4,
+        fps=30,
+        cutout_path=cutout_mkv,
+        render_config=ren_cfg,
+    )
+    assert out_mp4.exists()
+    out_meta = probe_video(out_mp4)
+    assert out_meta.width == 1080
+    assert out_meta.height == 1920
+    assert has_audio_stream(out_mp4)

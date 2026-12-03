@@ -46,7 +46,8 @@ def build_ass_header(
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: WordPop,{c.font},{c.font_size},{c.primary_color},{c.secondary_color},{c.outline_color},{c.back_color},-1,0,0,0,100,100,0,0,1,{c.outline},{c.shadow},2,{c.margin_l},{c.margin_r},{c.margin_v},1\n"
-        f"Style: Hook,{c.font},{c.hook_font_size},&H00FFFFFF,&H00FFFFFF,{c.outline_color},&H90000000,-1,0,0,0,100,100,1,0,1,7,3,{hook_align},70,70,{hook_margin_v},1\n\n"
+        f"Style: Hook,{c.font},{c.hook_font_size},&H00FFFFFF,&H00FFFFFF,{c.outline_color},&H70000000,-1,0,0,0,100,100,1,0,1,3,2,{hook_align},80,80,{hook_margin_v},1\n"
+        f"Style: HookBg,{c.font},{c.hook_font_size},&H24100C0B,&H24100C0B,&H40342C2A,&H00000000,0,0,0,0,100,100,0,0,1,2,0,7,0,0,0,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -81,7 +82,35 @@ def _group_caption_chunks(
     return chunks
 
 
-def _wrap_hook_text(text: str, max_line_chars: int = 20) -> str:
+def _ass_rounded_rect_path(w: float, h: float, r: float) -> str:
+    """Generate an ASS \\p1 cubic-Bezier rounded rectangle path of size w x h with corner radius r."""
+    wi = max(1, round(w))
+    hi = max(1, round(h))
+    ri = max(0, min(round(r), wi // 2, hi // 2))
+    if ri == 0:
+        return f"m 0 0 l {wi} 0 l {wi} {hi} l 0 {hi}"
+    c = round(ri * 0.55228475)
+    return (
+        f"m {ri} 0 "
+        f"l {wi - ri} 0 "
+        f"b {wi - ri + c} 0 {wi} {ri - c} {wi} {ri} "
+        f"l {wi} {hi - ri} "
+        f"b {wi} {hi - ri + c} {wi - ri + c} {hi} {wi - ri} {hi} "
+        f"l {ri} {hi} "
+        f"b {ri - c} {hi} 0 {hi - ri + c} 0 {hi - ri} "
+        f"l 0 {ri} "
+        f"b 0 {ri - c} {ri - c} 0 {ri} 0"
+    )
+
+
+def _ass_accent_bar_path(height: float, width: float = 6.0) -> str:
+    """Generate an ASS \\p1 rounded vertical accent bar path."""
+    bar_w = max(2.0, float(width))
+    bar_h = max(bar_w, float(height))
+    return _ass_rounded_rect_path(bar_w, bar_h, bar_w / 2.0)
+
+
+def _wrap_hook_text(text: str, max_line_chars: int = 18) -> str:
     """Wrap long hook banners onto 2 balanced lines using ASS \\N break."""
     cleaned = text.replace("{", "").replace("}", "").strip()
     if len(cleaned) <= max_line_chars or " " not in cleaned:
@@ -113,15 +142,45 @@ def write_ass_captions(
 ) -> Path:
     """Generate ASS subtitles with pause/punctuation-aware karaoke chunks + optional animated hook."""
     c = captions_config or CaptionsConfig()
+    r = render_config or RenderConfig()
     events: list[str] = []
     clip_dur = max(0.5, clip_end - clip_start)
 
     if hook_text.strip():
-        wrapped_hook = _wrap_hook_text(hook_text.strip())
-        hook_fx = r"{\fad(150,250)\fscx92\fscy92\t(0,160,\fscx100\fscy100)}"
-        events.append(
-            f"Dialogue: 1,{_fmt_ass_time(0.0)},{_fmt_ass_time(min(c.hook_duration_sec, clip_dur))},Hook,,0,0,0,,{hook_fx}{wrapped_hook}"
-        )
+        wrapped_hook = _wrap_hook_text(hook_text.strip(), max_line_chars=18)
+        if wrapped_hook:
+            lines = wrapped_hook.split("\\N")
+            max_chars = max(len(line) for line in lines)
+            pill_w = min(int(r.width * 0.86), max(280, int(max_chars * c.hook_font_size * 0.58) + 88))
+            line_h = int(c.hook_font_size * 1.18)
+            pill_h = line_h * len(lines) + 40
+            cx = r.width // 2
+            cy = r.height // 2 if mode in ("split", "dual") else c.hook_margin_v + pill_h // 2
+
+            pop_fx = r"\fad(100,220)\fscx86\fscy86\t(0,110,\fscx104\fscy104)\t(110,190,\fscx100\fscy100)"
+            hook_start = _fmt_ass_time(0.0)
+            hook_end = _fmt_ass_time(min(c.hook_duration_sec, clip_dur))
+
+            pill_r = min(24, pill_h // 4)
+            pill_path = _ass_rounded_rect_path(pill_w, pill_h, pill_r)
+            events.append(
+                f"Dialogue: 1,{hook_start},{hook_end},HookBg,,0,0,0,,{{\\an5\\pos({cx},{cy}){pop_fx}\\p1}}{pill_path}{{\\p0}}"
+            )
+
+            bar_h = max(24, pill_h - 36)
+            bar_x = cx - pill_w // 2 + 20
+            bar_path = _ass_accent_bar_path(bar_h, width=6.0)
+            events.append(
+                f"Dialogue: 2,{hook_start},{hook_end},HookBg,,0,0,0,,{{\\an5\\pos({bar_x},{cy})\\1c&H003300FF&\\bord0\\shad0\\1a&H00&{pop_fx}\\p1}}{bar_path}{{\\p0}}"
+            )
+
+            if len(lines) >= 2:
+                hook_body = f"{lines[0]}\\N{{\\1c&H0026E0FF&}}{lines[1]}"
+            else:
+                hook_body = lines[0]
+            events.append(
+                f"Dialogue: 3,{hook_start},{hook_end},Hook,,0,0,0,,{{\\an5\\pos({cx},{cy}){pop_fx}}}{hook_body}"
+            )
 
     in_window = [w for w in merge_subwords(words) if w.end > clip_start and w.start < clip_end]
     for chunk in _group_caption_chunks(in_window, max_words=c.max_words, max_gap=c.max_gap_sec):
