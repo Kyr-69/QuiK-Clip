@@ -111,12 +111,19 @@ def test_publish_kit_cover_post_and_zip(tmp_path: Path) -> None:
             "clip": str(mp4),
             "meta": str(meta),
             "ass": str(ass),
+            "start": 12.5,
+            "end": 14.5,
             "hook": "INSANE CLUTCH",
             "music_credit": "Music: Cozy Lofi (StreamBeats)",
         },
         default_hashtags=("#shorts", "#gaming", "#clips", "#twitch", "#extra_ignored"),
+        fps=30,
     )
     assert kit["cover"] and Path(kit["cover"]).is_file()
+    assert kit["edl"] and Path(kit["edl"]).is_file()
+    edl_text = Path(kit["edl"]).read_text(encoding="utf-8")
+    assert "TITLE: INSANE CLUTCH" in edl_text
+    assert "00:00:12:15 00:00:14:15" in edl_text
     assert Path(kit["post_file"]).is_file()
     assert Path(kit["kit_path"]).is_file()
     # Capped at 4 hashtags max
@@ -125,7 +132,14 @@ def test_publish_kit_cover_post_and_zip(tmp_path: Path) -> None:
 
     with zipfile.ZipFile(kit["kit_path"], "r") as zf:
         names = set(zf.namelist())
-        assert {"demo_clip.mp4", "demo_clip.cover.jpg", "demo_clip.post.txt", "demo_clip.meta.json", "demo_clip.ass"} <= names
+        assert {
+            "demo_clip.mp4",
+            "demo_clip.cover.jpg",
+            "demo_clip.post.txt",
+            "demo_clip.edl",
+            "demo_clip.meta.json",
+            "demo_clip.ass",
+        } <= names
 
     copy_txt = format_post_copy("TEST", ["shorts", "#gaming"])
     assert "#shorts #gaming" in copy_txt

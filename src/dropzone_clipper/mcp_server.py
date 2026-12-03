@@ -47,6 +47,7 @@ _DOWNLOAD_MEDIA_TYPES = {
     ".json": "application/json",
     ".jpg": "image/jpeg",
     ".zip": "application/zip",
+    ".edl": "text/plain",
 }
 _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".flv", ".ts", ".m4v"}
 _REMOTE_URL_ERROR = "Remote authenticated callers must provide an http(s) URL"
@@ -321,6 +322,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             issuer_url=base_url,
             resource_server_url=base_url,
             required_scopes=["clip"],
+            validate_token_resource=False,
         )
 
     server = FastMCP(

@@ -1,4 +1,4 @@
-"""Post-ready Publish Kit generator (cover frame, caption/hashtags copy, ZIP bundle)."""
+"""Post-ready Publish Kit generator (cover frame, caption/hashtags copy, CMX 3600 EDL, ZIP bundle)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,47 @@ from pathlib import Path
 from typing import Any
 
 from .signals import probe_video
+
+
+def _sec_to_smpte(sec: float, fps: int = 30) -> str:
+    """Format seconds as non-drop-frame SMPTE timecode HH:MM:SS:FF."""
+    eff_fps = max(1, int(fps))
+    total_frames = max(0, int(round(max(0.0, float(sec)) * eff_fps)))
+    frames = total_frames % eff_fps
+    total_sec = total_frames // eff_fps
+    secs = total_sec % 60
+    mins = (total_sec // 60) % 60
+    hours = total_sec // 3600
+    return f"{hours:02d}:{mins:02d}:{secs:02d}:{frames:02d}"
+
+
+def write_cmx3600_edl(
+    edl_path: Path,
+    title: str,
+    source_name: str,
+    start_sec: float,
+    end_sec: float,
+    fps: int = 30,
+) -> Path:
+    """Write a standard CMX 3600 EDL timeline for DaVinci Resolve / Premiere Pro / FCP."""
+    edl_path.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(0.5, float(end_sec) - float(start_sec))
+    clean_title = "".join(ch for ch in (title or "QUIKCLIP").upper() if ch.isalnum() or ch in (" ", "_", "-"))[:40] or "QUIKCLIP"
+    src_in = _sec_to_smpte(start_sec, fps)
+    src_out = _sec_to_smpte(start_sec + dur, fps)
+    rec_in = _sec_to_smpte(0.0, fps)
+    rec_out = _sec_to_smpte(dur, fps)
+
+    lines = [
+        f"TITLE: {clean_title}",
+        "FCM: NON-DROP FRAME",
+        "",
+        f"001  AX       AA/V  C        {src_in} {src_out} {rec_in} {rec_out}",
+        f"* FROM CLIP NAME: {source_name}",
+        "",
+    ]
+    edl_path.write_text("\n".join(lines), encoding="utf-8")
+    return edl_path
 
 
 def extract_cover_frame(
@@ -42,7 +83,6 @@ def extract_cover_frame(
     ]
     res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0 or not out.is_file():
-        # Retry at t=0.0 for ultra-short clips
         cmd_zero = [
             "ffmpeg",
             "-y",
@@ -103,8 +143,9 @@ def write_post_copy(
 def build_publish_kit(
     clip_entry: dict[str, Any],
     default_hashtags: list[str] | tuple[str, ...] = ("#shorts", "#gaming", "#clips"),
+    fps: int = 30,
 ) -> dict[str, Any]:
-    """Generate cover image, post copy text, and ZIP publish kit for a rendered clip dict."""
+    """Generate cover image, post copy text, CMX 3600 EDL timeline, and ZIP publish kit."""
     raw_mp4 = clip_entry.get("clip") or clip_entry.get("mp4")
     if not raw_mp4:
         return {}
@@ -120,9 +161,19 @@ def build_publish_kit(
         hashtags=default_hashtags,
         music_credit=clip_entry.get("music_credit"),
     )
+    start_sec = float(clip_entry.get("start") or 0.0)
+    end_sec = float(clip_entry.get("end") or (start_sec + 30.0))
+    edl_path = write_cmx3600_edl(
+        Path(f"{stem_base}.edl"),
+        title=str(clip_entry.get("hook") or mp4_path.stem),
+        source_name=mp4_path.name,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        fps=fps,
+    )
 
     zip_path = Path(f"{stem_base}.kit.zip")
-    bundle_files: list[Path] = [mp4_path, post_path]
+    bundle_files: list[Path] = [mp4_path, post_path, edl_path]
     if cover_path is not None and cover_path.is_file():
         bundle_files.append(cover_path)
     meta_raw = clip_entry.get("meta")
@@ -140,10 +191,10 @@ def build_publish_kit(
             seen.add(fpath.name)
             zf.write(fpath, arcname=fpath.name)
 
-    kit_info: dict[str, Any] = {
+    return {
         "cover": str(cover_path) if cover_path else None,
         "post_file": str(post_path),
         "post_text": post_text.strip(),
+        "edl": str(edl_path),
         "kit_path": str(zip_path),
     }
-    return kit_info

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import urllib.request
 from dataclasses import dataclass
 
 import numpy as np
@@ -215,7 +218,69 @@ def derive_hook_text(
             best_score = score
             best_phrase = candidate_text
 
-    return best_phrase or eff_fallback
+    heuristic = best_phrase or eff_fallback
+    return enhance_hook_with_llm(words, clip_start, clip_end, heuristic, max_chars=max_chars)
+
+
+def enhance_hook_with_llm(
+    words: list[WordTiming],
+    clip_start: float,
+    clip_end: float,
+    fallback_hook: str,
+    max_chars: int = 34,
+    timeout_sec: float = 5.0,
+) -> str:
+    """Optional opt-in OpenAI-compatible hook polish (Ollama/DeepSeek/Gemini/OpenAI).
+
+    Active ONLY when both QUIK_CLIP_LLM_BASE_URL and QUIK_CLIP_LLM_MODEL are set.
+    Zero external SDK dependencies; silently returns fallback_hook on any error.
+    """
+    base_url = os.environ.get("QUIK_CLIP_LLM_BASE_URL", "").strip().rstrip("/")
+    model = os.environ.get("QUIK_CLIP_LLM_MODEL", "").strip()
+    if not base_url or not model:
+        return fallback_hook
+
+    transcript = " ".join(
+        w.word.strip() for w in words if w.end > clip_start and w.start < clip_end and w.word.strip()
+    ).strip()
+    if len(transcript) < 12:
+        return fallback_hook
+
+    api_key = os.environ.get("QUIK_CLIP_LLM_API_KEY", "").strip()
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    payload = json.dumps(
+        {
+            "model": model,
+            "temperature": 0.2,
+            "max_tokens": 24,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        f"Write one punchy uppercase short-form video hook (<= {max_chars} chars, 3-6 words, "
+                        "no quotes, no hashtags, no emojis) grounded strictly in the transcript."
+                    ),
+                },
+                {"role": "user", "content": transcript[:1200]},
+            ],
+        }
+    ).encode("utf-8")
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        raw = str(data["choices"][0]["message"]["content"]).strip().strip("\"'`")
+        line = raw.splitlines()[0].strip().rstrip(".!?,;:")
+        if 3 <= len(line) <= max_chars + 4:
+            return line[:max_chars].upper()
+    except Exception:  # noqa: BLE001
+        return fallback_hook
+    return fallback_hook
 
 
 def select_chat_spike_windows(

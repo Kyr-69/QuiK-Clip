@@ -2024,7 +2024,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "numpy", specifier = ">=2.5.4" },
     { name = "opencv-python", specifier = ">=5.0.0.93" },
-    { name = "scenedetect", extras = ["opencv"], specifier = ">=0.7.3" },
+    { name = "scenedetect", specifier = ">=0.7.3" },
     { name = "scipy", specifier = ">=1.18.1" },
     { name = "ultralytics", specifier = ">=8.4.213" },
     { name = "yt-dlp", specifier = ">=2026.10.26" },

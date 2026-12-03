@@ -1,53 +1,31 @@
-import { useEffect, useState, type AnchorHTMLAttributes } from 'react';
-import { ExternalLink, Github } from 'lucide-react';
-import PillNav, { type PillNavItem } from '@/components/PillNav';
+import { useEffect, useState } from 'react';
+import { Github, Menu, X } from 'lucide-react';
 import { HeroSection } from '@/components/HeroSection';
 import { MetricsAndStack } from '@/components/MetricsAndStack';
 import { ReframeModesSection } from '@/components/ReframeModesSection';
 import { PipelineSection } from '@/components/PipelineSection';
 import { QuickstartMcpSection } from '@/components/QuickstartMcpSection';
+import { GITHUB_URL, PACKAGE_VERSION } from '@/data/quikClipData';
 
-const GITHUB_URL = 'https://github.com/Kyr-69/QuiK-Clip';
-
-function SmartNavLink({ href, children, ...props }: AnchorHTMLAttributes<HTMLAnchorElement>) {
-  const isExternal = Boolean(href && (href.startsWith('http://') || href.startsWith('https://')));
-  return (
-    <a
-      href={href}
-      target={isExternal ? '_blank' : undefined}
-      rel={isExternal ? 'noopener noreferrer' : undefined}
-      {...props}
-    >
-      {children}
-    </a>
-  );
-}
+const NAV_LINKS = [
+  { label: 'Overview', href: '#overview' },
+  { label: 'Clip styles', href: '#modes' },
+  { label: 'Pipeline', href: '#pipeline' },
+  { label: 'CLI & MCP', href: '#mcp' }
+];
 
 function QuiKClipMark() {
   return (
-    <svg viewBox="0 0 28 28" fill="none" className="h-5 w-5" aria-hidden="true">
-      <rect x="5" y="2" width="18" height="24" rx="4.5" stroke="#F4F4F5" strokeWidth="2" />
-      <path d="M11.5 9.5L18.5 14L11.5 18.5V9.5Z" fill="#FF0033" />
-      <circle cx="14" cy="5.5" r="1.1" fill="#9146FF" />
+    <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5" aria-hidden="true">
+      <rect x="4" y="2" width="16" height="20" rx="3.5" stroke="#F4F4F5" strokeWidth="1.75" />
+      <path d="M10 8.5L16 12L10 15.5V8.5Z" fill="#FF0033" />
     </svg>
   );
 }
 
-const NAV_ITEMS: PillNavItem[] = [
-  { label: 'Overview', href: '#overview' },
-  { label: 'Clip Styles', href: '#modes' },
-  { label: 'How It Works', href: '#pipeline' },
-  { label: 'Developers', href: '#mcp' },
-  {
-    label: 'GitHub',
-    href: GITHUB_URL,
-    icon: <ExternalLink className="h-3.5 w-3.5 opacity-80" />,
-    ariaLabel: 'View QuiK-Clip on GitHub'
-  }
-];
-
 export default function App() {
   const [activeHref, setActiveHref] = useState('#overview');
+  const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
     const ids = ['overview', 'modes', 'pipeline', 'mcp'];
@@ -74,38 +52,81 @@ export default function App() {
   }, []);
 
   return (
-    <div className="min-h-screen overflow-x-clip bg-[#0B0B0D] text-[#F4F4F5]">
-      {/* Sticky Top PillNav */}
-      <header className="fixed inset-x-0 top-0 z-50 flex justify-center px-4 pt-4 pointer-events-none">
-        <div className="pointer-events-auto max-w-full">
-          <PillNav
-            logo={<QuiKClipMark />}
-            logoAlt="QuiK-Clip Home"
-            logoHref="#overview"
-            items={NAV_ITEMS}
-            activeHref={activeHref}
-            onItemClick={item => {
-              if (item.href?.startsWith('#')) {
-                setActiveHref(item.href);
-              }
-            }}
-            linkComponent={SmartNavLink}
-            theme="dark"
-            layout="joined"
-            size="md"
-            surface="glass"
-            itemStyle="plain"
-            hoverEffect="glide"
-            indicator="pill"
-            highlightColor="#FF0033"
-            highlightTextColor="#FFFFFF"
-            barColor="rgba(18, 18, 22, 0.86)"
-            textColor="#A1A1AA"
-            intro={false}
-            collapse="auto"
-            ariaLabel="QuiK-Clip navigation"
-          />
+    <div className="min-h-screen bg-[#0B0B0D] text-[#F4F4F5]">
+      <header className="sticky top-0 z-50 border-b border-white/[0.08] bg-[#0B0B0D]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-6">
+          <a href="#overview" className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#F4F4F5]">
+            <QuiKClipMark />
+            <span>QuiK-Clip</span>
+          </a>
+
+          <nav className="hidden items-center gap-6 md:flex" aria-label="Primary navigation">
+            {NAV_LINKS.map(item => {
+              const active = activeHref === item.href;
+              return (
+                <a
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setActiveHref(item.href)}
+                  className={`text-sm transition-colors duration-150 ${
+                    active ? 'text-[#F4F4F5]' : 'text-[#A1A1AA] hover:text-[#F4F4F5]'
+                  }`}
+                >
+                  {item.label}
+                </a>
+              );
+            })}
+          </nav>
+
+          <div className="flex items-center gap-3">
+            <a
+              href={GITHUB_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-8 items-center gap-2 rounded-lg border border-white/[0.1] bg-[#111114] px-3 text-xs font-medium text-[#F4F4F5] transition-colors duration-150 hover:bg-[#17171C] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F4F4F5]/40"
+            >
+              <Github className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} aria-hidden="true" />
+              <span>GitHub</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={() => setMenuOpen(prev => !prev)}
+              aria-label={menuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={menuOpen}
+              className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/[0.1] bg-[#111114] text-[#F4F4F5] md:hidden"
+            >
+              {menuOpen ? (
+                <X className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+              ) : (
+                <Menu className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+              )}
+            </button>
+          </div>
         </div>
+
+        {menuOpen && (
+          <nav
+            className="border-t border-white/[0.08] bg-[#0B0B0D] px-6 py-3 md:hidden"
+            aria-label="Mobile navigation"
+          >
+            <div className="flex flex-col gap-1">
+              {NAV_LINKS.map(item => (
+                <a
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => {
+                    setActiveHref(item.href);
+                    setMenuOpen(false);
+                  }}
+                  className="rounded-lg px-2 py-2 text-sm text-[#A1A1AA] transition-colors hover:bg-[#17171C] hover:text-[#F4F4F5]"
+                >
+                  {item.label}
+                </a>
+              ))}
+            </div>
+          </nav>
+        )}
       </header>
 
       <main>
@@ -116,27 +137,23 @@ export default function App() {
         <QuickstartMcpSection />
       </main>
 
-      <footer className="border-t border-[#1E1E24] bg-[#0B0B0D] py-10">
-        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-5 text-xs text-[#A1A1AA] sm:flex-row sm:px-8">
-          <div className="flex flex-col items-center gap-1.5 text-center sm:items-start sm:text-left">
-            <div className="flex flex-wrap items-center justify-center gap-2.5 sm:justify-start">
-              <QuiKClipMark />
-              <span className="font-display font-semibold text-[#F4F4F5]">QuiK-Clip</span>
-              <span className="text-[#3F3F4E]">·</span>
-              <span>Free &amp; open-source · Built for Shorts, TikTok &amp; Reels</span>
-            </div>
-            <p className="text-[11px] text-[#8E8E99]">
-              Under active development — features and clip templates are evolving.
-            </p>
+      <footer className="border-t border-white/[0.08] bg-[#0B0B0D] py-8">
+        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-4 px-6 text-xs text-[#71717A] sm:flex-row sm:items-center">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <QuiKClipMark />
+            <span className="font-medium text-[#F4F4F5]">QuiK-Clip</span>
+            <span className="font-mono tabular-nums">v{PACKAGE_VERSION}</span>
+            <span>·</span>
+            <span>MIT license · Local-first stream clipper and MCP server</span>
           </div>
           <a
             href={GITHUB_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 font-mono text-xs text-[#A1A1AA] transition-colors hover:text-[#F4F4F5]"
+            className="inline-flex items-center gap-1.5 font-mono text-xs text-[#A1A1AA] transition-colors duration-150 hover:text-[#F4F4F5]"
           >
-            <Github className="h-3.5 w-3.5 text-[#9146FF]" />
-            github.com/Kyr-69/QuiK-Clip
+            <Github className="h-4 w-4 text-[#71717A]" strokeWidth={1.5} aria-hidden="true" />
+            <span>github.com/Kyr-69/QuiK-Clip</span>
           </a>
         </div>
       </footer>

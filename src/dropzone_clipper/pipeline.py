@@ -564,7 +564,7 @@ def _render_one_clip(
     if ass_path is not None and ass_path.is_file():
         result_item["ass"] = str(ass_path)
     if export_kits:
-        kit = build_publish_kit(result_item, default_hashtags=config.render.default_hashtags)
+        kit = build_publish_kit(result_item, default_hashtags=config.render.default_hashtags, fps=fps)
         result_item.update(kit)
 
     if config.queue.cleanup_temp:
