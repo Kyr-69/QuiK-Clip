@@ -37,6 +37,7 @@ from .render import (
     lookup_music_credit,
     render_clip_nvenc,
     render_hyperframes_overlay,
+    resolve_safe_zone_cutout_xy,
     select_bg_music_track,
     write_ass_captions,
     write_clip_metadata,
@@ -55,7 +56,7 @@ from .signals import (
     find_chat_file,
     has_audio_stream,
     ingest_audio_and_chat,
-    load_chat_offsets,
+    load_chat_messages,
     load_or_extract_signals,
     load_yt_heatmap,
     merge_subwords,
@@ -244,10 +245,10 @@ def detect_highlights(
         chat_bins: list[dict[str, float]] = []
         meta_probe = None
         if resolved_chat is not None and Path(resolved_chat).exists():
-            chat_offsets = load_chat_offsets(Path(resolved_chat))
+            chat_messages = load_chat_messages(Path(resolved_chat))
             meta_probe = probe_video(analysis_src)
-            chat_bins = compute_chat_bins(chat_offsets, duration=meta_probe.duration, bin_sec=eff_chat_bin)
-            log_err(f"[info] loaded {len(chat_offsets)} chat messages from {Path(resolved_chat).name}")
+            chat_bins = compute_chat_bins(chat_messages, duration=meta_probe.duration, bin_sec=eff_chat_bin)
+            log_err(f"[info] loaded {len(chat_messages)} chat messages from {Path(resolved_chat).name}")
 
         if chat_only:
             if not chat_bins or meta_probe is None:
@@ -316,6 +317,7 @@ def detect_highlights(
                     "end": c.end,
                     "peak": c.peak,
                     "score": c.score,
+                    "score_breakdown": c.score_breakdown,
                     **({"hook": c.hook} if c.hook else {}),
                     **({"reason": c.reason} if c.reason else {}),
                 }
@@ -353,6 +355,7 @@ def _render_one_clip(
     export_kits: bool = False,
     on_process_start: Callable[[subprocess.Popen[str]], None] | None = None,
     on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
+    score_breakdown: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     meta = probe_video(video_path)
     dur = max(0.5, round(clip_end - clip_start, 3))
@@ -447,6 +450,9 @@ def _render_one_clip(
             shift_thresh=config.reframe.shift_thresh,
             min_hold_sec=config.reframe.min_hold_sec,
             model=yolo_det,
+            audio_bins=audio_bins,
+            punch_zoom=config.reframe.punch_zoom,
+            punch_zoom_factor=config.reframe.punch_zoom_factor,
         )
         cutout_mkv = work_dir / f"{out_mp4.stem}_cutout.mkv"
         temp_paths.append(cutout_mkv)
@@ -482,6 +488,9 @@ def _render_one_clip(
             shift_thresh=config.reframe.shift_thresh,
             min_hold_sec=config.reframe.min_hold_sec,
             model=yolo_det,
+            audio_bins=audio_bins,
+            punch_zoom=config.reframe.punch_zoom,
+            punch_zoom_factor=config.reframe.punch_zoom_factor,
         )
     elif effective_mode == "split" and active_cam_box is not None:
         sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"
@@ -510,6 +519,9 @@ def _render_one_clip(
             shift_thresh=config.reframe.shift_thresh,
             min_hold_sec=config.reframe.min_hold_sec,
             model=yolo_det,
+            audio_bins=audio_bins,
+            punch_zoom=config.reframe.punch_zoom,
+            punch_zoom_factor=config.reframe.punch_zoom_factor,
         )
         layout_filter = build_split_stack_filter(
             active_cam_box,
@@ -560,6 +572,7 @@ def _render_one_clip(
         if bg_track is not None and resolved_bg.credit_in_meta:
             music_credit = lookup_music_credit(bg_track, track_dir)
 
+    eff_cutout_xy = resolve_safe_zone_cutout_xy(config.captions.safe_zone, config.reframe.cutout_xy)
     render_clip_nvenc(
         video_path=video_path,
         start=clip_start,
@@ -570,7 +583,7 @@ def _render_one_clip(
         fps=fps,
         overlay_path=overlay_webm,
         cutout_path=cutout_mkv,
-        cutout_xy=(config.reframe.cutout_xy[0], config.reframe.cutout_xy[1]),
+        cutout_xy=eff_cutout_xy,
         bg_music_config=resolved_bg if use_bg else None,
         render_config=config.render,
         bg_music_path=bg_track,
@@ -588,6 +601,13 @@ def _render_one_clip(
         bg_track=str(bg_track) if bg_track is not None else None,
         music_credit=music_credit,
     )
+    if score_breakdown and meta_path.is_file():
+        try:
+            meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta_payload["score_breakdown"] = score_breakdown
+            meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+        except (OSError, json.JSONDecodeError):
+            pass
     result_item: dict[str, Any] = {
         "clip": str(out_mp4),
         "meta": str(meta_path),
@@ -604,6 +624,8 @@ def _render_one_clip(
         "bg_track": str(bg_track) if bg_track is not None else None,
         "music_credit": music_credit,
     }
+    if score_breakdown:
+        result_item["score_breakdown"] = score_breakdown
     if ass_path is not None and ass_path.is_file():
         result_item["ass"] = str(ass_path)
     if export_kits:
@@ -836,10 +858,10 @@ def run_pipeline(
         chat_bins: list[dict[str, float]] = []
         meta_probe = None
         if resolved_chat is not None and Path(resolved_chat).exists():
-            chat_offsets = load_chat_offsets(Path(resolved_chat))
+            chat_messages = load_chat_messages(Path(resolved_chat))
             meta_probe = probe_video(analysis_src)
-            chat_bins = compute_chat_bins(chat_offsets, duration=meta_probe.duration, bin_sec=eff_chat_bin)
-            log_err(f"[info] loaded {len(chat_offsets)} chat messages from {Path(resolved_chat).name}")
+            chat_bins = compute_chat_bins(chat_messages, duration=meta_probe.duration, bin_sec=eff_chat_bin)
+            log_err(f"[info] loaded {len(chat_messages)} chat messages from {Path(resolved_chat).name}")
 
         if chat_only:
             if not chat_bins or meta_probe is None:
@@ -989,6 +1011,7 @@ def run_pipeline(
                     audio_bins=audio_bins,
                     score=cand.score,
                     peak=cand.peak,
+                    score_breakdown=cand.score_breakdown,
                     overlay=eff_overlay,
                     handle=eff_handle,
                     yolo_det=yolo_det,

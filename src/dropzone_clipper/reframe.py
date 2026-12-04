@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import math
 import subprocess
+from bisect import bisect_right
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -462,6 +463,118 @@ def _smooth_track_trajectory(
     return keyframes
 
 
+def build_punch_zoom_keyframes(
+    duration: float,
+    audio_bins: list[dict[str, float]] | None,
+    clip_start: float = 0.0,
+    peak_zoom: float = 1.14,
+    max_zooms: int = 3,
+    min_gap_sec: float = 5.0,
+    output_fps: int = 30,
+) -> list[tuple[float, float]]:
+    """Build smooth cosine-eased (t_sec, zoom) punch-in keyframes on clip audio-peak spikes."""
+    if not audio_bins or duration <= 1.3 or peak_zoom <= 1.0 or max_zooms <= 0:
+        return []
+
+    clip_end = clip_start + duration
+    clip_bins: list[tuple[float, float]] = []
+    for b in audio_bins:
+        if "t" not in b or "db" not in b:
+            continue
+        t_abs = float(b["t"])
+        db = float(b["db"])
+        if clip_start <= t_abs <= clip_end and math.isfinite(db):
+            clip_bins.append((t_abs - clip_start, db))
+
+    if len(clip_bins) < 2:
+        return []
+
+    dbs = np.array([db for _, db in clip_bins], dtype=np.float64)
+    med = float(np.median(dbs))
+    std = float(np.std(dbs))
+    if std < 1e-6:
+        return []
+
+    thresh = med + 1.5 * std
+    lo_t = 0.5
+    hi_t = duration - 0.8
+    if hi_t < lo_t:
+        return []
+
+    candidates = [
+        (t_rel, db)
+        for t_rel, db in clip_bins
+        if lo_t <= t_rel <= hi_t and db > thresh
+    ]
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda item: (-item[1], item[0]))
+    peaks: list[float] = []
+    for t_rel, _db in candidates:
+        if all(abs(t_rel - p) >= min_gap_sec for p in peaks):
+            peaks.append(t_rel)
+            if len(peaks) >= max_zooms:
+                break
+
+    if not peaks:
+        return []
+
+    peaks.sort()
+    ramp_in = 0.25
+    hold = 0.55
+    ramp_out = 0.45
+    pulses: list[tuple[float, float, float, float]] = []
+    for tp in peaks:
+        t0 = max(0.0, tp - ramp_in)
+        t1 = tp
+        t2 = t1 + hold
+        t3 = t2 + ramp_out
+        pulses.append((t0, t1, t2, t3))
+
+    def _eval_zoom(t_val: float) -> float:
+        z = 1.0
+        for t0, t1, t2, t3 in pulses:
+            if t0 < t_val < t1 and t1 > t0:
+                u = (t_val - t0) / (t1 - t0)
+                val = 1.0 + (peak_zoom - 1.0) * 0.5 * (1.0 - math.cos(math.pi * u))
+            elif t1 <= t_val <= t2:
+                val = peak_zoom
+            elif t2 < t_val < t3 and t3 > t2:
+                u = (t_val - t2) / (t3 - t2)
+                val = 1.0 + (peak_zoom - 1.0) * 0.5 * (1.0 + math.cos(math.pi * u))
+            else:
+                val = 1.0
+            if val > z:
+                z = val
+        return z
+
+    fps_eff = max(1, int(output_fps))
+    dt = 1.0 / float(fps_eff)
+    raw_ts: list[float] = [0.0]
+    for t0, t1, t2, t3 in pulses:
+        win_end = min(duration, t3)
+        raw_ts.append(t0)
+        k = 1
+        while True:
+            tk = t0 + k * dt
+            if tk >= win_end - 1e-6:
+                break
+            raw_ts.append(tk)
+            k += 1
+        for anchor in (t1, t2, win_end):
+            if 0.0 <= anchor <= duration:
+                raw_ts.append(anchor)
+
+    raw_ts.sort()
+    dedup_ts: list[float] = []
+    for t_val in raw_ts:
+        if not dedup_ts or (t_val - dedup_ts[-1]) >= 1e-4:
+            dedup_ts.append(t_val)
+
+    return [(round(t_val, 4), round(_eval_zoom(t_val), 5)) for t_val in dedup_ts]
+
+
 def plan_track_sendcmd(
     video_path: Path,
     start: float,
@@ -482,6 +595,9 @@ def plan_track_sendcmd(
     shift_thresh: float = 160.0,
     min_hold_sec: float = 0.75,
     model: Any = None,
+    audio_bins: list[dict[str, float]] | None = None,
+    punch_zoom: bool = False,
+    punch_zoom_factor: float = 1.14,
 ) -> str:
     """Track central gameplay subject + motion salience, masking out corner cams, and emit 60fps sendcmd."""
     import torch
@@ -667,10 +783,65 @@ def plan_track_sendcmd(
         output_fps=output_fps,
     )
 
+    zoom_kfs = (
+        build_punch_zoom_keyframes(
+            duration=duration,
+            audio_bins=audio_bins,
+            clip_start=start,
+            peak_zoom=punch_zoom_factor,
+            output_fps=output_fps,
+        )
+        if punch_zoom and audio_bins
+        else []
+    )
+
     lines: list[str] = []
-    for t_sec, x_val in segments:
-        x_clamped = round(float(np.clip(x_val, 0.0, float(max_x))), 2)
-        lines.append(f"{t_sec:.4f} crop@reframe x {x_clamped:.2f};")
+    if zoom_kfs:
+        seg_ts = [t for t, _ in segments]
+        seg_xs = [x for _, x in segments]
+        z_ts = np.array([t for t, _ in zoom_kfs], dtype=np.float64)
+        z_vals = np.array([z for _, z in zoom_kfs], dtype=np.float64)
+
+        def _interp_x(t_val: float) -> float:
+            if t_val <= seg_ts[0]:
+                return seg_xs[0]
+            if t_val >= seg_ts[-1]:
+                return seg_xs[-1]
+            idx = bisect_right(seg_ts, t_val)
+            t0, x0 = seg_ts[idx - 1], seg_xs[idx - 1]
+            t1, x1 = seg_ts[idx], seg_xs[idx]
+            if abs(t_val - t0) <= 1e-6 or any(t0 < c <= t1 + 1e-6 for c in local_cuts):
+                return x0
+            return x0 + (x1 - x0) * ((t_val - t0) / max(1e-9, t1 - t0))
+
+        merged_raw = sorted(
+            t for t in (*seg_ts, *(float(t) for t in z_ts))
+            if 0.0 <= t <= duration + 1e-6
+        )
+        merged_ts: list[float] = []
+        for t_val in merged_raw:
+            if not merged_ts or (t_val - merged_ts[-1]) >= 1e-4:
+                merged_ts.append(t_val)
+
+        max_even_w = max(2, src_w & ~1)
+        max_even_h = max(2, src_h & ~1)
+        for t_sec in merged_ts:
+            x_val = float(np.clip(_interp_x(t_sec), 0.0, float(max_x)))
+            z = max(1.0, float(np.interp(t_sec, z_ts, z_vals, left=1.0, right=1.0)))
+            zw = max(64, min(max_even_w, int(round(target_w / z)) & ~1))
+            zh = max(64, min(max_even_h, int(round(target_h / z)) & ~1))
+            cx = x_val + target_w * 0.5
+            cy = target_h * 0.5
+            zx = round(float(np.clip(cx - zw * 0.5, 0.0, float(max(0, src_w - zw)))), 2)
+            zy = round(float(np.clip(cy - zh * 0.5, 0.0, float(max(0, src_h - zh)))), 2)
+            lines.append(f"{t_sec:.4f} crop@reframe w {zw};")
+            lines.append(f"{t_sec:.4f} crop@reframe h {zh};")
+            lines.append(f"{t_sec:.4f} crop@reframe x {zx:.2f};")
+            lines.append(f"{t_sec:.4f} crop@reframe y {zy:.2f};")
+    else:
+        for t_sec, x_val in segments:
+            x_clamped = round(float(np.clip(x_val, 0.0, float(max_x))), 2)
+            lines.append(f"{t_sec:.4f} crop@reframe x {x_clamped:.2f};")
 
     sendcmd_path.parent.mkdir(parents=True, exist_ok=True)
     sendcmd_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

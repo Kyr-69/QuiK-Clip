@@ -91,6 +91,12 @@ def build_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("render", {})["fps"] = int(args.fps)
     if getattr(args, "caption_style", None) is not None:
         overrides.setdefault("captions", {})["preset"] = args.caption_style
+    if getattr(args, "safe_zone", None):
+        overrides.setdefault("captions", {})["safe_zone"] = args.safe_zone
+    if getattr(args, "no_punch_zoom", False):
+        overrides.setdefault("reframe", {})["punch_zoom"] = False
+    elif getattr(args, "punch_zoom", False):
+        overrides.setdefault("reframe", {})["punch_zoom"] = True
     return overrides
 
 
@@ -298,6 +304,22 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["wordpop", "hormozi", "mrbeast", "minimal", "neon"],
         default=None,
         help="Caption style preset",
+    )
+    p_run.add_argument(
+        "--safe-zone",
+        choices=["universal", "tiktok", "shorts", "reels", "none"],
+        default=None,
+        help="9:16 platform UI safe-zone profile for captions and facecam placement",
+    )
+    p_run.add_argument(
+        "--punch-zoom",
+        action="store_true",
+        help="Enable dynamic audio-peak punch-in zooms during tracking",
+    )
+    p_run.add_argument(
+        "--no-punch-zoom",
+        action="store_true",
+        help="Disable dynamic audio-peak punch-in zooms during tracking",
     )
     p_run.add_argument("--cam-box", default="", help="Webcam crop x,y,w,h for split/greenscreen mode")
     p_run.add_argument("--len", type=float, default=None, help="Target clip length in seconds")

@@ -59,7 +59,8 @@
     ],
     "hook_fallback": "WAIT FOR IT",
     "hook_max_chars": 34,
-    "snap_to_sentence": true
+    "snap_to_sentence": true,
+    "voice_bookmarks_enabled": true
   },
   "asr": {
     "enabled": true,
@@ -89,7 +90,9 @@
     "max_words": 3,
     "max_gap_sec": 0.6,
     "uppercase": true,
-    "hook_duration_sec": 3.5
+    "hook_duration_sec": 3.5,
+    "safe_zone": "universal",
+    "kinetic_bounce": true
   },
   "reframe": {
     "default_mode": "greenscreen",
@@ -102,12 +105,14 @@
     "min_hold_sec": 0.75,
     "cutout_target_height": 430,
     "cutout_xy": [
-      "16",
-      "H-h+6"
+      "24",
+      "H-h-220"
     ],
     "cutout_batch_size": 32,
     "det_model": "./models/yolo11n.pt",
-    "seg_model": "./models/yolo11n-seg.pt"
+    "seg_model": "./models/yolo11n-seg.pt",
+    "punch_zoom": true,
+    "punch_zoom_factor": 1.14
   },
   "bg_music": {
     "enabled": true,

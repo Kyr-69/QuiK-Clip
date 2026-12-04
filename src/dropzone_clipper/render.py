@@ -88,17 +88,117 @@ CAPTION_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+SAFE_ZONE_PROFILES: dict[str, dict[str, Any]] = {
+    "none": {},
+    "universal": {
+        "margin_v": 680,
+        "margin_l": 64,
+        "margin_r": 192,
+        "hook_margin_v": 296,
+        "cutout_xy": ("24", "H-h-220"),
+    },
+    "tiktok": {
+        "margin_v": 580,
+        "margin_l": 64,
+        "margin_r": 148,
+        "hook_margin_v": 250,
+        "cutout_xy": ("24", "H-h-220"),
+    },
+    "shorts": {
+        "margin_v": 680,
+        "margin_l": 56,
+        "margin_r": 196,
+        "hook_margin_v": 296,
+        "cutout_xy": ("24", "H-h-220"),
+    },
+    "reels": {
+        "margin_v": 680,
+        "margin_l": 68,
+        "margin_r": 84,
+        "hook_margin_v": 276,
+        "cutout_xy": ("24", "H-h-220"),
+    },
+}
+
+POWER_WORDS: frozenset[str] = frozenset({
+    "clutch",
+    "insane",
+    "crazy",
+    "ace",
+    "dead",
+    "win",
+    "won",
+    "bro",
+    "what",
+    "wtf",
+    "no",
+    "never",
+    "hacking",
+    "impossible",
+    "million",
+    "billion",
+    "god",
+    "cooked",
+    "fried",
+    "actually",
+    "literally",
+    "wait",
+})
+_POWER_WORD_COLOR = "&H003B4BFF"
+
+
+def resolve_safe_zone_cutout_xy(
+    safe_zone: str | None,
+    default_xy: tuple[str, str],
+) -> tuple[str, str]:
+    """Return profile cutout_xy when an active 9:16 platform safe zone is selected, else default_xy."""
+    key = str(safe_zone or "none").strip().lower()
+    if key != "none" and key in SAFE_ZONE_PROFILES:
+        xy = SAFE_ZONE_PROFILES[key].get("cutout_xy")
+        if isinstance(xy, tuple) and len(xy) >= 2:
+            return (str(xy[0]), str(xy[1]))
+    return default_xy
+
+
+def _ass_color_tag(color: str) -> str:
+    val = color.strip()
+    return val if val.endswith("&") else f"{val}&"
+
+
+def _is_power_word(raw_word: str) -> bool:
+    tok = raw_word.strip()
+    if not tok:
+        return False
+    if tok.rstrip("\"')").endswith(("!", "?")) or any(ch.isdigit() for ch in tok):
+        return True
+    core = tok.strip(".,!?;:\"'()[]{}—–-").lower()
+    return core in POWER_WORDS
+
+
 def resolve_caption_config(
     captions: CaptionsConfig | None,
     preset: str | None = None,
+    safe_zone: str | None = None,
 ) -> CaptionsConfig:
-    """Apply a built-in caption style preset onto CaptionsConfig while preserving layout/hook settings."""
+    """Apply caption style preset and optional platform safe-zone margins onto CaptionsConfig."""
     base = captions or CaptionsConfig()
     raw_preset = preset if preset is not None else getattr(base, "preset", "wordpop")
     key = str(raw_preset or "wordpop").strip().lower()
-    if key == "wordpop" or key not in CAPTION_PRESETS:
-        return base
-    return replace(base, **CAPTION_PRESETS[key])
+    cfg = base if (key == "wordpop" or key not in CAPTION_PRESETS) else replace(base, **CAPTION_PRESETS[key])
+
+    eff_sz = str(
+        (safe_zone if safe_zone is not None else getattr(base, "safe_zone", "none")) or "none"
+    ).strip().lower()
+    if eff_sz != "none" and eff_sz in SAFE_ZONE_PROFILES:
+        prof = SAFE_ZONE_PROFILES[eff_sz]
+        sz_overrides = {
+            k: prof[k]
+            for k in ("margin_v", "margin_l", "margin_r", "hook_margin_v")
+            if k in prof
+        }
+        if sz_overrides:
+            cfg = replace(cfg, **sz_overrides)
+    return cfg
 
 
 def build_ass_header(
@@ -106,9 +206,10 @@ def build_ass_header(
     render: RenderConfig | None = None,
     mode: str | None = None,
     preset: str | None = None,
+    safe_zone: str | None = None,
 ) -> str:
     """Build ASS script header from CaptionsConfig, RenderConfig, and layout mode."""
-    c = resolve_caption_config(captions, preset=preset)
+    c = resolve_caption_config(captions, preset=preset, safe_zone=safe_zone)
     r = render or RenderConfig()
     if mode in ("split", "dual"):
         hook_align = 5
@@ -219,9 +320,10 @@ def write_ass_captions(
     render_config: RenderConfig | None = None,
     mode: str | None = None,
     preset: str | None = None,
+    safe_zone: str | None = None,
 ) -> Path:
-    """Generate ASS subtitles with pause/punctuation-aware karaoke chunks + optional animated hook."""
-    c = resolve_caption_config(captions_config, preset=preset)
+    """Generate ASS subtitles with kinetic word bounce, power-word emphasis, and optional animated hook."""
+    c = resolve_caption_config(captions_config, preset=preset, safe_zone=safe_zone)
     r = render_config or RenderConfig()
     events: list[str] = []
     clip_dur = max(0.5, clip_end - clip_start)
@@ -262,43 +364,56 @@ def write_ass_captions(
                 f"Dialogue: 3,{hook_start},{hook_end},Hook,,0,0,0,,{{\\an5\\pos({cx},{cy}){pop_fx}}}{hook_body}"
             )
 
+    kinetic = bool(getattr(c, "kinetic_bounce", True))
     in_window = [w for w in merge_subwords(words) if w.end > clip_start and w.start < clip_end]
     for chunk in _group_caption_chunks(in_window, max_words=c.max_words, max_gap=c.max_gap_sec):
         c_start = max(0.0, chunk[0].start - clip_start)
         c_end = min(clip_dur, chunk[-1].end - clip_start)
         if c_end <= c_start:
             continue
-        raw_parts: list[tuple[int, int, str]] = []
-        cursor = c_start
+        chunk_tokens: list[tuple[str, str]] = []
         for w in chunk:
-            w_start = max(c_start, min(c_end, w.start - clip_start))
-            w_end = max(w_start, min(c_end, w.end - clip_start))
-            gap_cs = round((w_start - cursor) * 100)
-            gap_cs = gap_cs if gap_cs >= 5 else 0
-            cs = max(2, round((w_end - w_start) * 100))
             clean = w.word.replace("{", "").replace("}", "")
             txt = clean.upper() if c.uppercase else clean
-            raw_parts.append((gap_cs, cs, txt))
-            cursor = w_end
-        target_cs = max(2, round((c_end - c_start) * 100))
-        total_cs = sum(g + c_len for g, c_len, _ in raw_parts)
-        if total_cs > target_cs:
-            scale = target_cs / float(total_cs)
-            raw_parts = [
-                (int(g * scale), max(1, round(c_len * scale)), txt)
-                for g, c_len, txt in raw_parts
-            ]
-        kara_parts = [
-            (rf"{{\k{g}}}" if g >= 5 else "") + rf"{{\kf{c_len}}}{txt}"
-            for g, c_len, txt in raw_parts
-        ]
-        line_text = " ".join(kara_parts)
-        events.append(
-            f"Dialogue: 0,{_fmt_ass_time(c_start)},{_fmt_ass_time(c_end)},WordPop,,0,0,0,,{line_text}"
-        )
+            chunk_tokens.append((clean, txt))
+
+        n_words = len(chunk)
+        step_cursor = c_start
+        for idx, _w in enumerate(chunk):
+            step_start = step_cursor
+            if idx + 1 < n_words:
+                next_start = max(step_start, min(c_end, chunk[idx + 1].start - clip_start))
+                if next_start <= step_start:
+                    remaining = c_end - step_start
+                    step_end = min(c_end, step_start + remaining / float(n_words - idx))
+                else:
+                    step_end = next_start
+            else:
+                step_end = c_end
+            if step_end <= step_start:
+                continue
+            step_cursor = step_end
+
+            parts: list[str] = []
+            for j, (raw_tok, disp_tok) in enumerate(chunk_tokens):
+                if j == idx:
+                    active_col = _POWER_WORD_COLOR if _is_power_word(raw_tok) else c.primary_color
+                    tag = f"\\1c{_ass_color_tag(active_col)}"
+                    if kinetic:
+                        tag += r"\fscx112\fscy112\t(0,110,\fscx100\fscy100)"
+                    parts.append(f"{{{tag}}}{disp_tok}")
+                else:
+                    tag = f"\\1c{_ass_color_tag(c.secondary_color)}"
+                    if kinetic:
+                        tag += r"\fscx100\fscy100"
+                    parts.append(f"{{{tag}}}{disp_tok}")
+            line_text = " ".join(parts)
+            events.append(
+                f"Dialogue: 0,{_fmt_ass_time(step_start)},{_fmt_ass_time(step_end)},WordPop,,0,0,0,,{line_text}"
+            )
 
     ass_path.parent.mkdir(parents=True, exist_ok=True)
-    header = build_ass_header(c, render_config, mode=mode, preset=preset)
+    header = build_ass_header(c, render_config, mode=mode, preset=preset, safe_zone=safe_zone)
     ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return ass_path
 

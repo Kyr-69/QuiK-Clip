@@ -58,6 +58,7 @@ class DetectionConfig:
     hook_fallback: str = "WAIT FOR IT"
     hook_max_chars: int = 34
     snap_to_sentence: bool = True
+    voice_bookmarks_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,8 @@ class CaptionsConfig:
     max_gap_sec: float = 0.6
     uppercase: bool = True
     hook_duration_sec: float = 3.5
+    safe_zone: str = "none"
+    kinetic_bounce: bool = True
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,8 @@ class ReframeConfig:
     cutout_batch_size: int = 32
     det_model: str = "./models/yolo11n.pt"
     seg_model: str = "./models/yolo11n-seg.pt"
+    punch_zoom: bool = False
+    punch_zoom_factor: float = 1.14
 
 
 @dataclass(frozen=True)
@@ -417,6 +422,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         hook_fallback=str(det_d.get("hook_fallback", "WAIT FOR IT")),
         hook_max_chars=int(det_d.get("hook_max_chars", 34)),
         snap_to_sentence=bool(det_d.get("snap_to_sentence", True)),
+        voice_bookmarks_enabled=bool(det_d.get("voice_bookmarks_enabled", True)),
     )
 
     asr_d = data.get("asr") or {}
@@ -451,6 +457,8 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         max_gap_sec=float(cap_d.get("max_gap_sec", 0.6)),
         uppercase=bool(cap_d.get("uppercase", True)),
         hook_duration_sec=float(cap_d.get("hook_duration_sec", 3.5)),
+        safe_zone=str(cap_d.get("safe_zone", "none")),
+        kinetic_bounce=bool(cap_d.get("kinetic_bounce", True)),
     )
 
     ref_d = data.get("reframe") or {}
@@ -474,6 +482,8 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         cutout_batch_size=int(ref_d.get("cutout_batch_size", 32)),
         det_model=str(ref_d.get("det_model", "./models/yolo11n.pt")),
         seg_model=str(ref_d.get("seg_model", "./models/yolo11n-seg.pt")),
+        punch_zoom=bool(ref_d.get("punch_zoom", False)),
+        punch_zoom_factor=float(ref_d.get("punch_zoom_factor", 1.14)),
     )
 
     bg_d = data.get("bg_music") or {}
@@ -671,6 +681,7 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "hook_fallback": cfg.detection.hook_fallback,
             "hook_max_chars": cfg.detection.hook_max_chars,
             "snap_to_sentence": cfg.detection.snap_to_sentence,
+            "voice_bookmarks_enabled": cfg.detection.voice_bookmarks_enabled,
         },
         "asr": {
             "enabled": cfg.asr.enabled,
@@ -701,6 +712,8 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "max_gap_sec": cfg.captions.max_gap_sec,
             "uppercase": cfg.captions.uppercase,
             "hook_duration_sec": cfg.captions.hook_duration_sec,
+            "safe_zone": cfg.captions.safe_zone,
+            "kinetic_bounce": cfg.captions.kinetic_bounce,
         },
         "reframe": {
             "default_mode": cfg.reframe.default_mode,
@@ -716,6 +729,8 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "cutout_batch_size": cfg.reframe.cutout_batch_size,
             "det_model": cfg.reframe.det_model,
             "seg_model": cfg.reframe.seg_model,
+            "punch_zoom": cfg.reframe.punch_zoom,
+            "punch_zoom_factor": cfg.reframe.punch_zoom_factor,
         },
         "bg_music": {
             "enabled": cfg.bg_music.enabled,

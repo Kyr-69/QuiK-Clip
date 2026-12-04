@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -296,13 +297,130 @@ def find_chat_file(source: Path, explicit_chat: str = "") -> Path | None:
     return None
 
 
-def load_chat_offsets(chat_path: Path) -> list[float]:
-    """Parse message timestamps (seconds from VOD start) from TwitchDownloader JSON, yt-dlp live_chat.json, or generic JSON."""
+HYPE_EMOTE_TOKENS: frozenset[str] = frozenset({
+    "kekw", "lul", "lulw", "omegalul", "pog", "pogchamp", "poggers",
+    "clutch", "clip", "clipit", "lmao", "lmfao", "wtf", "insane",
+    "crazy", "goat", "w", "ww", "www", "💀", "😭", "🔥", "😂", "🤯",
+})
+
+BOT_AUTHORS: frozenset[str] = frozenset({
+    "nightbot", "streamelements", "moobot", "fossabot",
+    "wizebot", "streamlabs", "soundalerts",
+})
+
+_HYPE_WORD_TOKENS: frozenset[str] = frozenset(tok for tok in HYPE_EMOTE_TOKENS if tok.isascii())
+_HYPE_EMOJI_TOKENS: tuple[str, ...] = tuple(tok for tok in HYPE_EMOTE_TOKENS if not tok.isascii())
+_WORD_RE = re.compile(r"[a-z0-9]+")
+_MULTI_PUNCT_RE = re.compile(r"(!{3,}|\?{3,})$")
+
+
+def _extract_yt_live_chat_message(obj: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract {t, text, author} from a single yt-dlp live_chat NDJSON object."""
+    action = obj.get("replayChatItemAction")
+    if not isinstance(action, dict):
+        return None
+    msec = action.get("videoOffsetTimeMsec")
+    if msec is None:
+        return None
+    try:
+        t = float(msec) / 1000.0
+    except (TypeError, ValueError):
+        return None
+    if t < 0.0:
+        return None
+
+    text = ""
+    author = ""
+    for sub in action.get("actions") or []:
+        if not isinstance(sub, dict):
+            continue
+        add_act = sub.get("addChatItemAction")
+        if not isinstance(add_act, dict):
+            continue
+        item = add_act.get("item")
+        if not isinstance(item, dict):
+            continue
+        renderer = item.get("liveChatTextMessageRenderer") or item.get("liveChatPaidMessageRenderer")
+        if not isinstance(renderer, dict):
+            continue
+        msg_obj = renderer.get("message")
+        if isinstance(msg_obj, dict):
+            parts: list[str] = []
+            for run in msg_obj.get("runs") or []:
+                if not isinstance(run, dict):
+                    continue
+                if "text" in run:
+                    parts.append(str(run["text"]))
+                elif isinstance(run.get("emoji"), dict):
+                    emoji = run["emoji"]
+                    emoji_id = str(emoji.get("emojiId") or "")
+                    shortcuts = emoji.get("shortcuts")
+                    if emoji_id and any(em in emoji_id for em in _HYPE_EMOJI_TOKENS):
+                        parts.append(emoji_id)
+                    elif isinstance(shortcuts, list) and shortcuts:
+                        parts.append(str(shortcuts[0]))
+                    elif emoji_id:
+                        parts.append(emoji_id)
+            text = "".join(parts)
+        author_obj = renderer.get("authorName")
+        if isinstance(author_obj, dict) and author_obj.get("simpleText"):
+            author = str(author_obj["simpleText"])
+        break
+    return {"t": t, "text": text, "author": author}
+
+
+def _extract_generic_chat_message(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract {t, text, author} from a TwitchDownloader comment or generic chat dict."""
+    val = item.get(
+        "content_offset_seconds",
+        item.get("offset", item.get("t", item.get("timestamp"))),
+    )
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        t = float(val)
+    except (TypeError, ValueError):
+        return None
+    if t < 0.0:
+        return None
+
+    text = ""
+    msg_field = item.get("message")
+    if isinstance(msg_field, dict):
+        if msg_field.get("body") is not None:
+            text = str(msg_field["body"])
+        elif isinstance(msg_field.get("fragments"), list):
+            text = "".join(
+                str(f.get("text", ""))
+                for f in msg_field["fragments"]
+                if isinstance(f, dict)
+            )
+    elif isinstance(msg_field, str):
+        text = msg_field
+    elif item.get("text") is not None:
+        text = str(item["text"])
+    elif item.get("body") is not None:
+        text = str(item["body"])
+
+    author = ""
+    commenter = item.get("commenter")
+    if isinstance(commenter, dict):
+        author = str(commenter.get("display_name") or commenter.get("name") or "")
+    else:
+        raw_author = item.get("author", item.get("user", item.get("username", "")))
+        if raw_author is not None:
+            author = str(raw_author)
+
+    return {"t": t, "text": text, "author": author}
+
+
+def load_chat_messages(chat_path: Path) -> list[dict[str, Any]]:
+    """Parse chat messages ({t, text, author}) from TwitchDownloader JSON, yt-dlp live_chat.json, or generic JSON."""
     raw_text = chat_path.read_text(encoding="utf-8").strip()
     if not raw_text:
         return []
 
-    offsets: list[float] = []
+    messages: list[dict[str, Any]] = []
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError:
@@ -315,65 +433,126 @@ def load_chat_offsets(chat_path: Path) -> list[float]:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            action = obj.get("replayChatItemAction") or {}
-            msec = action.get("videoOffsetTimeMsec")
-            if msec is not None:
-                try:
-                    t = float(msec) / 1000.0
-                    if t >= 0.0:
-                        offsets.append(t)
-                except (TypeError, ValueError):
-                    pass
-        return sorted(offsets)
+            if isinstance(obj, dict):
+                parsed = _extract_yt_live_chat_message(obj)
+                if parsed is not None:
+                    messages.append(parsed)
+        messages.sort(key=lambda m: m["t"])
+        return messages
 
     if isinstance(data, dict):
-        comments = data.get("comments") or data.get("messages") or []
-        for item in comments:
-            if isinstance(item, dict):
-                val = item.get("content_offset_seconds", item.get("offset", item.get("t")))
-                if val is not None:
-                    t = float(val)
-                    if t >= 0.0:
-                        offsets.append(t)
+        if "replayChatItemAction" in data:
+            parsed = _extract_yt_live_chat_message(data)
+            if parsed is not None:
+                messages.append(parsed)
+        else:
+            comments = data.get("comments") or data.get("messages") or []
+            for item in comments:
+                if isinstance(item, dict):
+                    parsed = _extract_generic_chat_message(item)
+                    if parsed is not None:
+                        messages.append(parsed)
     elif isinstance(data, list):
         for item in data:
-            if isinstance(item, (int, float)):
-                if float(item) >= 0.0:
-                    offsets.append(float(item))
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                t = float(item)
+                if t >= 0.0:
+                    messages.append({"t": t, "text": "", "author": ""})
             elif isinstance(item, dict):
-                val = item.get("content_offset_seconds", item.get("offset", item.get("t", item.get("timestamp"))))
-                if val is not None:
-                    t = float(val)
-                    if t >= 0.0:
-                        offsets.append(t)
-    return sorted(offsets)
+                parsed = (
+                    _extract_yt_live_chat_message(item)
+                    if "replayChatItemAction" in item
+                    else _extract_generic_chat_message(item)
+                )
+                if parsed is not None:
+                    messages.append(parsed)
+
+    messages.sort(key=lambda m: m["t"])
+    return messages
+
+
+def load_chat_offsets(chat_path: Path) -> list[float]:
+    """Parse message timestamps (seconds from VOD start) from TwitchDownloader JSON, yt-dlp live_chat.json, or generic JSON."""
+    return [float(m["t"]) for m in load_chat_messages(chat_path)]
+
+
+def _score_chat_message(text: str) -> tuple[float, bool]:
+    """Return (weight, is_hype) for a non-bot chat message."""
+    stripped = text.strip()
+    if not stripped:
+        return 1.0, False
+    tokens = _WORD_RE.findall(stripped.lower())
+    hype_hits = sum(1 for tok in tokens if tok in _HYPE_WORD_TOKENS)
+    hype_hits += sum(stripped.count(em) for em in _HYPE_EMOJI_TOKENS)
+    has_punct_hype = bool(_MULTI_PUNCT_RE.search(stripped))
+    if hype_hits >= 2:
+        return 3.0, True
+    if hype_hits == 1 or has_punct_hype:
+        return 2.5, True
+    return 1.0, False
 
 
 def compute_chat_bins(
-    offsets: list[float],
+    offsets: list[float] | list[dict[str, Any]],
     duration: float | None = None,
     bin_sec: float = 10.0,
 ) -> list[dict[str, float]]:
-    """Bucket chat messages into fixed-width bins (default 10s) and compute spike z-scores."""
+    """Bucket chat offsets or message dicts into fixed-width bins with bot filtering and emote weighting."""
     if not offsets:
         return []
     bin_sec = max(1.0, float(bin_sec))
-    max_t = max(offsets)
+
+    entries: list[tuple[float, float, bool]] = []
+    for item in offsets:
+        if isinstance(item, dict):
+            author = str(item.get("author", "") or "").strip().lower()
+            text = str(item.get("text", "") or "")
+            if author in BOT_AUTHORS or text.strip().startswith("!"):
+                continue
+            raw_t = item.get("t", item.get("offset", item.get("content_offset_seconds")))
+            if raw_t is None or isinstance(raw_t, bool):
+                continue
+            try:
+                t = float(raw_t)
+            except (TypeError, ValueError):
+                continue
+            if t < 0.0:
+                continue
+            weight, is_hype = _score_chat_message(text)
+            entries.append((t, weight, is_hype))
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            t = float(item)
+            if t >= 0.0:
+                entries.append((t, 1.0, False))
+
+    if not entries:
+        return []
+
+    max_t = max(t for t, _, _ in entries)
     total_dur = max(duration or 0.0, max_t + bin_sec)
     n_bins = max(1, int(np.ceil(total_dur / bin_sec)))
-    counts = np.zeros(n_bins, dtype=np.float32)
-    for t in offsets:
-        idx = min(n_bins - 1, max(0, int(t // bin_sec)))
-        counts[idx] += 1.0
+    raw_counts = np.zeros(n_bins, dtype=np.int32)
+    weighted_counts = np.zeros(n_bins, dtype=np.float32)
+    hype_counts = np.zeros(n_bins, dtype=np.int32)
 
-    med = float(np.median(counts))
-    std = float(np.std(counts)) + 1e-6
+    for t, weight, is_hype in entries:
+        idx = min(n_bins - 1, max(0, int(t // bin_sec)))
+        raw_counts[idx] += 1
+        weighted_counts[idx] += weight
+        if is_hype:
+            hype_counts[idx] += 1
+
+    med = float(np.median(weighted_counts))
+    std = float(np.std(weighted_counts)) + 1e-6
     bins: list[dict[str, float]] = []
-    for idx, cnt in enumerate(counts):
-        z = max(0.0, (float(cnt) - med) / std)
+    for idx in range(n_bins):
+        w_cnt = float(weighted_counts[idx])
+        z = max(0.0, (w_cnt - med) / std)
         bins.append({
             "t": round(idx * bin_sec, 2),
-            "count": int(cnt),
+            "count": int(raw_counts[idx]),
+            "weighted": round(w_cnt, 2),
+            "hype_count": int(hype_counts[idx]),
             "z": round(z, 3),
         })
     return bins

@@ -32,7 +32,11 @@
   <sub><em>16:9 raw stream VOD &rarr; 9:16 post-ready Short in one local command (<a href="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">watch HD MP4 with audio</a> &nbsp;·&nbsp; <a href="https://quik-clip-rho.vercel.app/">try all 5 styles live</a>).</em></sub>
 </p>
 
-**QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI, Local Studio Web UI, OBS replay watcher, and universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, 5 word-synced `.ass` caption presets, DMCA-safe ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, FCPXML 1.10 `.fcpxml`, CMX 3600 `.edl`, `.kit.zip`), and cross-platform GPU acceleration (`encoder: "auto"`).
+<p align="center">
+  <strong>A free, 100% local, open-source alternative to Powder.gg, OpusClip, and Eklipse — zero watermarks, zero monthly fees.</strong>
+</p>
+
+**QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI, Local Studio Web UI, OBS replay watcher, and universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, 5 kinetic word-synced `.ass` caption presets, 9:16 platform safe zones, audio-peak punch-in zooms, DMCA-safe ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, FCPXML 1.10 `.fcpxml`, CMX 3600 `.edl`, `.kit.zip`), and cross-platform GPU acceleration (`encoder: "auto"`).
 
 > [!TIP]
 > **Live on PyPI — zero clone required:** run `uvx quik-clip-mcp` for the MCP server, or `uv tool install quik-clip-mcp && quik-clip ui` to open the offline dark NLE Studio at `http://127.0.0.1:8765` with interactive drag-to-select facecam preview, live render progress, and 9:16 playback.
@@ -43,11 +47,11 @@
 
 ## Features
 
-- **Multi-Signal & Optional LLM Story-Arc Detection** — Combines 1s-bin RMS dBFS & spectral centroid peaks, `faster-whisper` transcripts (`large-v3-turbo` default + Silero VAD), `PySceneDetect` cuts, YouTube most-replayed heatmaps, and Twitch/YouTube live chat spikes. Optionally set `QUIK_CLIP_LLM_BASE_URL` + `QUIK_CLIP_LLM_MODEL` (local Ollama, OpenAI, DeepSeek, or Gemini) to pick complete funny/clutch story arcs and hooks automatically.
-- **Clean Cuts & Auto Hooks** — Sliding-window scoring (`0.65*mean + 0.35*peak`) snapped to natural sentence boundaries and scene cuts, with filler-filtered auto-derived hook headlines.
-- **5 Ready-to-Post 9:16 Clip Styles** — Automatic facecam detection, studio rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 60 Hz YOLOv11n + ByteTrack PCHIP panning, cam+game split, cinema blur, and two-speaker splits.
-- **5 Caption Style Presets & Motion Overlays** — Pause/punctuation-aware word-synced `.ass` karaoke captions (`--caption-style`: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`) using bundled `Fira Sans`, plus optional HyperFrames GSAP transparent VP9 hook overlays.
-- **Local Studio Web UI (`quik-clip ui`)** — Offline dark NLE workbench on `127.0.0.1:8765` with URL/local picker, interactive drag-to-select facecam box preview, live progress, 9:16 playback, and Publish Kit downloads.
+- **Multi-Signal, Voice Bookmarks & Emote-Weighted Chat Detection** — Combines 1s-bin RMS dBFS & spectral centroid peaks, `faster-whisper` transcripts (`large-v3-turbo` default + Silero VAD), `PySceneDetect` cuts, YouTube most-replayed heatmaps, **emote-weighted bot-filtered chat spikes** (weights hype emotes like `KEKW`, `LUL`, `POG`, `CLUTCH`, `💀`, `🔥` 2.5–3× while filtering bot authors such as `Nightbot`/`StreamElements` and `!commands`), and **voice-triggered `"Clip It!"` bookmarks** (saying *"clip that"*, *"clip it"*, or *"save that"* on stream auto-anchors `[t-24s, t+3.5s]` at top priority). Optionally set `QUIK_CLIP_LLM_BASE_URL` + `QUIK_CLIP_LLM_MODEL` (local Ollama, OpenAI, DeepSeek, or Gemini) to pick complete funny/clutch story arcs and hooks automatically.
+- **Clean Cuts, Auto Hooks & Virality Score (0–100)** — Sliding-window scoring (`0.65*mean + 0.35*peak`) snapped to natural sentence boundaries and scene cuts, filler-filtered auto-derived hook headlines, and a transparent **Virality Score (0–100)** breakdown (`energy`, `hook`, `chat`, `voice_bookmark`) surfaced in CLI JSON, MCP responses, and Studio UI cards.
+- **5 Ready-to-Post 9:16 Clip Styles & Audio-Peak Punch-In Zooms** — Automatic facecam detection, studio rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 60 Hz YOLOv11n + ByteTrack PCHIP panning, cam+game split, cinema blur, two-speaker splits, and **audio-peak punch-in zooms** (`--punch-zoom` / `--no-punch-zoom`) delivering smooth single-pass cosine `sendcmd` zoom pulses (`1.0x -> 1.14x`) on energy spikes.
+- **Kinetic ASS Captions, Power-Word Emphasis & 9:16 Platform Safe Zones** — 5 pause/punctuation-aware word-synced `.ass` karaoke presets (`--caption-style`: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`) using bundled `Fira Sans` with **kinetic word bounce** (active-word scale pop) and **power-word emphasis** (contrasting accent color on numbers, exclamations, and power words), **9:16 platform safe zones** (`--safe-zone universal|tiktok|shorts|reels|none`) protecting hooks, captions, and facecam PiP from TikTok/Reels/Shorts UI bars, plus optional HyperFrames GSAP transparent VP9 hook overlays.
+- **Local Studio Web UI (`quik-clip ui`)** — Offline dark NLE workbench on `127.0.0.1:8765` with URL/local picker, interactive drag-to-select facecam box preview, **interactive Safe-Zone dead-zone overlay toggle**, Virality Score breakdown cards, live progress, 9:16 playback, and Publish Kit downloads.
 - **OBS Replay Buffer Auto-Clipper (`quik-clip watch`)** — Watches your replay folder (e.g. `quik-clip watch ~/Videos/Replays`) and auto-renders 9:16 clips + Publish Kits in the background whenever you save a replay.
 - **NLE Publish Kits & DMCA-Safe Mastering** — Publish Kits bundle `.cover.jpg`, `.post.txt`, **FCPXML 1.10** (`.fcpxml`) and **CMX 3600 EDL** (`.edl`) timelines for DaVinci Resolve, Final Cut Pro, and Premiere Pro — paired with 6 sidechain-ducked DMCA-safe audio presets (`anoisesrc` ambient fallback, `CATALOG.json` attribution credits in `{stem}.meta.json`, `-14 LUFS` `48 kHz` AAC mastering).
 - **Cross-Platform HW Acceleration & Universal MCP** — `encoder: "auto"` and `device: "auto"` auto-detect NVIDIA NVENC/CUDA, Apple Silicon VideoToolbox/MPS, AMD AMF/VAAPI, Intel QSV, and CPU `libx264`/`int8` fallback, backed by a FastMCP server (`stdio`, `streamable-http`, `sse`) with SQLite WAL job queueing, monthly tier quotas, and Bearer API-key tenant isolation.
@@ -71,10 +75,10 @@
 ```text
 Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queue (mcp_server.py / queue.py)
   └─► 1. Config & Orchestration (config.py / pipeline.py) — 10-section config.json + auto HW/device detection
-  └─► 2. Signals (signals.py)          — ffprobe, yt-dlp, faster-whisper, RMS/centroid, PySceneDetect, heatmap/chat
-  └─► 3. Selection (selector.py)       — sliding window (0.65*mean + 0.35*peak), chat spikes, optional LLM story arcs
-  └─► 4. Reframe (reframe.py)          — pip/greenscreen rounded dual-bezel PiP, track (60Hz YOLOv11-ByteTrack PCHIP), split, blur, dual
-  └─► 5. Render (render.py)            — 5 .ass caption presets, BG presets/EQ/ducking/anoisesrc, auto HW encode, .meta.json
+  └─► 2. Signals (signals.py)          — ffprobe, yt-dlp, faster-whisper, RMS/centroid, PySceneDetect, heatmap, emote-weighted chat
+  └─► 3. Selection (selector.py)       — sliding window (0.65*mean + 0.35*peak), voice bookmarks, chat spikes, Virality Score (0–100), optional LLM arcs
+  └─► 4. Reframe (reframe.py)          — 5 layouts, 60Hz YOLOv11-ByteTrack PCHIP, safe-zone clamping, cosine sendcmd punch-in zooms
+  └─► 5. Render (render.py)            — 5 kinetic .ass presets (word bounce + power-word accent), BG ducking/anoisesrc, auto HW encode, .meta.json
 ```
 
 ### Core Modules
@@ -175,7 +179,9 @@ quik-clip run input.mp4 --mode pip --export-kits
 | --- | --- | --- |
 | `--config` | `./config.json` | Optional path to a custom config JSON |
 | `--mode` | `pip` (`greenscreen`) | `pip` / `greenscreen`, `track`, `split`, `blur`, or `dual` |
-| `--caption-style` | `wordpop` | `.ass` caption preset: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon` |
+| `--caption-style` | `wordpop` | `.ass` caption preset with kinetic word bounce & power-word accent: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon` |
+| `--safe-zone` | `universal` | 9:16 platform safe zone (`universal`, `tiktok`, `shorts`, `reels`, `none`) keeping hooks, captions, and facecam PiP clear of UI bars |
+| `--punch-zoom` / `--no-punch-zoom` | `true` | Toggle smooth single-pass cosine `sendcmd` punch-in zooms (`1.0x -> 1.14x`) on audio energy spikes |
 | `--cam-box` | `""` | Manual webcam crop `x,y,w,h` for `pip`/`greenscreen`/`split` (auto-detected if omitted) |
 | `--section` | `""` | Optional `yt-dlp --download-sections` range (e.g. `*815-850`) |
 | `--len` | `30.0` | Target clip duration in seconds |
@@ -189,7 +195,7 @@ quik-clip run input.mp4 --mode pip --export-kits
 | `--no-bg-music` | `false` | Disable background music and `anoisesrc` ambient fallback |
 | `--no-asr` | `false` | Skip Whisper transcription and burned-in captions |
 | `--trim-idle` | `false` | Strip static idle frames first via `auto-editor` |
-| `--chat` | `""` | Path to TwitchDownloader chat JSON or `yt-dlp` `.live_chat.json` |
+| `--chat` | `""` | Path to TwitchDownloader chat JSON or `yt-dlp` `.live_chat.json` (emote-weighted 2.5–3×, bot & `!command` filtered) |
 | `--chat-only` | `false` | Select clips directly from chat spikes without scanning full VOD |
 | `--chat-bin` | `10.0` | Chat spike bin width in seconds |
 | `--pre-roll` | `20.0` | Seconds before chat spike to start clip |
@@ -231,7 +237,7 @@ uv run python clip.py run work/seg_815.mp4 --overlay hyperframes --top 1 --outpu
 | `get_config()` | Read | Returns the active 10-section config dict with `server.api_keys` redacted |
 | `list_styles()` | Read | Lists all 5 vertical layout modes, 5 caption presets, and 6 DMCA-safe background audio presets |
 | `list_recordings(directory?, limit?, since_hours?)` | Read | Scans local OBS/recording folder newest-first (local `stdio` only; disabled for remote HTTP callers) |
-| `detect_highlights(source, overrides?)` | Read | Previews ranked `[start, end]` highlight candidates without rendering |
+| `detect_highlights(source, overrides?)` | Read | Previews ranked `[start, end]` highlight candidates with Virality Score (0–100) breakdown (`energy`, `hook`, `chat`, `voice_bookmark`) without rendering |
 | `submit_clip_job(source, ..., export_kits?, fresh?)` | Write | Enqueues an async multi-clip render job in the SQLite WAL queue with tier quota enforcement |
 | `get_job_status(job_id, export_kits?)` | Read | Polls `status`, `stage`, `progress`, `eta_sec`, `poll_after_sec`, rendered clips, and optional Publish Kits |
 | `cancel_job(job_id)` | Write | Safely terminates active FFmpeg/`yt-dlp` subprocesses and keeps already-rendered clips |

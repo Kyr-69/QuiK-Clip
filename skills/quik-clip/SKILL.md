@@ -8,14 +8,14 @@ description: >-
 
 # QuiK-Clip — Packaged Pipeline & MCP Skill
 
-Use **QuiK-Clip** (`uvx quik-clip-mcp` / `uv tool install quik-clip-mcp` — live on PyPI) to clip finished 16:9 videos, YouTube/Twitch VODs, or local OBS recordings into post-ready 9:16 vertical shorts with 60 Hz YOLOv11-ByteTrack PCHIP tracking, rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 5 word-synced `.ass` caption presets, DMCA-safe ducked background audio, FCPXML 1.10 / CMX 3600 EDL timelines, and cross-platform HW acceleration (`encoder: "auto"`, `device: "auto"` — NVENC, VideoToolbox, AMF, QSV, VAAPI, CPU `libx264`/`int8` fallback).
+Use **QuiK-Clip** (`uvx quik-clip-mcp` / `uv tool install quik-clip-mcp` — live on PyPI) — a free, 100% local, open-source alternative to Powder.gg, OpusClip, and Eklipse — to clip finished 16:9 videos, YouTube/Twitch VODs, or local OBS recordings into post-ready 9:16 vertical shorts with 60 Hz YOLOv11-ByteTrack PCHIP tracking, rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 9:16 platform safe zones (`--safe-zone universal|tiktok|shorts|reels|none`), audio-peak cosine `sendcmd` punch-in zooms (`--punch-zoom` / `--no-punch-zoom`, `1.0x -> 1.14x`), 5 kinetic word-synced `.ass` caption presets (active-word bounce + power-word accent), DMCA-safe ducked background audio, FCPXML 1.10 / CMX 3600 EDL timelines, and cross-platform HW acceleration (`encoder: "auto"`, `device: "auto"` — NVENC, VideoToolbox, AMF, QSV, VAAPI, CPU `libx264`/`int8` fallback).
 
 ## MCP Workflow
 
 1. Call `get_version()` and `check_health()` to confirm version, GPU/HW encoder, FFmpeg, and model cache readiness.
 2. Call `list_styles()` to inspect the 5 vertical layout modes (`pip`/`greenscreen`, `track`, `split`, `blur`, `dual`), 5 caption presets (`wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`), and 6 DMCA-safe BG presets (`chill_ukulele`, `cozy_lofi`, `ambient_brown`, `ambient_rain`, `comedy_gaming`, `dreamy_ambient`).
 3. For local OBS folders, call `list_recordings(directory?, limit=20, since_hours?)` (local `stdio` only).
-4. Preview candidates with `detect_highlights(source)` OR queue rendering directly via `submit_clip_job(source, mode=..., max_clips=..., export_kits=true)`. Optionally set `QUIK_CLIP_LLM_BASE_URL` + `QUIK_CLIP_LLM_MODEL` (Ollama, OpenAI, DeepSeek, or Gemini) for LLM story-arc highlight selection and hooks.
+4. Preview candidates with `detect_highlights(source)` — includes voice-triggered `"Clip It!"` bookmarks (`"clip that"` / `"clip it"` / `"save that"` auto-anchor `[t-24s, t+3.5s]` at top priority), emote-weighted bot-filtered chat spikes (hype emotes weighted 2.5–3×, bots/`!commands` ignored), and a 0–100 **Virality Score** breakdown (`energy`, `hook`, `chat`, `voice_bookmark`) — OR queue rendering directly via `submit_clip_job(source, mode=..., max_clips=..., export_kits=true)`. Optionally set `QUIK_CLIP_LLM_BASE_URL` + `QUIK_CLIP_LLM_MODEL` (Ollama, OpenAI, DeepSeek, or Gemini) for LLM story-arc highlight selection and hooks.
 5. Poll `get_job_status(job_id)` every `poll_after_sec` seconds, reporting `stage`, `progress`, and `eta_sec` until terminal (`completed`, `partial`, `failed`, `cancelled`, `interrupted`). Call `cancel_job(job_id)` to abort safely while keeping finished clips.
 6. Deliver each clip's `clip`, `cover`, `kit_path` (bundles `.cover.jpg`, `.post.txt`, `.fcpxml`, `.edl`, and `.kit.zip`, or `download_url` on remote HTTP), plus one combined description + hashtags block (3–4 hashtags max).
 
@@ -35,12 +35,14 @@ quik-clip ui
 # Auto-clip OBS Replay Buffer saves in the background
 quik-clip watch ~/Videos/Replays --mode pip --export-kits
 
-# Preview ranked highlight windows (uses QUIK_CLIP_LLM_* if configured)
+# Preview ranked highlight windows + Virality Score (0–100) breakdown (voice bookmarks, emote-weighted chat, optional QUIK_CLIP_LLM_*)
 quik-clip detect /abs/path/vod.mp4 --top 5 --json
 
-# Render vertical clips with caption preset + Publish Kits (FCPXML 1.10 + CMX 3600 EDL)
+# Render vertical clips with safe zones, punch-in zooms, kinetic captions + Publish Kits (FCPXML 1.10 + CMX 3600 EDL)
 quik-clip run /abs/path/vod.mp4 \
   --mode pip \
+  --safe-zone universal \
+  --punch-zoom \
   --caption-style hormozi \
   --bg-preset cozy_lofi \
   --export-kits \

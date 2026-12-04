@@ -68,6 +68,8 @@ CAPTION_PRESETS: tuple[dict[str, str], ...] = (
     {"id": "neon", "label": "Neon", "description": "Vibrant glowing accent captions"},
 )
 _VALID_CAPTION_PRESETS: set[str] = {p["id"] for p in CAPTION_PRESETS}
+SAFE_ZONES: tuple[str, ...] = ("universal", "tiktok", "shorts", "reels", "none")
+_VALID_SAFE_ZONES: set[str] = set(SAFE_ZONES)
 
 _MIME_OVERRIDES: dict[str, str] = {
     ".mp4": "video/mp4",
@@ -457,6 +459,10 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             for name, p in cfg.bg_music.presets.items()
         }
         default_caption = getattr(cfg.captions, "preset", "wordpop") or "wordpop"
+        default_safe_zone = str(getattr(cfg.captions, "safe_zone", "universal") or "universal").strip().lower()
+        if default_safe_zone not in _VALID_SAFE_ZONES:
+            default_safe_zone = "universal"
+        default_punch_zoom = bool(getattr(cfg.reframe, "punch_zoom", True))
         self._send_json(
             HTTPStatus.OK,
             {
@@ -465,6 +471,9 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 "modes": [dict(m) for m in LAYOUT_MODES],
                 "default_caption_preset": default_caption,
                 "caption_presets": [dict(c) for c in CAPTION_PRESETS],
+                "safe_zones": list(SAFE_ZONES),
+                "default_safe_zone": default_safe_zone,
+                "default_punch_zoom": default_punch_zoom,
                 "bg_music": {
                     "enabled": cfg.bg_music.enabled,
                     "default_preset": cfg.bg_music.preset,
@@ -599,6 +608,36 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        raw_safe_zone = body.get("safe_zone")
+        safe_zone = ""
+        if raw_safe_zone not in (None, ""):
+            if not isinstance(raw_safe_zone, str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid safe_zone '{raw_safe_zone}'. Must be one of {list(SAFE_ZONES)}"},
+                )
+                return
+            safe_zone = raw_safe_zone.strip().lower()
+            if safe_zone and safe_zone not in _VALID_SAFE_ZONES:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid safe_zone '{safe_zone}'. Must be one of {list(SAFE_ZONES)}"},
+                )
+                return
+
+        raw_punch_zoom = body.get("punch_zoom")
+        punch_zoom: bool | None = None
+        if raw_punch_zoom is not None:
+            if isinstance(raw_punch_zoom, bool):
+                punch_zoom = raw_punch_zoom
+            elif isinstance(raw_punch_zoom, str) and raw_punch_zoom.strip().lower() in ("true", "false", "1", "0"):
+                punch_zoom = raw_punch_zoom.strip().lower() in ("true", "1")
+            elif isinstance(raw_punch_zoom, int) and raw_punch_zoom in (0, 1):
+                punch_zoom = bool(raw_punch_zoom)
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "punch_zoom must be a boolean"})
+                return
+
         raw_overrides = body.get("overrides")
         if raw_overrides is not None and not isinstance(raw_overrides, dict):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "overrides must be a JSON object"})
@@ -610,10 +649,18 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             det_ov["clip_len_sec"] = clip_len
             overrides["detection"] = det_ov
 
-        if caption_preset:
+        if caption_preset or safe_zone:
             cap_ov = dict(overrides.get("captions") or {})
-            cap_ov["preset"] = caption_preset
+            if caption_preset:
+                cap_ov["preset"] = caption_preset
+            if safe_zone:
+                cap_ov["safe_zone"] = safe_zone
             overrides["captions"] = cap_ov
+
+        if punch_zoom is not None:
+            ref_ov = dict(overrides.get("reframe") or {})
+            ref_ov["punch_zoom"] = bool(punch_zoom)
+            overrides["reframe"] = ref_ov
 
         bg_music_flag = body.get("bg_music")
         bg_preset = body.get("bg_preset")
@@ -936,13 +983,46 @@ _STUDIO_HTML = r"""<!doctype html>
   .job-src { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 
   /* Output Clips & 9:16 Player */
-  .output-grid { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 14px; align-items: start; }
+  .output-grid { display: grid; grid-template-columns: 272px minmax(0, 1fr); gap: 14px; align-items: start; }
   @media (max-width: 720px) { .output-grid { grid-template-columns: 1fr; } }
+  .player-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .sz-bar {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 2px; gap: 2px;
+  }
+  .sz-bar button {
+    border: 0; background: transparent; color: var(--muted); padding: 5px 2px; border-radius: 5px;
+    font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    transition: background .15s, color .15s;
+  }
+  .sz-bar button:hover { color: var(--text); }
+  .sz-bar button.active { background: rgba(245,158,11,.16); color: var(--amber); box-shadow: inset 0 0 0 1px rgba(245,158,11,.45); }
   .phone-frame {
-    width: 100%; aspect-ratio: 9 / 16; background: #05070a; border: 1px solid var(--border-hi);
+    position: relative; width: 100%; aspect-ratio: 9 / 16; background: #05070a; border: 1px solid var(--border-hi);
     border-radius: 12px; overflow: hidden; display: flex; align-items: center; justify-content: center;
   }
   .phone-frame video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  .sz-overlay {
+    position: absolute; inset: 0; pointer-events: none; z-index: 4;
+    --sz-top: 15%; --sz-bottom: 35%; --sz-right: 18%;
+  }
+  .sz-mask {
+    position: absolute; background: rgba(239, 68, 68, 0.24);
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    font-family: var(--mono); font-size: 9px; font-weight: 700; letter-spacing: 0.08em;
+    color: rgba(254, 202, 202, 0.94); text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+  }
+  .sz-top { top: 0; left: 0; right: 0; height: var(--sz-top); border-bottom: 1px dashed rgba(248, 113, 113, 0.85); }
+  .sz-bottom { bottom: 0; left: 0; right: 0; height: var(--sz-bottom); border-top: 1px dashed rgba(248, 113, 113, 0.85); padding: 0 8px; }
+  .sz-right {
+    top: var(--sz-top); bottom: var(--sz-bottom); right: 0; width: var(--sz-right);
+    border-left: 1px dashed rgba(248, 113, 113, 0.85); overflow: hidden;
+  }
+  .sz-right span { writing-mode: vertical-rl; text-orientation: mixed; letter-spacing: 0.1em; }
+  .sz-safe-box {
+    position: absolute; top: var(--sz-top); bottom: var(--sz-bottom); left: 0; right: var(--sz-right);
+    border: 1px solid rgba(16, 185, 129, 0.65); box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.18);
+  }
   .clips-list { display: flex; flex-direction: column; gap: 10px; }
   .clip-card {
     padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
@@ -950,6 +1030,23 @@ _STUDIO_HTML = r"""<!doctype html>
   }
   .clip-card.active { border-color: var(--amber); }
   .clip-title { font-weight: 600; font-size: 13px; color: var(--text); }
+  .score-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .vir-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.03em;
+    background: rgba(16,185,129,.14); border: 1px solid rgba(16,185,129,.45); color: #6ee7b7;
+  }
+  .vir-badge.mid { background: rgba(245,158,11,.14); border-color: rgba(245,158,11,.45); color: #fcd34d; }
+  .vir-badge.low { background: var(--panel-2); border-color: var(--border-hi); color: var(--muted); }
+  .score-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 4px;
+    font-size: 10px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .score-chip b { color: var(--text); font-weight: 600; }
+  .score-chip.bookmark {
+    background: rgba(239,68,68,.16); border-color: rgba(239,68,68,.55); color: #fca5a5;
+    font-weight: 700; letter-spacing: 0.05em;
+  }
   .dl-row { display: flex; flex-wrap: wrap; gap: 6px; }
   .dl-link {
     font-family: var(--mono); font-size: 11px; text-decoration: none; color: var(--text);
@@ -1014,6 +1111,10 @@ _STUDIO_HTML = r"""<!doctype html>
         <div class="panel-bd">
           <div id="modePills" class="pills"></div>
           <div id="modeDesc" class="hint"></div>
+          <div class="check-row">
+            <span>Punch-In Zooms (Audio Peaks)</span>
+            <input id="punchZoomToggle" type="checkbox" checked />
+          </div>
         </div>
       </div>
 
@@ -1023,6 +1124,16 @@ _STUDIO_HTML = r"""<!doctype html>
           <label class="fld">
             <span>Caption Style</span>
             <select id="captionSelect"></select>
+          </label>
+          <label class="fld">
+            <span>Safe Zone</span>
+            <select id="safeZoneSelect">
+              <option value="universal" selected>Universal (All Platforms)</option>
+              <option value="tiktok">TikTok</option>
+              <option value="shorts">YouTube Shorts</option>
+              <option value="reels">Instagram Reels</option>
+              <option value="none">None</option>
+            </select>
           </label>
           <div class="check-row">
             <span>Background Music (DMCA-safe ducked)</span>
@@ -1127,8 +1238,23 @@ _STUDIO_HTML = r"""<!doctype html>
         <div class="panel-bd">
           <div id="outputEmpty" class="hint">Rendered clips will appear here with inline 9:16 preview and downloads.</div>
           <div id="outputDeck" class="output-grid hidden">
-            <div class="phone-frame">
-              <video id="clipPlayer" controls playsinline preload="metadata"></video>
+            <div class="player-col">
+              <div class="sz-bar" id="safeZoneOverlayToggle" role="group" aria-label="Safe-Zone Preview Overlay">
+                <button type="button" class="active" data-sz="off">Off</button>
+                <button type="button" data-sz="universal">Universal</button>
+                <button type="button" data-sz="tiktok">TikTok</button>
+                <button type="button" data-sz="shorts">Shorts</button>
+                <button type="button" data-sz="reels">Reels</button>
+              </div>
+              <div class="phone-frame">
+                <video id="clipPlayer" controls playsinline preload="metadata"></video>
+                <div id="safeZoneOverlay" class="sz-overlay hidden" aria-hidden="true">
+                  <div class="sz-mask sz-top"><span>TOP UI</span></div>
+                  <div class="sz-mask sz-right"><span>ACTIONS</span></div>
+                  <div class="sz-mask sz-bottom"><span>CAPTION / HANDLE UI</span></div>
+                  <div class="sz-safe-box"></div>
+                </div>
+              </div>
             </div>
             <div id="clipsList" class="clips-list"></div>
           </div>
@@ -1141,6 +1267,20 @@ _STUDIO_HTML = r"""<!doctype html>
 (() => {
   const $ = (id) => document.getElementById(id);
   const TERMINAL = new Set(["completed", "failed", "cancelled", "partial", "interrupted"]);
+
+  const SAFE_ZONE_LABELS = {
+    universal: "Universal (All Platforms)",
+    tiktok: "TikTok",
+    shorts: "YouTube Shorts",
+    reels: "Instagram Reels",
+    none: "None",
+  };
+  const SAFE_ZONE_MASKS = {
+    universal: { top: "15%", bottom: "35%", right: "18%" },
+    tiktok:    { top: "12.5%", bottom: "30%", right: "13%" },
+    shorts:    { top: "15%", bottom: "35%", right: "18%" },
+    reels:     { top: "14%", bottom: "35%", right: "6%" },
+  };
 
   const state = {
     sourceType: "local",
@@ -1156,6 +1296,7 @@ _STUDIO_HTML = r"""<!doctype html>
     activeJobId: null,
     pollTimer: null,
     selectedClipPath: null,
+    overlaySafeZone: "off",
   };
 
   function esc(s) {
@@ -1244,6 +1385,23 @@ _STUDIO_HTML = r"""<!doctype html>
       opt.textContent = `${c.label} — ${c.description}`;
       if (c.id === (d.default_caption_preset || "wordpop")) opt.selected = true;
       capSel.appendChild(opt);
+    }
+
+    const szSel = $("safeZoneSelect");
+    const safeZones = Array.isArray(d.safe_zones) && d.safe_zones.length
+      ? d.safe_zones
+      : ["universal", "tiktok", "shorts", "reels", "none"];
+    const defSz = d.default_safe_zone || "universal";
+    szSel.innerHTML = "";
+    for (const sz of safeZones) {
+      const opt = document.createElement("option");
+      opt.value = sz;
+      opt.textContent = SAFE_ZONE_LABELS[sz] || sz;
+      if (sz === defSz) opt.selected = true;
+      szSel.appendChild(opt);
+    }
+    if (typeof d.default_punch_zoom === "boolean") {
+      $("punchZoomToggle").checked = d.default_punch_zoom;
     }
 
     const bgSel = $("bgPresetSelect");
@@ -1479,6 +1637,43 @@ _STUDIO_HTML = r"""<!doctype html>
   }
   $("refreshJobsBtn").onclick = loadJobs;
 
+  function setOverlaySafeZone(mode) {
+    const key = SAFE_ZONE_MASKS[mode] ? mode : "off";
+    state.overlaySafeZone = key;
+    const bar = $("safeZoneOverlayToggle");
+    for (const btn of bar.querySelectorAll("button[data-sz]")) {
+      btn.classList.toggle("active", btn.dataset.sz === key);
+    }
+    const ov = $("safeZoneOverlay");
+    if (key === "off") {
+      ov.classList.add("hidden");
+      return;
+    }
+    const spec = SAFE_ZONE_MASKS[key];
+    ov.style.setProperty("--sz-top", spec.top);
+    ov.style.setProperty("--sz-bottom", spec.bottom);
+    ov.style.setProperty("--sz-right", spec.right);
+    ov.classList.remove("hidden");
+  }
+  $("safeZoneOverlayToggle").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-sz]");
+    if (btn) setOverlaySafeZone(btn.dataset.sz);
+  });
+
+  function renderScoreBreakdown(sb) {
+    if (!sb || typeof sb !== "object") return "";
+    const vir = Math.round(Number(sb.virality ?? 0));
+    const tier = vir >= 80 ? "" : (vir >= 55 ? "mid" : "low");
+    const chips = [`<span class="vir-badge ${tier} mono" title="Virality Score">${vir}/100</span>`];
+    if (sb.energy != null) chips.push(`<span class="score-chip mono">Energy <b>${Math.round(Number(sb.energy))}</b></span>`);
+    if (sb.hook != null) chips.push(`<span class="score-chip mono">Hook <b>${Math.round(Number(sb.hook))}</b></span>`);
+    if (sb.chat != null) chips.push(`<span class="score-chip mono">Chat <b>${Math.round(Number(sb.chat))}</b></span>`);
+    if (Number(sb.voice_bookmark || 0) > 0) {
+      chips.push(`<span class="score-chip bookmark mono">VOICE BOOKMARK</span>`);
+    }
+    return `<div class="score-row">${chips.join("")}</div>`;
+  }
+
   function renderClips(clips) {
     const list = Array.isArray(clips) ? clips : [];
     $("clipCountBadge").textContent = `${list.length} clip${list.length === 1 ? "" : "s"}`;
@@ -1510,11 +1705,13 @@ _STUDIO_HTML = r"""<!doctype html>
 
       const start = Number(c.start ?? 0).toFixed(1);
       const end = Number(c.end ?? 0).toFixed(1);
+      const scoreHtml = renderScoreBreakdown(c.score_breakdown);
       card.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <div class="clip-title">#${idx + 1} ${esc(c.hook || "Rendered Clip")}</div>
           <span class="hint mono">${start}s – ${end}s · ${esc(c.mode || "")}</span>
         </div>
+        ${scoreHtml}
         <div class="dl-row">
           <button class="btn" type="button" data-play="${esc(c.clip || "")}">Preview</button>
           ${links.map(([lbl, p]) => `<a class="dl-link" href="${fileUrl(p)}" download>${esc(lbl)}</a>`).join("")}
@@ -1591,6 +1788,8 @@ _STUDIO_HTML = r"""<!doctype html>
       source,
       mode: state.mode,
       caption_preset: $("captionSelect").value,
+      safe_zone: $("safeZoneSelect").value,
+      punch_zoom: $("punchZoomToggle").checked,
       bg_music: $("bgMusicToggle").checked,
       bg_preset: $("bgMusicToggle").checked ? $("bgPresetSelect").value : "none",
       clip_len: Number($("clipLenInput").value) || 30,

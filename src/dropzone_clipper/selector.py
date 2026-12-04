@@ -6,13 +6,23 @@ import json
 import math
 import os
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 from .config import DetectionConfig
 from .signals import WordTiming, merge_subwords
+
+CLIP_TRIGGER_PHRASES: tuple[str, ...] = (
+    "clip that",
+    "clip it",
+    "make a clip",
+    "save that",
+    "clip this",
+    "someone clip",
+    "chat clip",
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +33,7 @@ class ClipCandidate:
     score: float
     hook: str = ""
     reason: str = ""
+    score_breakdown: dict[str, float] = field(default_factory=dict)
 
 
 def llm_configured() -> bool:
@@ -344,7 +355,11 @@ def _compute_audio_z_bins(audio_bins: list[dict[str, float]] | None) -> list[tup
 def _compute_chat_z_bins(chat_bins: list[dict[str, float]] | None) -> list[tuple[float, float]]:
     if not chat_bins:
         return []
-    counts = [float(b["count"]) for b in chat_bins if "count" in b]
+    counts = [
+        float(b["weighted"]) if "weighted" in b else float(b["count"])
+        for b in chat_bins
+        if "weighted" in b or "count" in b
+    ]
     med_c = float(np.median(counts)) if counts else 0.0
     std_c = (float(np.std(counts)) + 1e-6) if counts else 1.0
     out: list[tuple[float, float]] = []
@@ -352,12 +367,211 @@ def _compute_chat_z_bins(chat_bins: list[dict[str, float]] | None) -> list[tuple
         t = float(b.get("t", 0.0))
         if "z" in b:
             z = float(b["z"])
+        elif "weighted" in b:
+            z = (float(b["weighted"]) - med_c) / std_c
         elif "count" in b:
             z = (float(b["count"]) - med_c) / std_c
         else:
             z = 0.0
         out.append((t, z))
     return out
+
+
+def _compute_score_breakdown(
+    start: float,
+    end: float,
+    audio_bins: list[dict[str, float]] | None,
+    chat_bins: list[dict[str, float]] | None,
+    words: list[WordTiming] | None,
+    hook_keywords: tuple[str, ...] = DetectionConfig.hook_keywords,
+    voice_bookmark: bool = False,
+) -> dict[str, float]:
+    """Compute transparent 0-100 virality score breakdown for a clip window."""
+    # 1. Audio energy (0-100)
+    energy = 0.0
+    if audio_bins:
+        audio_z = _compute_audio_z_bins(audio_bins)
+        in_win_az = [z for t, z in audio_z if start - 0.5 <= t <= end + 0.5]
+        if in_win_az:
+            peak_z = max(0.0, max(in_win_az))
+            mean_pos_z = float(np.mean([max(0.0, z) for z in in_win_az]))
+            raw_e = 0.65 * min(1.0, peak_z / 3.0) + 0.35 * min(1.0, mean_pos_z / 1.5)
+            energy = round(max(0.0, min(100.0, raw_e * 100.0)), 1)
+
+    # 2. Chat spike / emote hype (0-100)
+    chat = 0.0
+    if chat_bins:
+        chat_z = _compute_chat_z_bins(chat_bins)
+        bin_span = (
+            max(1.0, float(chat_bins[1].get("t", 10.0)) - float(chat_bins[0].get("t", 0.0)))
+            if len(chat_bins) >= 2
+            else 10.0
+        )
+        overlap_z: list[float] = []
+        hype_total = 0
+        count_total = 0.0
+        for b, (t, z) in zip(chat_bins, chat_z, strict=False):
+            if t <= end + 3.0 and (t + bin_span) >= start:
+                overlap_z.append(max(0.0, z))
+                hype_total += int(b.get("hype_count", 0))
+                count_total += float(b.get("weighted", b.get("count", 0.0)))
+        if overlap_z:
+            max_cz = max(overlap_z)
+            if max_cz > 0.0 or hype_total > 0:
+                raw_c = 0.85 * min(1.0, max_cz / 3.5) + 0.15 * min(1.0, hype_total / 5.0)
+                chat = round(max(0.0, min(100.0, raw_c * 100.0)), 1)
+            elif count_total > 0.0:
+                chat = round(min(40.0, count_total * 4.0), 1)
+
+    # 3. Transcript hook strength (0-100)
+    hook = 0.0
+    if words:
+        in_win_w = [w for w in words if w.end > start and w.start < end and _clean_token(w.word)]
+        if in_win_w:
+            dur = max(1.0, end - start)
+            pace_score = min(1.0, (len(in_win_w) / dur) / 2.5)
+            early_words = sum(1 for w in in_win_w if w.start <= start + 5.0)
+            early_score = min(1.0, early_words / 6.0)
+            clean_tokens = [_clean_token(w.word).lower() for w in in_win_w]
+            kw_hits = 0
+            for kw in hook_keywords or ():
+                kw_tokens = tuple(k for k in (_clean_token(p).lower() for p in kw.split()) if k)
+                klen = len(kw_tokens)
+                if klen == 0 or klen > len(clean_tokens):
+                    continue
+                for idx in range(len(clean_tokens) - klen + 1):
+                    if tuple(clean_tokens[idx : idx + klen]) == kw_tokens:
+                        kw_hits += 1
+            kw_score = min(1.0, kw_hits / 2.0)
+            raw_h = 0.45 * kw_score + 0.30 * early_score + 0.25 * pace_score
+            hook = round(max(0.0, min(100.0, raw_h * 100.0)), 1)
+
+    vb_score = 100.0 if voice_bookmark else 0.0
+    w_e = 0.35 if audio_bins else 0.0
+    w_c = 0.35 if chat_bins else 0.0
+    w_h = 0.30 if words else 0.0
+    total_w = w_e + w_c + w_h
+    base_virality = (w_e * energy + w_c * chat + w_h * hook) / total_w if total_w > 0.0 else 0.0
+    if voice_bookmark:
+        virality = round(max(90.0, min(100.0, 0.55 * vb_score + 0.45 * base_virality)), 1)
+    else:
+        virality = round(max(0.0, min(100.0, base_virality)), 1)
+
+    return {
+        "virality": virality,
+        "energy": energy,
+        "hook": hook,
+        "chat": chat,
+        "voice_bookmark": vb_score,
+    }
+
+
+def detect_voice_bookmarks(
+    words: list[WordTiming],
+    duration: float,
+    trigger_phrases: tuple[str, ...] = CLIP_TRIGGER_PHRASES,
+    pre_roll_sec: float = 24.0,
+    post_roll_sec: float = 3.5,
+    min_duration_sec: float = 15.0,
+    max_duration_sec: float = 55.0,
+    min_gap_sec: float = 30.0,
+    scenes: list[float] | None = None,
+    snap_to_sentence: bool = True,
+    snap_max_delta: float = 1.0,
+) -> list[ClipCandidate]:
+    """Detect spoken 'Clip that!' / 'Clip it!' triggers and emit high-priority bookmark candidates."""
+    if not words or duration <= 0.0 or not trigger_phrases:
+        return []
+
+    merged = merge_subwords(words)
+    cleaned: list[tuple[WordTiming, str]] = []
+    for w in merged:
+        tok = _clean_token(w.word).lower()
+        if tok:
+            cleaned.append((w, tok))
+    if not cleaned:
+        return []
+
+    parsed_phrases: list[tuple[str, ...]] = []
+    for phrase in trigger_phrases:
+        toks = tuple(t for t in (_clean_token(p).lower() for p in phrase.split()) if t)
+        if toks:
+            parsed_phrases.append(toks)
+    if not parsed_phrases:
+        return []
+
+    trigger_times: list[float] = []
+    n_clean = len(cleaned)
+    for idx in range(n_clean):
+        for phrase_toks in parsed_phrases:
+            plen = len(phrase_toks)
+            if idx + plen > n_clean:
+                continue
+            if tuple(cleaned[j][1] for j in range(idx, idx + plen)) != phrase_toks:
+                continue
+            # Guard against matching stray words separated by a long silence
+            if any(
+                (cleaned[j + 1][0].start - cleaned[j][0].end) > 1.5
+                for j in range(idx, idx + plen - 1)
+            ):
+                continue
+            trigger_times.append(float(cleaned[idx + plen - 1][0].end))
+            break
+
+    if not trigger_times:
+        return []
+
+    min_dur = max(1.0, float(min_duration_sec))
+    max_dur = max(min_dur, float(max_duration_sec))
+    sorted_starts, sorted_ends = _build_boundary_anchors(merged, scenes or [])
+
+    bookmarks: list[ClipCandidate] = []
+    last_trigger_t: float | None = None
+    for t in trigger_times:
+        if last_trigger_t is not None and (t - last_trigger_t) < min_gap_sec:
+            continue
+        raw_start = max(0.0, t - pre_roll_sec)
+        raw_end = min(duration, t + post_roll_sec)
+        if (raw_end - raw_start) > max_dur:
+            raw_start = max(0.0, raw_end - max_dur)
+        if (raw_end - raw_start) < min_dur and duration >= min_dur:
+            raw_end = min(duration, raw_start + min_dur)
+            raw_start = max(0.0, raw_end - min_dur)
+
+        if snap_to_sentence and (sorted_starts or sorted_ends):
+            start = max(0.0, _nearest_snap(raw_start, sorted_starts, max_delta=snap_max_delta))
+            end = min(duration, max(start + 1.0, _nearest_snap(raw_end, sorted_ends, max_delta=snap_max_delta)))
+        else:
+            start = round(raw_start, 3)
+            end = round(raw_end, 3)
+
+        if (end - start) > max_dur:
+            start = round(max(0.0, end - max_dur), 3)
+        if (end - start) < min_dur and duration >= min_dur:
+            end = round(min(duration, start + min_dur), 3)
+            start = round(max(0.0, end - min_dur), 3)
+
+        if end <= start:
+            continue
+
+        last_trigger_t = t
+        peak = round(max(start, min(end, t)), 2)
+        bookmarks.append(ClipCandidate(
+            start=round(start, 3),
+            end=round(end, 3),
+            peak=peak,
+            score=9.5,
+            reason="voice_bookmark",
+            score_breakdown={
+                "virality": 95.0,
+                "voice_bookmark": 100.0,
+                "hook": 85.0,
+                "energy": 80.0,
+                "chat": 0.0,
+            },
+        ))
+
+    return sorted(bookmarks, key=lambda c: c.start)
 
 
 def _format_llm_transcript(
@@ -611,13 +825,25 @@ def select_highlights_with_llm(
         if any(not (end + min_gap <= c.start or start >= c.end + min_gap) for c in chosen):
             continue
         peak = _find_window_peak(start, end, audio_bins)
+        c_start = round(start, 3)
+        c_end = round(end, 3)
+        breakdown = _compute_score_breakdown(
+            start=c_start,
+            end=c_end,
+            audio_bins=audio_bins,
+            chat_bins=chat_bins,
+            words=merged_words,
+            hook_keywords=cfg.hook_keywords,
+            voice_bookmark=False,
+        )
         chosen.append(ClipCandidate(
-            start=round(start, 3),
-            end=round(end, 3),
+            start=c_start,
+            end=c_end,
             peak=round(peak, 2),
             score=round(score, 3),
             hook=hook_txt,
             reason=reason_txt,
+            score_breakdown=breakdown,
         ))
         if len(chosen) >= max_clips:
             break
@@ -640,7 +866,7 @@ def select_chat_spike_windows(
         return []
     ranked = sorted(
         chat_bins,
-        key=lambda b: (float(b.get("count", 0)), float(b.get("z", 0.0))),
+        key=lambda b: (float(b.get("weighted", b.get("count", 0))), float(b.get("z", 0.0))),
         reverse=True,
     )
     chosen: list[ClipCandidate] = []
@@ -659,11 +885,22 @@ def select_chat_spike_windows(
             continue
         if any(not (end <= c.start or start >= c.end) for c in chosen):
             continue
+        c_start = round(start, 3)
+        c_end = round(end, 3)
+        breakdown = _compute_score_breakdown(
+            start=c_start,
+            end=c_end,
+            audio_bins=None,
+            chat_bins=chat_bins,
+            words=None,
+            voice_bookmark=False,
+        )
         chosen.append(ClipCandidate(
-            start=round(start, 3),
-            end=round(end, 3),
+            start=c_start,
+            end=c_end,
             peak=round(spike_t + bin_sec * 0.5, 2),
             score=round(z if z > 0 else count, 3),
+            score_breakdown=breakdown,
         ))
         if len(chosen) >= top_k:
             break
@@ -694,8 +931,27 @@ def score_windows(
     w_chat = float(cfg.weights.chat_velocity)
     w_hooks = float(cfg.weights.transcript_hooks)
 
+    if effective_top_k <= 0:
+        return []
+
     if duration <= min_dur:
-        return [ClipCandidate(start=0.0, end=round(duration, 3), peak=round(duration * 0.5, 2), score=1.0)]
+        merged_short = merge_subwords(words) if words else []
+        breakdown = _compute_score_breakdown(
+            start=0.0,
+            end=round(duration, 3),
+            audio_bins=audio_bins,
+            chat_bins=chat_bins,
+            words=merged_short,
+            hook_keywords=cfg.hook_keywords,
+            voice_bookmark=False,
+        )
+        return [ClipCandidate(
+            start=0.0,
+            end=round(duration, 3),
+            peak=round(duration * 0.5, 2),
+            score=1.0,
+            score_breakdown=breakdown,
+        )]
 
     n_sec = max(1, int(duration))
     scores = np.zeros(n_sec, dtype=np.float32)
@@ -777,7 +1033,34 @@ def score_windows(
     ranked_starts = np.argsort(-win_scores)
     sorted_starts, sorted_ends = _build_boundary_anchors(merged_words, scenes)
     chosen: list[ClipCandidate] = []
+
+    if getattr(cfg, "voice_bookmarks_enabled", True) and merged_words:
+        trigger_phrases = getattr(cfg, "voice_bookmark_phrases", CLIP_TRIGGER_PHRASES)
+        bm_pre_roll = float(getattr(cfg, "voice_bookmark_pre_roll_sec", 24.0))
+        bm_post_roll = float(getattr(cfg, "voice_bookmark_post_roll_sec", 3.5))
+        bookmarks = detect_voice_bookmarks(
+            words=merged_words,
+            duration=duration,
+            trigger_phrases=trigger_phrases,
+            pre_roll_sec=bm_pre_roll,
+            post_roll_sec=bm_post_roll,
+            min_duration_sec=min_dur,
+            max_duration_sec=max_dur,
+            min_gap_sec=min_gap,
+            scenes=scenes,
+            snap_to_sentence=cfg.snap_to_sentence,
+            snap_max_delta=float(cfg.snap_max_delta_sec),
+        )
+        for bm in bookmarks:
+            if len(chosen) >= effective_top_k:
+                break
+            if any(not (bm.end + min_gap <= c.start or bm.start >= c.end + min_gap) for c in chosen):
+                continue
+            chosen.append(bm)
+
     for s_idx in ranked_starts:
+        if len(chosen) >= effective_top_k:
+            break
         w_slice = smoothed[s_idx : s_idx + win_sec]
         peak_offset = int(np.argmax(w_slice))
         peak = float(s_idx + peak_offset) + 0.5
@@ -805,11 +1088,23 @@ def score_windows(
 
         if any(not (end + min_gap <= c.start or start >= c.end + min_gap) for c in chosen):
             continue
+        c_start = round(start, 3)
+        c_end = round(end, 3)
+        breakdown = _compute_score_breakdown(
+            start=c_start,
+            end=c_end,
+            audio_bins=audio_bins,
+            chat_bins=chat_bins,
+            words=merged_words,
+            hook_keywords=cfg.hook_keywords,
+            voice_bookmark=False,
+        )
         chosen.append(ClipCandidate(
-            start=round(start, 3),
-            end=round(end, 3),
+            start=c_start,
+            end=c_end,
             peak=round(peak, 2),
             score=round(float(win_scores[s_idx]), 3),
+            score_breakdown=breakdown,
         ))
         if len(chosen) >= effective_top_k:
             break

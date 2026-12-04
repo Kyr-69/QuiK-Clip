@@ -37,7 +37,7 @@ from .pipeline import (
 )
 from .publish_kit import build_publish_kit
 from .queue import JobQueue
-from .render import CAPTION_PRESETS
+from .render import CAPTION_PRESETS, SAFE_ZONE_PROFILES
 from .signals import find_chat_file, probe_url_duration, probe_video
 
 FastMCP = MCPServer
@@ -198,6 +198,36 @@ def _merge_caption_style(
     cap_ov["preset"] = clean
     merged["captions"] = cap_ov
     return merged, None
+
+
+def _merge_style_and_zoom(
+    overrides: dict[str, Any] | None,
+    caption_style: str = "",
+    safe_zone: str = "",
+    punch_zoom: bool | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    eff, err = _merge_caption_style(overrides, caption_style)
+    if err is not None:
+        return None, err
+
+    clean_sz = (safe_zone or "").strip().lower()
+    if clean_sz:
+        if clean_sz not in SAFE_ZONE_PROFILES:
+            return None, f"Invalid safe_zone '{safe_zone}'. Must be one of {sorted(SAFE_ZONE_PROFILES)}"
+        merged: dict[str, Any] = dict(eff) if isinstance(eff, dict) else {}
+        cap_ov = dict(merged.get("captions") or {}) if isinstance(merged.get("captions"), dict) else {}
+        cap_ov["safe_zone"] = clean_sz
+        merged["captions"] = cap_ov
+        eff = merged
+
+    if punch_zoom is not None:
+        merged = dict(eff) if isinstance(eff, dict) else {}
+        ref_ov = dict(merged.get("reframe") or {}) if isinstance(merged.get("reframe"), dict) else {}
+        ref_ov["punch_zoom"] = bool(punch_zoom)
+        merged["reframe"] = ref_ov
+        eff = merged
+
+    return eff, None
 
 
 def _build_operator_guide(config: Config) -> str:
@@ -563,6 +593,8 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 "modes": modes,
                 "default_caption_preset": config.captions.preset,
                 "caption_presets": caption_presets,
+                "default_safe_zone": config.captions.safe_zone,
+                "safe_zones": list(SAFE_ZONE_PROFILES.keys()),
                 "default_bg_preset": config.bg_music.preset,
                 "bg_presets": presets,
             }
@@ -635,6 +667,18 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 description="Optional caption style preset: 'wordpop', 'hormozi', 'mrbeast', 'minimal', or 'neon'."
             ),
         ] = "",
+        safe_zone: Annotated[
+            str,
+            Field(
+                description="Optional 9:16 platform safe-zone profile: 'universal', 'tiktok', 'shorts', 'reels', or 'none'."
+            ),
+        ] = "",
+        punch_zoom: Annotated[
+            bool | None,
+            Field(
+                description="Optional toggle for dynamic audio-peak punch-in zooms via single-pass FFmpeg sendcmd."
+            ),
+        ] = None,
         overrides: Annotated[
             dict[str, Any] | None,
             Field(
@@ -669,9 +713,14 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
             if mode_err is not None or eff_mode is None:
                 return {"error": mode_err or "Invalid mode"}
-            eff_overrides, cap_err = _merge_caption_style(overrides, caption_style)
-            if cap_err is not None:
-                return {"error": cap_err}
+            eff_overrides, opt_err = _merge_style_and_zoom(
+                overrides,
+                caption_style=caption_style,
+                safe_zone=safe_zone,
+                punch_zoom=punch_zoom,
+            )
+            if opt_err is not None:
+                return {"error": opt_err}
             ok, err = validate_source(source, require_absolute_local=True)
             if not ok:
                 return {"error": err}
@@ -864,6 +913,18 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 description="Optional caption style preset: 'wordpop', 'hormozi', 'mrbeast', 'minimal', or 'neon'."
             ),
         ] = "",
+        safe_zone: Annotated[
+            str,
+            Field(
+                description="Optional 9:16 platform safe-zone profile: 'universal', 'tiktok', 'shorts', 'reels', or 'none'."
+            ),
+        ] = "",
+        punch_zoom: Annotated[
+            bool | None,
+            Field(
+                description="Optional toggle for dynamic audio-peak punch-in zooms via single-pass FFmpeg sendcmd."
+            ),
+        ] = None,
         overrides: Annotated[
             dict[str, Any] | None,
             Field(
@@ -885,9 +946,14 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
             if mode_err is not None or eff_mode is None:
                 return {"error": mode_err or "Invalid mode"}
-            eff_overrides, cap_err = _merge_caption_style(overrides, caption_style)
-            if cap_err is not None:
-                return {"error": cap_err}
+            eff_overrides, opt_err = _merge_style_and_zoom(
+                overrides,
+                caption_style=caption_style,
+                safe_zone=safe_zone,
+                punch_zoom=punch_zoom,
+            )
+            if opt_err is not None:
+                return {"error": opt_err}
             res = await asyncio.to_thread(
                 pipeline_render_segment,
                 source,
