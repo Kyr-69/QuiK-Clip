@@ -6,13 +6,15 @@ import { MetricsAndStack } from '@/components/MetricsAndStack';
 import { ReframeModesSection } from '@/components/ReframeModesSection';
 import { PipelineSection } from '@/components/PipelineSection';
 import { QuickstartMcpSection } from '@/components/QuickstartMcpSection';
+import { PrivacyAndLicenseSection } from '@/components/PrivacyAndLicenseSection';
 import { GITHUB_URL, PACKAGE_VERSION } from '@/data/quikClipData';
 
 const NAV_LINKS = [
   { label: 'Overview', href: '#overview' },
   { label: 'Clip styles', href: '#modes' },
   { label: 'Pipeline', href: '#pipeline' },
-  { label: 'CLI & MCP', href: '#mcp' }
+  { label: 'CLI & MCP', href: '#mcp' },
+  { label: 'Privacy & License', href: '#privacy' }
 ];
 
 function QuiKClipMark() {
@@ -29,7 +31,7 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
-    const ids = ['overview', 'modes', 'pipeline', 'mcp'];
+    const ids = ['overview', 'modes', 'pipeline', 'mcp', 'privacy'];
     const elements = ids
       .map(id => document.getElementById(id))
       .filter((el): el is HTMLElement => Boolean(el));
@@ -146,6 +148,7 @@ export default function App() {
         <ReframeModesSection />
         <PipelineSection />
         <QuickstartMcpSection />
+        <PrivacyAndLicenseSection />
       </main>
 
       <footer className="border-t border-border-hairline bg-bg-base py-8">
@@ -156,7 +159,24 @@ export default function App() {
               <span className="font-medium text-text-primary">QuiK-Clip</span>
               <span className="tabular-nums text-text-secondary">v{PACKAGE_VERSION}</span>
             </span>
-            <span className="sm:border-l sm:border-border-hairline sm:pl-4">MIT license</span>
+            <span className="sm:border-l sm:border-border-hairline sm:pl-4">
+              <a
+                href="#privacy"
+                onClick={() => setActiveHref('#privacy')}
+                className="rounded-md text-text-secondary transition-colors duration-150 hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40"
+              >
+                Privacy Policy
+              </a>
+            </span>
+            <span className="sm:border-l sm:border-border-hairline sm:pl-4">
+              <a
+                href="#license"
+                onClick={() => setActiveHref('#privacy')}
+                className="rounded-md text-text-secondary transition-colors duration-150 hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40"
+              >
+                MIT License
+              </a>
+            </span>
             <span className="sm:border-l sm:border-border-hairline sm:pl-4">
               Local-first stream clipper and MCP server
             </span>
