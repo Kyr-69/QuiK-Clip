@@ -50,19 +50,19 @@ def test_mcp_get_config_url_limit_and_render_segment_overrides(tmp_path: Path, m
         # get_config returns all 9 sections
         cfg_res = _call_tool_sync(server, "get_config", {})
         assert cfg_res.get("ok") is True
-        assert {"detection", "asr", "captions", "reframe", "bg_music", "render", "queue", "paths", "tiers"}.issubset(
+        assert {"detection", "asr", "captions", "reframe", "bg_music", "render", "queue", "paths", "server"}.issubset(
             cfg_res["config"].keys()
         )
+        assert "tiers" not in cfg_res["config"]
 
-        # URL max_vod_sec rejection via probe_url_duration
-        monkeypatch.setattr(mcp_mod, "probe_url_duration", lambda _url: 9999.0)
-        rej = _call_tool_sync(
+        # submit_clip_job accepts VOD URLs with no tier or duration limit
+        sub_ok = _call_tool_sync(
             server,
             "submit_clip_job",
-            {"source": "https://example.com/long_vod", "tier": "free"},
+            {"source": "https://example.com/long_vod"},
         )
-        assert "error" in rej
-        assert "exceeds free tier limit" in rej["error"]
+        assert sub_ok.get("ok") is True
+        assert "tier" not in sub_ok
 
         # render_segment forwards overrides
         captured = {}
@@ -124,7 +124,7 @@ def test_mcp_check_health_responsive_during_slow_tool(tmp_path: Path, monkeypatc
 def test_mcp_get_config_redacts_api_keys_and_tool_annotations(tmp_path: Path) -> None:
     cfg = Config(
         queue=QueueConfig(db_path=str(tmp_path / "jobs.db")),
-        server=ServerConfig(api_keys={"secret_tok_123": {"user_id": "alice", "tier": "pro"}}),
+        server=ServerConfig(api_keys={"secret_tok_123": {"user_id": "alice"}}),
         root_dir=tmp_path,
     )
     q = JobQueue(cfg, processor=lambda p: {"ok": True})
@@ -202,14 +202,13 @@ def test_mcp_http_health_downloads_auth_and_public_urls(tmp_path: Path, monkeypa
             public_base_url="https://clip.example.com",
             allowed_hosts=("testserver", "127.0.0.1:*", "clip.example.com"),
             api_keys={
-                "good_tok": {"user_id": "bound_user", "tier": "pro"},
-                "other_tok": {"user_id": "other_user", "tier": "free"},
+                "good_tok": {"user_id": "bound_user"},
+                "other_tok": {"user_id": "other_user"},
             },
         ),
         root_dir=tmp_path,
     )
     q = JobQueue(cfg, processor=lambda p: {"ok": True, "clips": [{"clip": str(clip_file)}]})
-    monkeypatch.setattr(mcp_mod, "probe_url_duration", lambda _url: 120.0)
     monkeypatch.setattr(
         mcp_mod,
         "pipeline_render_segment",
@@ -252,7 +251,7 @@ def test_mcp_http_health_downloads_auth_and_public_urls(tmp_path: Path, monkeypa
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
             ).status_code == 401
 
-            # submit_clip_job with valid token locks user_id & tier to bound_user / pro
+            # submit_clip_job with valid token locks user_id to bound_user
             auth_hdrs = {**mcp_headers, "Authorization": "Bearer good_tok"}
             other_hdrs = {**mcp_headers, "Authorization": "Bearer other_tok"}
             sub = client.post(
@@ -267,7 +266,6 @@ def test_mcp_http_health_downloads_auth_and_public_urls(tmp_path: Path, monkeypa
                         "arguments": {
                             "source": "https://example.com/vod",
                             "user_id": "spoofed_user",
-                            "tier": "enterprise",
                         },
                     },
                 },
@@ -276,7 +274,7 @@ def test_mcp_http_health_downloads_auth_and_public_urls(tmp_path: Path, monkeypa
             sub_data = _parse_mcp_response(sub)["result"]["structuredContent"]
             assert sub_data["ok"] is True
             assert sub_data["user_id"] == "bound_user"
-            assert sub_data["tier"] == "pro"
+            assert "tier" not in sub_data
             job_id = sub_data["job_id"]
 
             # Poll get_job_status until completed and verify download_url
@@ -381,7 +379,7 @@ def test_mcp_http_health_downloads_auth_and_public_urls(tmp_path: Path, monkeypa
 def test_mcp_schema_descriptions_and_resources(tmp_path: Path) -> None:
     cfg = Config(
         queue=QueueConfig(db_path=str(tmp_path / "jobs.db")),
-        server=ServerConfig(api_keys={"secret_tok_xyz": {"user_id": "alice", "tier": "pro"}}),
+        server=ServerConfig(api_keys={"secret_tok_xyz": {"user_id": "alice"}}),
         root_dir=tmp_path,
     )
     q = JobQueue(cfg, processor=lambda p: {"ok": True})

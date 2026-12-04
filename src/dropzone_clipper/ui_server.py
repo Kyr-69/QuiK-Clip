@@ -688,14 +688,11 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         if ui_meta:
             overrides["_ui"] = ui_meta
 
-        default_tier = "enterprise" if "enterprise" in cfg.tiers else "free"
-        tier = str(body.get("tier") or default_tier)
         user_id = str(body.get("user_id") or "studio")
 
         res = self.server.queue.enqueue(
             source=resolved_source,
             user_id=user_id,
-            tier=tier,
             mode=eff_mode,
             max_clips=max_clips,
             overrides=overrides or None,
@@ -1663,8 +1660,8 @@ _STUDIO_HTML = r"""<!doctype html>
   function renderScoreBreakdown(sb) {
     if (!sb || typeof sb !== "object") return "";
     const vir = Math.round(Number(sb.virality ?? 0));
-    const tier = vir >= 80 ? "" : (vir >= 55 ? "mid" : "low");
-    const chips = [`<span class="vir-badge ${tier} mono" title="Virality Score">${vir}/100</span>`];
+    const badgeTone = vir >= 80 ? "" : (vir >= 55 ? "mid" : "low");
+    const chips = [`<span class="vir-badge ${badgeTone} mono" title="Virality Score">${vir}/100</span>`];
     if (sb.energy != null) chips.push(`<span class="score-chip mono">Energy <b>${Math.round(Number(sb.energy))}</b></span>`);
     if (sb.hook != null) chips.push(`<span class="score-chip mono">Hook <b>${Math.round(Number(sb.hook))}</b></span>`);
     if (sb.chat != null) chips.push(`<span class="score-chip mono">Chat <b>${Math.round(Number(sb.chat))}</b></span>`);

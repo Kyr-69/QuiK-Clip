@@ -489,7 +489,6 @@ def test_cli_build_overrides_safe_zone_and_punch_zoom() -> None:
 
 def test_mcp_list_styles_and_submit_clip_job_safe_zone_punch_zoom(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, Any] = {}
 
@@ -503,11 +502,6 @@ def test_mcp_list_styles_and_submit_clip_job_safe_zone_punch_zoom(
 
     dummy_video = tmp_path / "sample.mp4"
     dummy_video.write_bytes(b"00")
-    monkeypatch.setattr(
-        mcp_mod,
-        "probe_video",
-        lambda _p: VideoMeta(width=1920, height=1080, fps=30.0, duration=120.0),
-    )
 
     try:
         styles = _call_mcp_tool(server, "list_styles", {})

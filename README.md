@@ -33,7 +33,7 @@
 </p>
 
 <p align="center">
-  <strong>A free, 100% local, open-source alternative to Powder.gg, OpusClip, and Eklipse — zero watermarks, zero monthly fees.</strong>
+  <strong>A 100% free, local, open-source (MIT) alternative to Powder.gg, OpusClip, and Eklipse — zero watermarks, zero limits, zero monthly fees.</strong>
 </p>
 
 **QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI, Local Studio Web UI, OBS replay watcher, and universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, 5 kinetic word-synced `.ass` caption presets, 9:16 platform safe zones, audio-peak punch-in zooms, DMCA-safe ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, FCPXML 1.10 `.fcpxml`, CMX 3600 `.edl`, `.kit.zip`), and cross-platform GPU acceleration (`encoder: "auto"`).
@@ -54,7 +54,7 @@
 - **Local Studio Web UI (`quik-clip ui`)** — Offline dark NLE workbench on `127.0.0.1:8765` with URL/local picker, interactive drag-to-select facecam box preview, **interactive Safe-Zone dead-zone overlay toggle**, Virality Score breakdown cards, live progress, 9:16 playback, and Publish Kit downloads.
 - **OBS Replay Buffer Auto-Clipper (`quik-clip watch`)** — Watches your replay folder (e.g. `quik-clip watch ~/Videos/Replays`) and auto-renders 9:16 clips + Publish Kits in the background whenever you save a replay.
 - **NLE Publish Kits & DMCA-Safe Mastering** — Publish Kits bundle `.cover.jpg`, `.post.txt`, **FCPXML 1.10** (`.fcpxml`) and **CMX 3600 EDL** (`.edl`) timelines for DaVinci Resolve, Final Cut Pro, and Premiere Pro — paired with 6 sidechain-ducked DMCA-safe audio presets (`anoisesrc` ambient fallback, `CATALOG.json` attribution credits in `{stem}.meta.json`, `-14 LUFS` `48 kHz` AAC mastering).
-- **Cross-Platform HW Acceleration & Universal MCP** — `encoder: "auto"` and `device: "auto"` auto-detect NVIDIA NVENC/CUDA, Apple Silicon VideoToolbox/MPS, AMD AMF/VAAPI, Intel QSV, and CPU `libx264`/`int8` fallback, backed by a FastMCP server (`stdio`, `streamable-http`, `sse`) with SQLite WAL job queueing, monthly tier quotas, and Bearer API-key tenant isolation.
+- **Cross-Platform HW Acceleration & Universal MCP** — `encoder: "auto"` and `device: "auto"` auto-detect NVIDIA NVENC/CUDA, Apple Silicon VideoToolbox/MPS, AMD AMF/VAAPI, Intel QSV, and CPU `libx264`/`int8` fallback, backed by a FastMCP server (`stdio`, `streamable-http`, `sse`) with SQLite WAL job queueing and optional Bearer API-key user isolation.
 
 ---
 
@@ -74,7 +74,7 @@
 
 ```text
 Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queue (mcp_server.py / queue.py)
-  └─► 1. Config & Orchestration (config.py / pipeline.py) — 10-section config.json + auto HW/device detection
+  └─► 1. Config & Orchestration (config.py / pipeline.py) — 9-section config.json + auto HW/device detection
   └─► 2. Signals (signals.py)          — ffprobe, yt-dlp, faster-whisper, RMS/centroid, PySceneDetect, heatmap, emote-weighted chat
   └─► 3. Selection (selector.py)       — sliding window (0.65*mean + 0.35*peak), voice bookmarks, chat spikes, Virality Score (0–100), optional LLM arcs
   └─► 4. Reframe (reframe.py)          — 5 layouts, 60Hz YOLOv11-ByteTrack PCHIP, safe-zone clamping, cosine sendcmd punch-in zooms
@@ -90,7 +90,7 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
 | [server.json](server.json) / [.mcp.json](.mcp.json) | Official MCP Registry manifest (`io.github.kyr-69/quik-clip-mcp`) and zero-clone `uvx quik-clip-mcp` config |
 | [skills/quik-clip/SKILL.md](skills/quik-clip/SKILL.md) | Bundled agent skill + Claude Code / Codex plugin marketplace manifests (`.claude-plugin/plugin.json`) |
 | [Dockerfile](Dockerfile) | Slim self-hosted container running `quik-clip-mcp` over Streamable HTTP with `/health` |
-| [config.example.json](config.example.json) | 10-section config template (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `tiers`, `server`) |
+| [config.example.json](config.example.json) | 9-section config template (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `server`) |
 | [assets/music/CATALOG.json](assets/music/CATALOG.json) | DMCA-safe music pack attribution catalog (also bundled in wheel `data/music/`) |
 | [clip.py](clip.py) | Repo-root CLI wrapper calling `dropzone_clipper:main` (`check`, `ingest`, `detect`, `run`, `outputs`, `ui`, `watch`, `mcp`) |
 | [src/dropzone_clipper/__init__.py](src/dropzone_clipper/__init__.py) | `quik-clip` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `ui`, `watch`, `mcp`, `--caption-style`, `--json`, `--version`, `--export-kits`, `--fresh`) |
@@ -103,7 +103,7 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
 | [src/dropzone_clipper/selector.py](src/dropzone_clipper/selector.py) | `score_windows()`, `select_chat_spike_windows()`, optional LLM story-arc selection (`QUIK_CLIP_LLM_*`), cut/speech snapping, filler-filtered `derive_hook_text()` |
 | [src/dropzone_clipper/reframe.py](src/dropzone_clipper/reframe.py) | 5 vertical layouts, 60 Hz YOLOv11n + ByteTrack PCHIP panning, studio rounded dual-bezel facecam PiP, facecam/dual detection |
 | [src/dropzone_clipper/render.py](src/dropzone_clipper/render.py) | 5 `.ass` caption presets, HyperFrames VP9 overlay runner, BG music + `anoisesrc` + EQ/ducking/loudnorm/limiter filtergraph, cross-platform HW encode (`encoder: "auto"`), `.meta.json` |
-| [src/dropzone_clipper/queue.py](src/dropzone_clipper/queue.py) | SQLite WAL `JobQueue`, bounded `ThreadPoolExecutor`, stage/ETA/`poll_after_sec`, `cancel_job` subprocess kill, `partial`/`interrupted` recovery, quotas |
+| [src/dropzone_clipper/queue.py](src/dropzone_clipper/queue.py) | SQLite WAL `JobQueue`, bounded `ThreadPoolExecutor`, stage/ETA/`poll_after_sec`, `cancel_job` subprocess kill, `partial`/`interrupted` recovery |
 | [src/dropzone_clipper/mcp_server.py](src/dropzone_clipper/mcp_server.py) | Universal FastMCP server (`stdio`, `streamable-http`, `sse`), 11 tools, 4 resources, 3 prompts, Bearer auth, `/health` & `/downloads/{filename}` |
 | [hyperframes/compositions/hook-banner.html](hyperframes/compositions/hook-banner.html) | Animated top hook pill (0–4s) + persistent `@handle` watermark driven by GSAP |
 
@@ -235,14 +235,14 @@ uv run python clip.py run work/seg_815.mp4 --overlay hyperframes --top 1 --outpu
 | --- | --- | --- |
 | `get_version()` | Read | Returns installed `quik-clip-mcp` version, install mode (`repo`/`package`), and data/cache roots |
 | `check_health()` | Read | Verifies GPU/HW encoders (NVENC, VideoToolbox, AMF, QSV, VAAPI), PyTorch, FFmpeg, `yt-dlp`, `faster-whisper`, model cache, and binary readiness |
-| `get_config()` | Read | Returns the active 10-section config dict with `server.api_keys` redacted |
+| `get_config()` | Read | Returns the active 9-section config dict with `server.api_keys` redacted |
 | `list_styles()` | Read | Lists all 5 vertical layout modes, 5 caption presets, and 6 DMCA-safe background audio presets |
 | `list_recordings(directory?, limit?, since_hours?)` | Read | Scans local OBS/recording folder newest-first (local `stdio` only; disabled for remote HTTP callers) |
 | `detect_highlights(source, overrides?)` | Read | Previews ranked `[start, end]` highlight candidates with Virality Score (0–100) breakdown (`energy`, `hook`, `chat`, `voice_bookmark`) without rendering |
-| `submit_clip_job(source, ..., export_kits?, fresh?)` | Write | Enqueues an async multi-clip render job in the SQLite WAL queue with tier quota enforcement |
+| `submit_clip_job(source, ..., export_kits?, fresh?)` | Write | Enqueues an async multi-clip render job in the SQLite WAL queue with progress & cancellation |
 | `get_job_status(job_id, export_kits?)` | Read | Polls `status`, `stage`, `progress`, `eta_sec`, `poll_after_sec`, rendered clips, and optional Publish Kits |
 | `cancel_job(job_id)` | Write | Safely terminates active FFmpeg/`yt-dlp` subprocesses and keeps already-rendered clips |
-| `list_jobs(user_id?, limit?, tier?)` | Read | Lists recent tenant-scoped jobs and remaining monthly tier quota |
+| `list_jobs(user_id?, limit?)` | Read | Lists recent jobs (scoped to caller on remote HTTP) |
 | `render_segment(source, start, end, ..., export_kits?)` | Write | Synchronously renders one exact `[start, end]` clip with optional Publish Kit |
 
 - **Resources**: `quikclip://guide`, `quikclip://config` (plus `dropzone://guide` and `dropzone://config` aliases).
@@ -312,10 +312,10 @@ Run zero-clone with `uvx quik-clip-mcp`, or from a local checkout with `uv run d
 
 ### Remote Clients (`streamable-http` / `sse`)
 
-Start the HTTP server with Bearer API-key auth and a public base URL so clips return authenticated `/downloads/{filename}` links (remote authenticated callers are restricted to `http(s)` URLs and isolated per tenant):
+Start the HTTP server with Bearer API-key auth and a public base URL so clips return authenticated `/downloads/{filename}` links (remote authenticated callers are restricted to `http(s)` URLs and isolated per user):
 
 ```bash
-export QUIK_CLIP_API_KEYS_JSON='{"qc_live_secret": {"user_id": "creator1", "tier": "pro"}}'
+export QUIK_CLIP_API_KEYS_JSON='{"qc_live_secret": {"user_id": "creator1"}}'
 export QUIK_CLIP_PUBLIC_BASE_URL="https://clip.example.com"
 
 uvx quik-clip-mcp \

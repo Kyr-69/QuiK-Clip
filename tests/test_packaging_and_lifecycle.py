@@ -10,7 +10,7 @@ from pathlib import Path
 
 import dropzone_clipper as cli_mod
 import dropzone_clipper.mcp_server as mcp_mod
-from dropzone_clipper.config import Config, PathsConfig, QueueConfig, TierConfig, load_config
+from dropzone_clipper.config import Config, PathsConfig, QueueConfig, load_config
 from dropzone_clipper.paths import (
     get_cache_root,
     get_data_root,
@@ -151,7 +151,6 @@ def test_queue_progress_cancel_subprocess_partial_and_restart_recovery(tmp_path:
     vid.write_bytes(b"fake")
     cfg = Config(
         queue=QueueConfig(db_path=str(db_path), max_workers=2),
-        tiers={"pro": TierConfig(max_vod_sec=3600, monthly_vod_limit=50)},
         root_dir=tmp_path,
     )
 
@@ -177,7 +176,7 @@ def test_queue_progress_cancel_subprocess_partial_and_restart_recovery(tmp_path:
     q = JobQueue(cfg, processor=slow_subproc)
     q_ref["q"] = q
     try:
-        enq = q.enqueue(str(vid), user_id="u1", tier="pro")
+        enq = q.enqueue(str(vid), user_id="u1")
         assert enq["ok"] is True
         assert enq["poll_after_sec"] > 0
         jid = enq["job_id"]
@@ -211,7 +210,7 @@ def test_queue_progress_cancel_subprocess_partial_and_restart_recovery(tmp_path:
         },
     )
     try:
-        enq2 = q_part.enqueue(str(vid), user_id="u2", tier="pro")
+        enq2 = q_part.enqueue(str(vid), user_id="u2")
         q_part.shutdown(wait=True)
         st2 = q_part.get_status(enq2["job_id"])
         assert st2["status"] == "partial"
@@ -223,8 +222,8 @@ def test_queue_progress_cancel_subprocess_partial_and_restart_recovery(tmp_path:
     # 3. Orphaned 'running' row becomes 'interrupted' on fresh JobQueue startup
     conn = sqlite3.connect(str(db_path))
     conn.execute(
-        "INSERT INTO jobs (job_id, user_id, tier, source, status, stage, progress, created_at, updated_at) "
-        "VALUES ('orphan123', 'u3', 'pro', ?, 'running', 'rendering', 0.4, '2026-01-01', '2026-01-01')",
+        "INSERT INTO jobs (job_id, user_id, source, status, stage, progress, created_at, updated_at) "
+        "VALUES ('orphan123', 'u3', ?, 'running', 'rendering', 0.4, '2026-01-01', '2026-01-01')",
         (str(vid),),
     )
     conn.commit()

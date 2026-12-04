@@ -118,9 +118,9 @@ export const SPEC_METRICS: SpecMetric[] = [
     note: 'NVENC / VideoToolbox / AMF / QSV / VAAPI, -14 LUFS'
   },
   {
-    label: 'API cost',
-    value: '$0 local',
-    note: 'Optional Ollama / BYO-LLM story-arc selection'
+    label: 'License',
+    value: '100% Free OSS',
+    note: 'MIT licensed, zero limits, optional local Ollama/LLM'
   },
   {
     label: 'Layout modes',
@@ -229,8 +229,8 @@ quik-clip run /abs/path/stream.mp4 \\
   {
     id: 'remote',
     label: 'Remote HTTP',
-    hint: 'Bearer auth + tenant quotas',
-    code: `export QUIK_CLIP_API_KEYS_JSON='{"qc_live_key":{"user_id":"creator1","tier":"pro"}}'
+    hint: 'Bearer auth + user isolation',
+    code: `export QUIK_CLIP_API_KEYS_JSON='{"qc_live_key":{"user_id":"creator1"}}'
 export QUIK_CLIP_PUBLIC_BASE_URL="https://clip.example.com"
 
 quik-clip mcp \\
@@ -244,13 +244,13 @@ quik-clip mcp \\
 export const MCP_TOOLS: McpToolSpec[] = [
   { name: 'get_version', access: 'Read', summary: 'Package version, install mode, and data/cache paths' },
   { name: 'check_health', access: 'Read', summary: 'CUDA GPU, FFmpeg, yt-dlp, Whisper, and YOLO model cache check' },
-  { name: 'get_config', access: 'Read', summary: 'Active 10-section config JSON with API keys redacted' },
+  { name: 'get_config', access: 'Read', summary: '9-section config JSON with API keys redacted' },
   { name: 'list_styles', access: 'Read', summary: 'All 5 vertical layout modes and 6 DMCA-safe audio presets' },
   { name: 'list_recordings', access: 'Read', summary: 'Scan local OBS capture folder newest-first (stdio only)' },
   { name: 'detect_highlights', access: 'Read', summary: 'Rank [start, end] clip windows without rendering MP4s' },
-  { name: 'submit_clip_job', access: 'Write', summary: 'Enqueue async SQLite WAL render job with tier quota gate' },
+  { name: 'submit_clip_job', access: 'Write', summary: 'Enqueue async SQLite WAL render job with progress & cancellation' },
   { name: 'get_job_status', access: 'Read', summary: 'Poll stage, progress, ETA, poll_after_sec, and Publish Kits' },
   { name: 'cancel_job', access: 'Write', summary: 'Terminate active FFmpeg/yt-dlp procs and keep finished clips' },
-  { name: 'list_jobs', access: 'Read', summary: 'Recent tenant-scoped jobs and remaining monthly quota' },
+  { name: 'list_jobs', access: 'Read', summary: 'List recent jobs (scoped to caller on remote HTTP)' },
   { name: 'render_segment', access: 'Write', summary: 'Synchronously render one [start, end] clip + optional kit' }
 ];

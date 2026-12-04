@@ -243,20 +243,6 @@
     "work_dir": "./work",
     "output_dir": "./output"
   },
-  "tiers": {
-    "free": {
-      "max_vod_sec": 1800,
-      "monthly_vod_limit": 5
-    },
-    "pro": {
-      "max_vod_sec": 14400,
-      "monthly_vod_limit": 50
-    },
-    "enterprise": {
-      "max_vod_sec": 43200,
-      "monthly_vod_limit": 500
-    }
-  },
   "server": {
     "transport": "stdio",
     "host": "127.0.0.1",

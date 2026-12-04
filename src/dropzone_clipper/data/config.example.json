@@ -59,12 +59,13 @@
     ],
     "hook_fallback": "WAIT FOR IT",
     "hook_max_chars": 34,
-    "snap_to_sentence": true
+    "snap_to_sentence": true,
+    "voice_bookmarks_enabled": true
   },
   "asr": {
     "enabled": true,
     "model": "large-v3-turbo",
-    "device": "cuda",
+    "device": "auto",
     "compute_type": "int8_float16",
     "vad_filter": true,
     "no_speech_threshold": 0.6,
@@ -72,6 +73,7 @@
   },
   "captions": {
     "enabled": true,
+    "preset": "wordpop",
     "font": "Fira Sans",
     "font_size": 74,
     "hook_font_size": 58,
@@ -88,7 +90,9 @@
     "max_words": 3,
     "max_gap_sec": 0.6,
     "uppercase": true,
-    "hook_duration_sec": 3.5
+    "hook_duration_sec": 3.5,
+    "safe_zone": "universal",
+    "kinetic_bounce": true
   },
   "reframe": {
     "default_mode": "greenscreen",
@@ -101,12 +105,14 @@
     "min_hold_sec": 0.75,
     "cutout_target_height": 430,
     "cutout_xy": [
-      "16",
-      "H-h+6"
+      "24",
+      "H-h-220"
     ],
     "cutout_batch_size": 32,
     "det_model": "./models/yolo11n.pt",
-    "seg_model": "./models/yolo11n-seg.pt"
+    "seg_model": "./models/yolo11n-seg.pt",
+    "punch_zoom": true,
+    "punch_zoom_factor": 1.14
   },
   "bg_music": {
     "enabled": true,
@@ -205,7 +211,7 @@
     "width": 1080,
     "height": 1920,
     "fps": 30,
-    "encoder": "h264_nvenc",
+    "encoder": "auto",
     "fallback_encoder": "libx264",
     "cq": 25,
     "nvenc_preset": "p4",
@@ -236,20 +242,6 @@
     "input_dir": "./input",
     "work_dir": "./work",
     "output_dir": "./output"
-  },
-  "tiers": {
-    "free": {
-      "max_vod_sec": 1800,
-      "monthly_vod_limit": 5
-    },
-    "pro": {
-      "max_vod_sec": 14400,
-      "monthly_vod_limit": 50
-    },
-    "enterprise": {
-      "max_vod_sec": 43200,
-      "monthly_vod_limit": 500
-    }
   },
   "server": {
     "transport": "stdio",

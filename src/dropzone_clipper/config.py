@@ -316,20 +316,6 @@ class PathsConfig:
     output_dir: str = "./output"
 
 
-@dataclass(frozen=True)
-class TierConfig:
-    max_vod_sec: int = 1800
-    monthly_vod_limit: int = 5
-
-
-def default_tiers() -> dict[str, TierConfig]:
-    return {
-        "free": TierConfig(max_vod_sec=1800, monthly_vod_limit=5),
-        "pro": TierConfig(max_vod_sec=14400, monthly_vod_limit=50),
-        "enterprise": TierConfig(max_vod_sec=43200, monthly_vod_limit=500),
-    }
-
-
 _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
 
 
@@ -356,7 +342,6 @@ class Config:
     render: RenderConfig = field(default_factory=RenderConfig)
     queue: QueueConfig = field(default_factory=QueueConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
-    tiers: dict[str, TierConfig] = field(default_factory=default_tiers)
     server: ServerConfig = field(default_factory=ServerConfig)
     root_dir: Path = DEFAULT_ROOT_DIR
 
@@ -587,16 +572,6 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         output_dir=str(p_d.get("output_dir", "./output")),
     )
 
-    tiers = default_tiers()
-    tiers_d = data.get("tiers")
-    if isinstance(tiers_d, dict):
-        for name, t_val in tiers_d.items():
-            if isinstance(t_val, dict):
-                tiers[str(name)] = TierConfig(
-                    max_vod_sec=int(t_val.get("max_vod_sec", 1800)),
-                    monthly_vod_limit=int(t_val.get("monthly_vod_limit", 5)),
-                )
-
     srv_d = data.get("server") or {}
     srv_transport = str(srv_d.get("transport", "stdio"))
     if srv_transport not in _VALID_TRANSPORTS:
@@ -608,7 +583,6 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
             if isinstance(meta, dict):
                 api_keys[str(tok)] = {
                     "user_id": str(meta.get("user_id", "default")),
-                    "tier": str(meta.get("tier", "free")),
                 }
     env_keys_raw = (
         os.environ.get("QUIK_CLIP_API_KEYS_JSON")
@@ -622,7 +596,6 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
                 if isinstance(meta, dict):
                     api_keys[str(tok)] = {
                         "user_id": str(meta.get("user_id", "default")),
-                        "tier": str(meta.get("tier", "free")),
                     }
     server = ServerConfig(
         transport=srv_transport,
@@ -645,7 +618,6 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         render=render,
         queue=queue,
         paths=paths,
-        tiers=tiers,
         server=server,
         root_dir=root_dir,
     )
@@ -808,13 +780,6 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "work_dir": cfg.paths.work_dir,
             "output_dir": cfg.paths.output_dir,
         },
-        "tiers": {
-            name: {
-                "max_vod_sec": t.max_vod_sec,
-                "monthly_vod_limit": t.monthly_vod_limit,
-            }
-            for name, t in cfg.tiers.items()
-        },
         "server": {
             "transport": cfg.server.transport,
             "host": cfg.server.host,
@@ -825,7 +790,7 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "allowed_hosts": list(cfg.server.allowed_hosts),
             "allowed_origins": list(cfg.server.allowed_origins),
             "api_keys": {
-                k: {"user_id": str(v.get("user_id", "default")), "tier": str(v.get("tier", "free"))}
+                k: {"user_id": str(v.get("user_id", "default"))}
                 for k, v in cfg.server.api_keys.items()
             },
         },

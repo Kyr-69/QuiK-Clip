@@ -38,7 +38,7 @@ from .pipeline import (
 from .publish_kit import build_publish_kit
 from .queue import JobQueue
 from .render import CAPTION_PRESETS, SAFE_ZONE_PROFILES
-from .signals import find_chat_file, probe_url_duration, probe_video
+from .signals import find_chat_file
 
 FastMCP = MCPServer
 _VALID_MODES = {"blur", "track", "split", "greenscreen", "pip", "dual"}
@@ -103,7 +103,7 @@ _SERVER_INSTRUCTIONS = (
     "chill_ukulele (default), cozy_lofi, ambient_brown, ambient_rain, comedy_gaming, dreamy_ambient.\n"
     "Source & auth rules: local stdio callers may pass http(s) URLs or existing absolute local paths; "
     "authenticated remote HTTP callers must pass http(s) URLs only (local host paths and list_recordings are rejected) "
-    "and their user_id/tier/jobs are strictly scoped to their Bearer token.\n"
+    "and their user_id and jobs are strictly scoped to their Bearer token.\n"
     "Tool failures always return {\"error\": \"...\"}."
 )
 
@@ -134,7 +134,7 @@ _WRITE_CANCEL = ToolAnnotations(
 
 
 class ApiKeyTokenVerifier(TokenVerifier):
-    """Bearer API-key verifier mapping tokens to bound (user_id, tier) claims."""
+    """Bearer API-key verifier mapping tokens to bound user_id claims."""
 
     def __init__(self, api_keys: dict[str, dict[str, str]]) -> None:
         self._api_keys = api_keys
@@ -144,12 +144,11 @@ class ApiKeyTokenVerifier(TokenVerifier):
         if entry is None:
             return None
         user_id = str(entry.get("user_id", "default"))
-        tier = str(entry.get("tier", "free"))
         return AccessToken(
             token=token,
             client_id=user_id,
             scopes=["clip"],
-            claims={"user_id": user_id, "tier": tier},
+            claims={"user_id": user_id},
         )
 
 
@@ -248,11 +247,11 @@ def _build_operator_guide(config: Config) -> str:
         "2. `list_styles()` & `get_config()` (or read `quikclip://config`) — inspect layout modes, caption presets, BG presets, and active defaults.\n"
         "3. `list_recordings(directory?, limit?, since_hours?)` — discover local OBS/capture files sorted newest-first (local stdio only).\n"
         "4. `detect_highlights(source, overrides?)` — preview ranked `[start, end]` windows without rendering.\n"
-        "5. `submit_clip_job(source, ..., caption_style?, export_kits?)` — enqueue async multi-clip rendering with tier quota enforcement, "
+        "5. `submit_clip_job(source, ..., caption_style?, export_kits?)` — enqueue async multi-clip rendering, "
         "then poll `get_job_status(job_id, export_kits?)` every `poll_after_sec` until `status` is terminal "
         "(`completed`, `partial`, `failed`, `cancelled`, `interrupted`). Use `cancel_job(job_id)` to stop an active job safely.\n"
         "6. `render_segment(source, start, end, ..., caption_style?, export_kits?)` — synchronously render one exact `[start, end]` clip.\n"
-        "7. `list_jobs(user_id?, limit?, tier?)` — inspect recent jobs and remaining monthly tier quota.\n\n"
+        "7. `list_jobs(user_id?, limit?)` — inspect recent clip jobs.\n\n"
         "## Layout Modes (`mode`)\n"
         "- `greenscreen` (default, alias `pip`): rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay (falls back to `track` if no stationary facecam found).\n"
         "- `track`: YOLOv11 + ByteTrack pan/crop following the primary subject.\n"
@@ -279,7 +278,7 @@ def _build_operator_guide(config: Config) -> str:
         "## Auth, Remote URLs & Output Fields\n"
         "- **Local (`stdio`)**: `source` may be an `http(s)` URL or an existing absolute local file path.\n"
         "- **Remote (Bearer token over HTTP)**: `source` MUST be an `http(s)` URL (local host paths and `list_recordings` are rejected). "
-        "`user_id`, `tier`, `list_jobs`, `get_job_status`, and `cancel_job` are strictly scoped to the caller's Bearer token.\n"
+        "`user_id`, `list_jobs`, `get_job_status`, and `cancel_job` are strictly scoped to the caller's Bearer token.\n"
         "- **Outputs**: clip objects include `clip`, `download_url`, `meta`, `music_credit`, `start`, `end`, `hook`, `mode`, "
         "and when `export_kits=true`: `cover`, `cover_download_url`, `post_text`, `edl`, `fcpxml`, `kit_path`, `kit_download_url`.\n\n"
         "## Error Contract\n"
@@ -444,7 +443,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         "quikclip://config",
         name="quikclip_active_config",
         title="QuiK-Clip Active Config (Redacted)",
-        description="Live 10-section QuiK-Clip config JSON with server API keys redacted.",
+        description="Live 9-section QuiK-Clip config JSON with server API keys redacted.",
         mime_type="application/json",
     )
     def resource_quikclip_config() -> str:
@@ -550,7 +549,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
 
     @server.tool(annotations=_READ_ONLY_LOCAL)
     async def get_config() -> dict[str, Any]:
-        """Return the active 10-section pipeline config (detection, asr, captions, reframe, bg_music, render, queue, paths, tiers, server) with API keys redacted."""
+        """Return the active 9-section pipeline config (detection, asr, captions, reframe, bg_music, render, queue, paths, server) with API keys redacted."""
         try:
             return {"ok": True, "config": _redacted_config_dict(config)}
         except Exception as exc:  # noqa: BLE001
@@ -642,12 +641,8 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         ],
         user_id: Annotated[
             str,
-            Field(description="Tenant/user identifier for quota tracking (overridden by Bearer token when authenticated)."),
+            Field(description="User identifier for job ownership/filtering (overridden by Bearer token when authenticated)."),
         ] = "default",
-        tier: Annotated[
-            str,
-            Field(description="Quota tier ('free', 'pro', or 'enterprise'; overridden by Bearer token when authenticated)."),
-        ] = "free",
         mode: Annotated[
             str | None,
             Field(
@@ -697,18 +692,15 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             Field(description="When true, bypass cached pipeline_stamp/signal artifacts and re-analyze from scratch."),
         ] = False,
     ) -> dict[str, Any]:
-        """Enqueue an async multi-clip vertical render job with monthly tier quota enforcement. Poll get_job_status(job_id) every poll_after_sec."""
+        """Enqueue an async multi-clip vertical render job. Poll get_job_status(job_id) every poll_after_sec."""
         try:
             tok = get_access_token()
             if tok is not None:
-                claims = tok.claims or {}
                 eff_user_id = _token_user_id(tok) or "default"
-                eff_tier = str(claims.get("tier") or "free")
                 if not _is_http_url(source):
                     return {"error": _REMOTE_URL_ERROR}
             else:
                 eff_user_id = user_id
-                eff_tier = tier
 
             eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
             if mode_err is not None or eff_mode is None:
@@ -725,26 +717,17 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             if not ok:
                 return {"error": err}
 
-            def _submit() -> dict[str, Any]:
-                vod_dur: float | None = None
-                if is_url(source):
-                    vod_dur = probe_url_duration(source)
-                else:
-                    vod_dur = probe_video(Path(source)).duration
-                return job_queue.enqueue(
-                    source=source,
-                    user_id=eff_user_id,
-                    tier=eff_tier,
-                    mode=eff_mode,
-                    max_clips=max_clips,
-                    overrides=eff_overrides,
-                    vod_duration_sec=vod_dur,
-                    require_absolute_local=True,
-                    export_kits=bool(export_kits),
-                    fresh=bool(fresh),
-                )
-
-            return await asyncio.to_thread(_submit)
+            return await asyncio.to_thread(
+                job_queue.enqueue,
+                source=source,
+                user_id=eff_user_id,
+                mode=eff_mode,
+                max_clips=max_clips,
+                overrides=eff_overrides,
+                require_absolute_local=True,
+                export_kits=bool(export_kits),
+                fresh=bool(fresh),
+            )
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
@@ -817,22 +800,15 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             int,
             Field(description="Maximum number of recent jobs to return (clamped to 1..100, default 20)."),
         ] = 20,
-        tier: Annotated[
-            str | None,
-            Field(description="Optional tier used to compute remaining monthly quota (overridden by Bearer token when authenticated)."),
-        ] = None,
     ) -> dict[str, Any]:
-        """List recent clip jobs (most recent first) and monthly tier quota usage/remaining."""
+        """List recent clip jobs (most recent first)."""
         try:
             tok = get_access_token()
             if tok is not None:
-                claims = tok.claims or {}
                 eff_user_id: str | None = _token_user_id(tok) or "default"
-                eff_tier: str | None = str(claims.get("tier") or "free")
             else:
                 eff_user_id = user_id
-                eff_tier = tier
-            return await asyncio.to_thread(job_queue.list_jobs, eff_user_id, limit, eff_tier)
+            return await asyncio.to_thread(job_queue.list_jobs, eff_user_id, limit)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 

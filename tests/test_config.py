@@ -30,7 +30,7 @@ def test_default_config_values() -> None:
     assert cfg.render.height == 1920
     assert cfg.render.fps == 30
     assert cfg.queue.max_workers in (1, 2)
-    assert "free" in cfg.tiers
+    assert not hasattr(cfg, "tiers")
 
 
 def test_load_config_from_file_and_overrides(tmp_path: Path) -> None:
@@ -59,9 +59,10 @@ def test_repo_config_json_has_all_nine_sections() -> None:
     as_dict = config_to_dict(cfg)
     expected_sections = {
         "detection", "asr", "captions", "reframe",
-        "bg_music", "render", "queue", "paths", "tiers",
+        "bg_music", "render", "queue", "paths", "server",
     }
     assert expected_sections.issubset(as_dict.keys())
+    assert "tiers" not in as_dict
     assert cfg.bg_music.preset == "chill_ukulele"
     assert cfg.captions.font == "Fira Sans"
     assert cfg.reframe.default_mode == "greenscreen"
@@ -133,7 +134,7 @@ def test_server_config_defaults_overrides_and_env_api_keys(tmp_path: Path, monke
 
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text(
-        json.dumps({"server": {"api_keys": {"tok_cfg": {"user_id": "u1", "tier": "free"}}}}),
+        json.dumps({"server": {"api_keys": {"tok_cfg": {"user_id": "u1"}}}}),
         encoding="utf-8",
     )
     monkeypatch.setenv(
@@ -141,5 +142,5 @@ def test_server_config_defaults_overrides_and_env_api_keys(tmp_path: Path, monke
         json.dumps({"tok_env": {"user_id": "u2", "tier": "pro"}}),
     )
     loaded = load_config(cfg_file, root_dir=tmp_path)
-    assert loaded.server.api_keys["tok_cfg"] == {"user_id": "u1", "tier": "free"}
-    assert loaded.server.api_keys["tok_env"] == {"user_id": "u2", "tier": "pro"}
+    assert loaded.server.api_keys["tok_cfg"] == {"user_id": "u1"}
+    assert loaded.server.api_keys["tok_env"] == {"user_id": "u2"}

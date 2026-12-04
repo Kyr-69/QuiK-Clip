@@ -14,19 +14,19 @@ Automated 16:9 -> 9:16 vertical short-form clipper (CLI, offline Local Studio We
 - `paths.py` — Relocatable `QUIK_CLIP_HOME`/XDG data root, persistent model cache (`resolve_model_path`), `importlib.resources` bundled fonts/catalog, optional HyperFrames lookup.
 - `resume.py` — `pipeline_stamp.json` stage-artifact resume & `clear_pipeline_cache`.
 - `publish_kit.py` — Cover thumbnail (`.cover.jpg`), post copy (`.post.txt`), FCPXML 1.10 (`.fcpxml`, with probed mono/stereo audio channels), CMX 3600 EDL (`.edl`), and Publish Kit (`.kit.zip`) builder.
-- `config.py` — Frozen dataclass `Config`, 10-section JSON loader, deep-merge `apply_overrides()`, `resolve_bg_music_config()`, `QUIK_CLIP_API_KEYS_JSON` / `DROPZONE_API_KEYS_JSON` loader.
+- `config.py` — Frozen dataclass `Config`, 9-section JSON loader, deep-merge `apply_overrides()`, `resolve_bg_music_config()`, `QUIK_CLIP_API_KEYS_JSON` / `DROPZONE_API_KEYS_JSON` loader.
 - `pipeline.py` — Stdout-clean orchestration (`check_environment`, `detect_highlights`, `render_segment`, `run_pipeline`, `validate_source`, progress & cancel hooks).
 - `signals.py` — `ffprobe`, `yt-dlp` ingest & `probe_url_duration`, 16 kHz WAV extraction, RMS/centroid bins, PySceneDetect, `faster-whisper` ASR (`resolve_whisper_device`), YouTube heatmap, `load_chat_messages`, bot/`!command` filtering, and emote-weighted `compute_chat_bins`.
 - `selector.py` — Sliding-window highlight scoring, `detect_voice_bookmarks` (`"Clip It!"` anchors), 0–100 `score_breakdown`, optional `select_highlights_with_llm` story-arc selection (`QUIK_CLIP_LLM_*`), sentence/cut snapping, chat-spike selection, filler-filtered `derive_hook_text`.
 - `reframe.py` — 5 vertical layout modes (`pip`/`greenscreen`, `track`, `split`, `blur`, `dual`), 60 Hz YOLOv11n + ByteTrack PCHIP tracking, rounded dual-bezel PiP (`pip`/`greenscreen`), facecam/dual detection, `build_punch_zoom_keyframes` silence-filtered MAD + p85 `sendcmd` punch-in zooms.
 - `render.py` — `CAPTION_PRESETS` (5 styles: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`), `SAFE_ZONE_PROFILES`, kinetic `.ass` bounce + power-word emphasis, HyperFrames overlay runner, BG music track selection + bundled `CATALOG.json` credit lookup, EQ/ducking/`anoisesrc`/loudnorm/limiter FFmpeg filtergraph, multi-backend HW/CPU encoder args, `.meta.json` writer.
-- `queue.py` — SQLite WAL job queue (`JobQueue`), bounded `ThreadPoolExecutor` (max 2 workers), stage/ETA/`poll_after_sec`, `cancel_job` subprocess kill, `partial`/`interrupted` restart recovery, per-user monthly tier quota enforcement.
+- `queue.py` — SQLite WAL job queue (`JobQueue`), bounded `ThreadPoolExecutor` (max 2 workers), stage/ETA/`poll_after_sec`, `cancel_job` subprocess kill, `partial`/`interrupted` restart recovery.
 - `watcher.py` — OBS Replay Buffer folder auto-clipper (`quik-clip watch`), debounced file-settle detection and automatic 9:16 render + Publish Kit dispatch.
 - `ui_server.py` — Offline dark NLE Local Studio Web UI on `127.0.0.1:8765` (`quik-clip ui`), interactive drag-to-select facecam box, Safe-Zone dead-zone overlay toggle, Virality Score cards, live progress, and 9:16 playback.
-- `mcp_server.py` — FastMCP (`MCPServer`) entrypoint (`quik-clip-mcp`, `stdio`, `streamable-http`, `sse`), 11 tools (`pip` alias, `caption_style`, `safe_zone`, `punch_zoom`, `list_styles` presets/safe zones, `hardware` in `check_health`), 4 resources (`quikclip://guide`, `quikclip://config`, plus `dropzone://` aliases), 3 prompts, Bearer auth, tenant isolation, `/health` & `/downloads/{filename}` (`.mp4`/`.json`/`.jpg`/`.zip`/`.edl`).
+- `mcp_server.py` — FastMCP (`MCPServer`) entrypoint (`quik-clip-mcp`, `stdio`, `streamable-http`, `sse`), 11 tools (`pip` alias, `caption_style`, `safe_zone`, `punch_zoom`, `list_styles` presets/safe zones, `hardware` in `check_health`), 4 resources (`quikclip://guide`, `quikclip://config`, plus `dropzone://` aliases), 3 prompts, Bearer auth, user isolation, `/health` & `/downloads/{filename}` (`.mp4`/`.json`/`.jpg`/`.zip`/`.edl`).
 
 ## Configuration & Assets
-- `config.json` (`config.example.json` template): 10 sections (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `tiers`, `server`).
+- `config.json` (`config.example.json` template): 9 sections (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `server`).
 - Defaults: `1080x1920@30fps`, `max_clips=8`, `clip_len_sec=30.0`, `default_mode=greenscreen` (`pip` alias), `caption_style=wordpop`, `safe_zone=universal`, `punch_zoom=true`, `bg_music.preset=chill_ukulele`, `encoder=auto`, `device=auto`.
 - 6 DMCA-safe BG presets: `chill_ukulele`, `cozy_lofi`, `ambient_brown`, `ambient_rain`, `comedy_gaming`, `dreamy_ambient`.
 - `assets/music/CATALOG.json` maps track keywords/subdirs to attribution credit templates written to `{stem}.meta.json`.
@@ -38,7 +38,7 @@ Automated 16:9 -> 9:16 vertical short-form clipper (CLI, offline Local Studio We
 - Local Studio UI: `uv run quik-clip ui` (serves `http://127.0.0.1:8765`)
 - OBS Replay Watcher: `uv run quik-clip watch /path/to/replays --mode pip --export-kits`
 - MCP (local stdio): `uv run quik-clip-mcp` (or `uv run quik-clip mcp`)
-- MCP (remote Streamable HTTP): `QUIK_CLIP_API_KEYS_JSON='{"qc_key":{"user_id":"u1","tier":"pro"}}' QUIK_CLIP_PUBLIC_BASE_URL='https://clip.example.com' uv run quik-clip-mcp --transport streamable-http --host 0.0.0.0 --port 8000 --stateless`
+- MCP (remote Streamable HTTP): `QUIK_CLIP_API_KEYS_JSON='{"qc_key":{"user_id":"u1"}}' QUIK_CLIP_PUBLIC_BASE_URL='https://clip.example.com' uv run quik-clip-mcp --transport streamable-http --host 0.0.0.0 --port 8000 --stateless`
 - Env vars: `QUIK_CLIP_HOME`, `QUIK_CLIP_CACHE`, `QUIK_CLIP_CONFIG`, `QUIK_CLIP_LLM_BASE_URL`, `QUIK_CLIP_LLM_MODEL`, `QUIK_CLIP_LLM_API_KEY`, `QUIK_CLIP_TRANSPORT`, `QUIK_CLIP_HOST`, `QUIK_CLIP_PORT`, `QUIK_CLIP_MCP_PATH`, `QUIK_CLIP_STATELESS_HTTP`, `QUIK_CLIP_PUBLIC_BASE_URL`, `QUIK_CLIP_API_KEYS_JSON` (legacy `DROPZONE_*` aliases still supported).
 
 ## Hard Invariants

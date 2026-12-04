@@ -1,4 +1,4 @@
-"""SQLite-backed job queue with tier quota enforcement, progress/ETA, restart recovery, and cancellation."""
+"""SQLite-backed job queue with progress/ETA, restart recovery, and cancellation."""
 
 from __future__ import annotations
 
@@ -24,12 +24,8 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _current_month() -> str:
-    return datetime.now(UTC).strftime("%Y-%m")
-
-
 class JobQueue:
-    """SQLite job queue and monthly quota gate with bounded worker pool."""
+    """SQLite job queue with bounded worker pool."""
 
     def __init__(
         self,
@@ -45,6 +41,7 @@ class JobQueue:
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_procs: dict[str, set[subprocess.Popen[Any]]] = {}
         self._partial_clips: dict[str, list[dict[str, Any]]] = {}
+        self._has_legacy_tier_col = False
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -62,7 +59,6 @@ class JobQueue:
                 CREATE TABLE IF NOT EXISTS jobs (
                     job_id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
-                    tier TEXT NOT NULL,
                     source TEXT NOT NULL,
                     status TEXT NOT NULL,
                     stage TEXT NOT NULL DEFAULT 'queued',
@@ -77,21 +73,12 @@ class JobQueue:
             )
             # Safe schema migration for existing DBs created before stage/eta_sec existed.
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            self._has_legacy_tier_col = "tier" in cols
             if "stage" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'queued'")
             if "eta_sec" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN eta_sec REAL")
 
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS usage (
-                    user_id TEXT NOT NULL,
-                    month TEXT NOT NULL,
-                    vod_count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (user_id, month)
-                )
-                """
-            )
             # Recover orphaned in-flight rows from a previous crashed/restarted server process.
             conn.execute(
                 """
@@ -209,11 +196,9 @@ class JobQueue:
         self,
         source: str,
         user_id: str = "default",
-        tier: str = "free",
         mode: str = "greenscreen",
         max_clips: int | None = None,
         overrides: dict[str, Any] | None = None,
-        vod_duration_sec: float | None = None,
         require_absolute_local: bool = True,
         export_kits: bool = False,
         fresh: bool = False,
@@ -222,52 +207,27 @@ class JobQueue:
         if not ok:
             return {"error": err}
 
-        tier_cfg = self.config.tiers.get(tier)
-        if tier_cfg is None:
-            return {"error": f"Unknown tier: {tier}"}
-
-        if vod_duration_sec is not None and vod_duration_sec > tier_cfg.max_vod_sec:
-            return {
-                "error": (
-                    f"VOD duration {vod_duration_sec:.0f}s exceeds {tier} tier limit "
-                    f"({tier_cfg.max_vod_sec}s)"
-                )
-            }
-
-        month = _current_month()
         job_id = uuid.uuid4().hex[:12]
         now = _utc_now()
 
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT vod_count FROM usage WHERE user_id = ? AND month = ?",
-                (user_id, month),
-            ).fetchone()
-            used = int(row["vod_count"]) if row else 0
-            if used >= tier_cfg.monthly_vod_limit:
-                return {
-                    "error": (
-                        f"Monthly VOD limit ({tier_cfg.monthly_vod_limit}) reached "
-                        f"for user '{user_id}' on tier '{tier}'"
-                    )
-                }
-
-            conn.execute(
-                """
-                INSERT INTO usage (user_id, month, vod_count)
-                VALUES (?, ?, 1)
-                ON CONFLICT(user_id, month) DO UPDATE SET vod_count = vod_count + 1
-                """,
-                (user_id, month),
-            )
-            conn.execute(
-                """
-                INSERT INTO jobs (job_id, user_id, tier, source, status, stage, progress, eta_sec, result_json, error, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'queued', 'queued', 0.0, NULL, NULL, NULL, ?, ?)
-                """,
-                (job_id, user_id, tier, source, now, now),
-            )
+            if self._has_legacy_tier_col:
+                conn.execute(
+                    """
+                    INSERT INTO jobs (job_id, user_id, tier, source, status, stage, progress, eta_sec, result_json, error, created_at, updated_at)
+                    VALUES (?, ?, '', ?, 'queued', 'queued', 0.0, NULL, NULL, NULL, ?, ?)
+                    """,
+                    (job_id, user_id, source, now, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO jobs (job_id, user_id, source, status, stage, progress, eta_sec, result_json, error, created_at, updated_at)
+                    VALUES (?, ?, ?, 'queued', 'queued', 0.0, NULL, NULL, NULL, ?, ?)
+                    """,
+                    (job_id, user_id, source, now, now),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -280,7 +240,6 @@ class JobQueue:
         payload = {
             "job_id": job_id,
             "user_id": user_id,
-            "tier": tier,
             "source": source,
             "mode": mode,
             "max_clips": max_clips,
@@ -296,7 +255,6 @@ class JobQueue:
             "stage": "queued",
             "poll_after_sec": DEFAULT_POLL_AFTER_SEC,
             "user_id": user_id,
-            "tier": tier,
         }
 
     def _update_job(
@@ -447,7 +405,6 @@ class JobQueue:
             "ok": True,
             "job_id": row["job_id"],
             "user_id": row["user_id"],
-            "tier": row["tier"],
             "source": row["source"],
             "status": status,
             "stage": row["stage"] or status,
@@ -460,48 +417,28 @@ class JobQueue:
             "updated_at": row["updated_at"],
         }
 
-    def list_jobs(self, user_id: str | None = None, limit: int = 20, tier: str | None = None) -> dict[str, Any]:
+    def list_jobs(self, user_id: str | None = None, limit: int = 20) -> dict[str, Any]:
         lim = max(1, min(100, int(limit)))
         conn = self._connect()
-        used = 0
-        month = _current_month()
         try:
             if user_id:
                 rows = conn.execute(
-                    "SELECT job_id, user_id, tier, source, status, stage, progress, eta_sec, error, created_at, updated_at "
+                    "SELECT job_id, user_id, source, status, stage, progress, eta_sec, error, created_at, updated_at "
                     "FROM jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
                     (user_id, lim),
                 ).fetchall()
-                u_row = conn.execute(
-                    "SELECT vod_count FROM usage WHERE user_id = ? AND month = ?",
-                    (user_id, month),
-                ).fetchone()
-                used = int(u_row["vod_count"]) if u_row else 0
             else:
                 rows = conn.execute(
-                    "SELECT job_id, user_id, tier, source, status, stage, progress, eta_sec, error, created_at, updated_at "
+                    "SELECT job_id, user_id, source, status, stage, progress, eta_sec, error, created_at, updated_at "
                     "FROM jobs ORDER BY created_at DESC LIMIT ?",
                     (lim,),
                 ).fetchall()
         finally:
             conn.close()
-        jobs = [dict(r) for r in rows]
-        result: dict[str, Any] = {
+        return {
             "ok": True,
-            "jobs": jobs,
+            "jobs": [dict(r) for r in rows],
         }
-        if user_id:
-            eff_tier = tier or (jobs[0]["tier"] if jobs else "free")
-            tier_cfg = self.config.tiers.get(eff_tier) or self.config.tiers.get("free")
-            monthly_limit = tier_cfg.monthly_vod_limit if tier_cfg is not None else 0
-            result["quota"] = {
-                "tier": eff_tier,
-                "month": month,
-                "used": used,
-                "limit": monthly_limit,
-                "remaining": max(0, monthly_limit - used),
-            }
-        return result
 
     def shutdown(self, wait: bool = True) -> None:
         self._executor.shutdown(wait=wait)

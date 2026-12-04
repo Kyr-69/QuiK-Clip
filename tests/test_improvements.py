@@ -12,7 +12,6 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -529,7 +528,7 @@ def test_cli_parser_and_overrides_for_run_watch_ui() -> None:
     assert ui_args.port == 8765
 
 
-def test_mcp_list_styles_and_submit_clip_job_caption_style(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mcp_list_styles_and_submit_clip_job_caption_style(tmp_path: Path) -> None:
     cfg = Config(queue=QueueConfig(db_path=str(tmp_path / "jobs.db")), root_dir=tmp_path)
     seen_payloads: list[dict[str, Any]] = []
 
@@ -542,7 +541,6 @@ def test_mcp_list_styles_and_submit_clip_job_caption_style(tmp_path: Path, monke
 
     dummy_mp4 = tmp_path / "match.mp4"
     dummy_mp4.write_bytes(b"dummy-mp4")
-    monkeypatch.setattr(mcp_mod, "probe_video", lambda _p: SimpleNamespace(duration=60.0))
 
     try:
         styles = _call_mcp_tool(server, "list_styles", {})
