@@ -8,14 +8,18 @@ import math
 import threading
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import dropzone_clipper.mcp_server as mcp_mod
+import dropzone_clipper.pipeline as pipeline_mod
+import dropzone_clipper.publish_kit as publish_kit_mod
 from dropzone_clipper import build_cli_overrides, build_parser
 from dropzone_clipper.config import CaptionsConfig, Config, DetectionConfig, QueueConfig
+from dropzone_clipper.publish_kit import write_fcpxml
 from dropzone_clipper.queue import JobQueue
 from dropzone_clipper.reframe import build_punch_zoom_keyframes
 from dropzone_clipper.render import (
@@ -303,6 +307,34 @@ def test_build_punch_zoom_keyframes_flat_audio_returns_empty() -> None:
     assert build_punch_zoom_keyframes(duration=20.0, audio_bins=flat_bins) == []
 
 
+def test_build_punch_zoom_keyframes_left_skewed_silence_outliers() -> None:
+    # Realistic stream clip: ~-22 dB speech median, deep -81 dB silent pauses, and -15 dB peaks
+    dbs = [
+        -81.0, -23.0, -21.8, -22.5, -21.2, -15.3, -22.0, -81.0, -23.1, -22.4,
+        -21.5, -22.8, -20.9, -15.1, -22.2, -81.0, -23.4, -21.9, -22.1, -22.6,
+        -21.7, -15.5, -22.3, -81.0, -22.0,
+    ]
+    bins = [{"t": float(i), "db": db} for i, db in enumerate(dbs)]
+    kfs = build_punch_zoom_keyframes(
+        duration=25.0,
+        audio_bins=bins,
+        peak_zoom=1.14,
+        max_zooms=3,
+        min_gap_sec=5.0,
+        output_fps=30,
+    )
+    assert kfs
+    peak_starts = [
+        t for i, (t, z) in enumerate(kfs)
+        if abs(z - 1.14) < 1e-4 and (i == 0 or kfs[i - 1][1] < 1.14 - 1e-4)
+    ]
+    assert 1 <= len(peak_starts) <= 3
+    assert set(round(t) for t in peak_starts).issubset({5, 13, 21})
+
+    # Flat audio still produces no zooms
+    assert build_punch_zoom_keyframes(duration=20.0, audio_bins=[{"t": float(t), "db": -22.0} for t in range(20)]) == []
+
+
 def test_build_punch_zoom_keyframes_cosine_pulse_max_zooms_and_min_gap() -> None:
     # Single clean spike at t=10.0s inside a 20s clip
     single_spike = [{"t": float(t), "db": -5.0 if t == 10 else -30.0} for t in range(20)]
@@ -557,3 +589,108 @@ def test_ui_server_safe_zone_presets_html_and_validation(tmp_path: Path) -> None
         shutdown_ui_server(server)
         thread.join(timeout=2.0)
         q.shutdown(wait=True)
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests: FCPXML audio channels & clip metadata / cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_write_fcpxml_audio_channels_mono_and_fallback(tmp_path: Path) -> None:
+    media = tmp_path / "clip.mp4"
+    mono_xml = tmp_path / "mono.fcpxml"
+    write_fcpxml(
+        mono_xml,
+        title="Mono Clip",
+        media_path=media,
+        duration_sec=10.0,
+        fps=30,
+        audio_channels=1,
+    )
+    mono_text = mono_xml.read_text(encoding="utf-8")
+    assert 'audioChannels="1"' in mono_text
+    assert 'audioLayout="mono"' in mono_text
+
+    # Missing file falls back cleanly to stereo (2ch)
+    fallback_xml = tmp_path / "fallback.fcpxml"
+    write_fcpxml(
+        fallback_xml,
+        title="Fallback Clip",
+        media_path=tmp_path / "missing.mp4",
+        duration_sec=10.0,
+        fps=30,
+    )
+    fb_text = fallback_xml.read_text(encoding="utf-8")
+    assert 'audioChannels="2"' in fb_text
+    assert 'audioLayout="stereo"' in fb_text
+
+
+def test_render_one_clip_meta_mode_cam_box_and_no_dangling_ass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_video = tmp_path / "source.mp4"
+    src_video.write_bytes(b"00")
+    out_mp4 = tmp_path / "out" / "clip_01.mp4"
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    cam_box = (16, 620, 320, 240)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "probe_video",
+        lambda _p: VideoMeta(width=1920, height=1080, fps=30.0, duration=30.0),
+    )
+    monkeypatch.setattr(
+        pipeline_mod,
+        "detect_facecam_regions",
+        lambda **_kw: (cam_box, [cam_box]),
+    )
+    monkeypatch.setattr(
+        pipeline_mod,
+        "plan_track_sendcmd",
+        lambda **_kw: "scale=1080:1248",
+    )
+    monkeypatch.setattr(
+        pipeline_mod,
+        "render_clip_nvenc",
+        lambda **kw: Path(kw["output_path"]).write_bytes(b"fake-mp4"),
+    )
+    monkeypatch.setattr(
+        publish_kit_mod,
+        "extract_cover_frame",
+        lambda mp4_path, cover_path=None, at_sec=None: None,
+    )
+    monkeypatch.setattr(publish_kit_mod, "_probe_audio_channels", lambda _p: 1)
+
+    cfg = Config(
+        captions=CaptionsConfig(enabled=True),
+        queue=QueueConfig(cleanup_temp=True),
+        root_dir=tmp_path,
+    )
+    result = pipeline_mod._render_one_clip(
+        video_path=src_video,
+        clip_start=0.0,
+        clip_end=10.0,
+        out_mp4=out_mp4,
+        work_dir=work_dir,
+        config=cfg,
+        mode="split",
+        hook="INSANE CLUTCH",
+        bg_music=False,
+        words=[WordTiming(1.0, 1.5, "clutch", 0.99)],
+        export_kits=True,
+    )
+
+    # No dangling "ass" path after cleanup_temp=True, yet .ass is preserved inside .kit.zip
+    assert "ass" not in result
+    assert not (work_dir / f"{out_mp4.stem}.ass").exists()
+    with zipfile.ZipFile(result["kit_path"], "r") as zf:
+        assert f"{out_mp4.stem}.ass" in zf.namelist()
+        assert f"{out_mp4.stem}.meta.json" in zf.namelist()
+
+    # .meta.json includes "mode" and "cam_box"
+    meta_payload = json.loads(Path(result["meta"]).read_text(encoding="utf-8"))
+    assert meta_payload["mode"] == "split"
+    assert meta_payload["cam_box"] == list(cam_box)

@@ -490,12 +490,21 @@ def build_punch_zoom_keyframes(
         return []
 
     dbs = np.array([db for _, db in clip_bins], dtype=np.float64)
-    med = float(np.median(dbs))
-    std = float(np.std(dbs))
-    if std < 1e-6:
+    raw_med = float(np.median(dbs))
+    active = dbs[dbs > max(-55.0, raw_med - 25.0)]
+    if active.size < 4:
+        active = dbs
+    a_med = float(np.median(active))
+    a_max = float(np.max(active))
+    dyn_range = a_max - a_med
+    if dyn_range < 2.0:
         return []
 
-    thresh = med + 1.5 * std
+    mad = float(np.median(np.abs(active - a_med))) * 1.4826
+    thresh = min(
+        max(a_med + max(1.25 * mad, 1.5), float(np.percentile(active, 85))),
+        a_max - 0.1,
+    )
     lo_t = 0.5
     hi_t = duration - 0.8
     if hi_t < lo_t:

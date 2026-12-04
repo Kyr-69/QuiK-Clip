@@ -601,10 +601,13 @@ def _render_one_clip(
         bg_track=str(bg_track) if bg_track is not None else None,
         music_credit=music_credit,
     )
-    if score_breakdown and meta_path.is_file():
+    if meta_path.is_file():
         try:
             meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta_payload["score_breakdown"] = score_breakdown
+            meta_payload["mode"] = effective_mode
+            meta_payload["cam_box"] = list(active_cam_box) if active_cam_box else None
+            if score_breakdown:
+                meta_payload["score_breakdown"] = score_breakdown
             meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
         except (OSError, json.JSONDecodeError):
             pass
@@ -634,6 +637,9 @@ def _render_one_clip(
 
     if config.queue.cleanup_temp:
         _cleanup_paths(temp_paths)
+
+    if ass_path is None or not ass_path.exists():
+        result_item.pop("ass", None)
 
     return result_item
 

@@ -53,6 +53,35 @@ def write_cmx3600_edl(
     return edl_path
 
 
+def _probe_audio_channels(media_path: Path) -> int:
+    """Probe audio channel count via ffprobe, falling back to 2 on missing/invalid audio."""
+    if not media_path.is_file():
+        return 2
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=channels",
+                "-of", "csv=p=0",
+                str(media_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            if lines:
+                ch = int(lines[0])
+                if ch >= 1:
+                    return ch
+    except (OSError, ValueError):
+        pass
+    return 2
+
+
 def write_fcpxml(
     fcpxml_path: Path,
     title: str,
@@ -62,12 +91,15 @@ def write_fcpxml(
     width: int = 1080,
     height: int = 1920,
     hook: str = "",
+    audio_channels: int | None = None,
 ) -> Path:
     """Write a valid FCPXML 1.10 timeline for DaVinci Resolve / Final Cut Pro / Premiere Pro."""
     fcpxml_path.parent.mkdir(parents=True, exist_ok=True)
     eff_fps = max(1, int(fps))
     eff_w = max(1, int(width))
     eff_h = max(1, int(height))
+    ch = _probe_audio_channels(media_path) if audio_channels is None else max(1, int(audio_channels))
+    audio_layout = "mono" if ch == 1 else "stereo"
     frames = max(1, int(round(max(0.0, float(duration_sec)) * eff_fps)))
     dur_str = f"{frames}/{eff_fps}s"
     frame_dur = f"1/{eff_fps}s"
@@ -99,7 +131,7 @@ def write_fcpxml(
             "format": "r1",
             "hasAudio": "1",
             "audioSources": "1",
-            "audioChannels": "2",
+            "audioChannels": str(ch),
             "audioRate": "48000",
         },
     )
@@ -116,7 +148,7 @@ def write_fcpxml(
             "duration": dur_str,
             "tcStart": "0s",
             "tcFormat": "NDF",
-            "audioLayout": "stereo",
+            "audioLayout": audio_layout,
             "audioRate": "48k",
         },
     )
