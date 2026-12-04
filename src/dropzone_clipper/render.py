@@ -7,6 +7,7 @@ import random
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,20 +17,98 @@ from .config import (
     RenderConfig,
     resolve_bg_music_config,
 )
+from .hw import detect_best_encoder
 from .paths import resolve_catalog_path, resolve_fonts_dir, resolve_hyperframes_bin
 from .signals import WordTiming, has_audio_stream, merge_subwords, probe_video
 
 _FONTS_DIR = resolve_fonts_dir() or (Path(__file__).resolve().parents[2] / "assets" / "fonts")
 _AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
 
+CAPTION_PRESETS: dict[str, dict[str, Any]] = {
+    "wordpop": {
+        "primary_color": "&H0000FFFF",
+        "secondary_color": "&H00FFFFFF",
+        "outline_color": "&H00000000",
+        "back_color": "&H80000000",
+        "outline": 6,
+        "shadow": 2,
+        "font_size": 74,
+        "margin_v": 500,
+        "max_words": 3,
+        "uppercase": True,
+    },
+    "hormozi": {
+        "primary_color": "&H0038FF6B",
+        "secondary_color": "&H00FFFFFF",
+        "outline_color": "&H00000000",
+        "back_color": "&H80000000",
+        "outline": 8,
+        "shadow": 3,
+        "font_size": 82,
+        "margin_v": 520,
+        "max_words": 3,
+        "uppercase": True,
+    },
+    "mrbeast": {
+        "primary_color": "&H0000D4FF",
+        "secondary_color": "&H00FFFFFF",
+        "outline_color": "&H00000000",
+        "back_color": "&H80000000",
+        "outline": 9,
+        "shadow": 4,
+        "font_size": 88,
+        "margin_v": 480,
+        "max_words": 2,
+        "uppercase": True,
+    },
+    "minimal": {
+        "primary_color": "&H00FFD97D",
+        "secondary_color": "&H00FFFFFF",
+        "outline_color": "&H00000000",
+        "back_color": "&H80000000",
+        "outline": 3,
+        "shadow": 1,
+        "font_size": 62,
+        "margin_v": 440,
+        "max_words": 4,
+        "uppercase": False,
+    },
+    "neon": {
+        "primary_color": "&H00FF3DF5",
+        "secondary_color": "&H00FFF066",
+        "outline_color": "&H00330022",
+        "back_color": "&H80000000",
+        "outline": 7,
+        "shadow": 3,
+        "font_size": 76,
+        "margin_v": 500,
+        "max_words": 3,
+        "uppercase": True,
+    },
+}
+
+
+def resolve_caption_config(
+    captions: CaptionsConfig | None,
+    preset: str | None = None,
+) -> CaptionsConfig:
+    """Apply a built-in caption style preset onto CaptionsConfig while preserving layout/hook settings."""
+    base = captions or CaptionsConfig()
+    raw_preset = preset if preset is not None else getattr(base, "preset", "wordpop")
+    key = str(raw_preset or "wordpop").strip().lower()
+    if key == "wordpop" or key not in CAPTION_PRESETS:
+        return base
+    return replace(base, **CAPTION_PRESETS[key])
+
 
 def build_ass_header(
     captions: CaptionsConfig | None = None,
     render: RenderConfig | None = None,
     mode: str | None = None,
+    preset: str | None = None,
 ) -> str:
     """Build ASS script header from CaptionsConfig, RenderConfig, and layout mode."""
-    c = captions or CaptionsConfig()
+    c = resolve_caption_config(captions, preset=preset)
     r = render or RenderConfig()
     if mode in ("split", "dual"):
         hook_align = 5
@@ -139,9 +218,10 @@ def write_ass_captions(
     captions_config: CaptionsConfig | None = None,
     render_config: RenderConfig | None = None,
     mode: str | None = None,
+    preset: str | None = None,
 ) -> Path:
     """Generate ASS subtitles with pause/punctuation-aware karaoke chunks + optional animated hook."""
-    c = captions_config or CaptionsConfig()
+    c = resolve_caption_config(captions_config, preset=preset)
     r = render_config or RenderConfig()
     events: list[str] = []
     clip_dur = max(0.5, clip_end - clip_start)
@@ -218,7 +298,7 @@ def write_ass_captions(
         )
 
     ass_path.parent.mkdir(parents=True, exist_ok=True)
-    header = build_ass_header(c, render_config, mode=mode)
+    header = build_ass_header(c, render_config, mode=mode, preset=preset)
     ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return ass_path
 
@@ -375,6 +455,35 @@ def _encoder_args(encoder: str, cq: int, render_cfg: RenderConfig | None = None)
             "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
             "-pix_fmt", "yuv420p",
         ]
+    if encoder == "h264_videotoolbox":
+        q_v = max(25, min(95, int(round(100 - eff_cq * 1.5))))
+        return [
+            "-c:v", "h264_videotoolbox",
+            "-q:v", str(q_v),
+            "-allow_sw", "1",
+            "-realtime", "0",
+            "-pix_fmt", "yuv420p",
+        ]
+    if encoder == "h264_amf":
+        return [
+            "-c:v", "h264_amf",
+            "-quality", "quality",
+            "-rc", "cqp",
+            "-qp_i", str(eff_cq),
+            "-qp_p", str(eff_cq),
+            "-pix_fmt", "yuv420p",
+        ]
+    if encoder == "h264_qsv":
+        return [
+            "-c:v", "h264_qsv",
+            "-global_quality", str(eff_cq),
+            "-pix_fmt", "yuv420p",
+        ]
+    if encoder == "h264_vaapi":
+        return [
+            "-c:v", "h264_vaapi",
+            "-qp", str(eff_cq),
+        ]
     return [
         "-c:v", encoder,
         "-preset", r.x264_preset,
@@ -458,11 +567,13 @@ def render_clip_nvenc(
     )
 
     def _run_with_encoder(encoder: str) -> None:
-        cmd = [
-            "ffmpeg", "-y",
+        cmd = ["ffmpeg", "-y"]
+        if encoder == "h264_vaapi":
+            cmd.extend(["-vaapi_device", "/dev/dri/renderD128"])
+        cmd.extend([
             "-ss", f"{start:.3f}",
             "-i", str(video_path),
-        ]
+        ])
         use_fc = has_cutout or has_overlay or has_bg
         if use_fc:
             chains = [f"[0:v]{layout_filter},fps={eff_fps}[base]"]
@@ -493,6 +604,8 @@ def render_clip_nvenc(
                 final_v = "[outv]"
             else:
                 final_v = cur_label
+            if encoder == "h264_vaapi":
+                chains[-1] = chains[-1][: -len(final_v)] + f",format=nv12,hwupload{final_v}"
 
             audio_map: list[str] = []
             if has_bg and bg_cfg is not None:
@@ -551,6 +664,8 @@ def render_clip_nvenc(
             ])
         else:
             vf = f"{layout_filter},fps={eff_fps}{ass_filter}"
+            if encoder == "h264_vaapi":
+                vf += ",format=nv12,hwupload"
             cmd.extend([
                 "-t", f"{duration:.3f}",
                 "-vf", vf,
@@ -577,7 +692,11 @@ def render_clip_nvenc(
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, cmd, output="", stderr=stderr_out)
 
-    preferred = ren_cfg.encoder
+    preferred = (
+        detect_best_encoder(ren_cfg.encoder, ren_cfg.fallback_encoder)
+        if ren_cfg.encoder == "auto"
+        else ren_cfg.encoder
+    )
     fallback = ren_cfg.fallback_encoder
     try:
         _run_with_encoder(preferred)

@@ -37,10 +37,11 @@ from .pipeline import (
 )
 from .publish_kit import build_publish_kit
 from .queue import JobQueue
+from .render import CAPTION_PRESETS
 from .signals import find_chat_file, probe_url_duration, probe_video
 
 FastMCP = MCPServer
-_VALID_MODES = {"blur", "track", "split", "greenscreen", "dual"}
+_VALID_MODES = {"blur", "track", "split", "greenscreen", "pip", "dual"}
 _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
 _DOWNLOAD_MEDIA_TYPES = {
     ".mp4": "video/mp4",
@@ -53,11 +54,12 @@ _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".flv", ".ts", ".m4v"}
 _REMOTE_URL_ERROR = "Remote authenticated callers must provide an http(s) URL"
 _REMOTE_LOCAL_SCAN_ERROR = "list_recordings is disabled for remote authenticated callers"
 
-_LAYOUT_MODE_CATALOG: tuple[dict[str, str], ...] = (
+_LAYOUT_MODE_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "id": "greenscreen",
+        "aliases": ["pip"],
         "label": "Facecam PiP / Cutout",
-        "description": "YOLO11-seg speaker cutout layered over YOLOv11-tracked vertical gameplay (auto-falls back to track if no facecam).",
+        "description": "Rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay; falls back to track if no stationary facecam found.",
         "best_for": "Gaming streams, live reactions, commentary",
     },
     {
@@ -174,50 +176,82 @@ def _is_http_url(source: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
+def _resolve_valid_mode(mode: str | None, default_mode: str) -> tuple[str | None, str | None]:
+    raw = mode if mode is not None else default_mode
+    clean = raw.strip().lower() if isinstance(raw, str) else ""
+    if clean not in _VALID_MODES:
+        return None, f"Invalid mode '{raw}'. Must be one of {sorted(_VALID_MODES)}"
+    return ("greenscreen" if clean == "pip" else clean), None
+
+
+def _merge_caption_style(
+    overrides: dict[str, Any] | None,
+    caption_style: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    clean = (caption_style or "").strip().lower()
+    if not clean:
+        return overrides, None
+    if clean not in CAPTION_PRESETS:
+        return None, f"Invalid caption_style '{caption_style}'. Must be one of {sorted(CAPTION_PRESETS)}"
+    merged: dict[str, Any] = dict(overrides) if isinstance(overrides, dict) else {}
+    cap_ov = dict(merged.get("captions") or {}) if isinstance(merged.get("captions"), dict) else {}
+    cap_ov["preset"] = clean
+    merged["captions"] = cap_ov
+    return merged, None
+
+
 def _build_operator_guide(config: Config) -> str:
     preset_lines = []
     for name, preset in config.bg_music.presets.items():
         note = f" — {preset.notes}" if preset.notes else ""
         preset_lines.append(f"- `{name}` (vol={preset.base_volume}, ambient={preset.ambient_type}){note}")
     presets_block = "\n".join(preset_lines)
+    caption_list = ", ".join(f"`{name}`" for name in CAPTION_PRESETS)
     return (
         "# QuiK-Clip (Dropzone Stream Clipper) — Operator Guide\n\n"
         f"Version: `{get_version()}` (`{PACKAGE_DIST_NAME}`, mode=`{get_install_mode()}`)\n\n"
-        "Turns 16:9 videos and livestreams into 9:16 vertical short-form clips with YOLOv11 tracking/segmentation, "
-        "faster-whisper karaoke captions, DMCA-safe ducked background audio, and NVENC/x264 encoding.\n\n"
+        "Turns 16:9 videos and livestreams into 9:16 vertical short-form clips with YOLOv11 tracking/facecam PiP, "
+        "faster-whisper karaoke captions, DMCA-safe ducked background audio, and multi-GPU auto-detected hardware encoding "
+        "(NVENC, VideoToolbox, AMF, QSV, VAAPI, or libx264 fallback).\n\n"
         "## Recommended Workflow\n"
-        "1. `get_version()` & `check_health()` — verify installed package version, GPU, FFmpeg, yt-dlp, and cache readiness.\n"
-        "2. `list_styles()` & `get_config()` (or read `quikclip://config`) — inspect layout modes, BG presets, and active defaults.\n"
+        "1. `get_version()` & `check_health()` — verify installed package version, multi-GPU auto-detect summary, FFmpeg, yt-dlp, and cache readiness.\n"
+        "2. `list_styles()` & `get_config()` (or read `quikclip://config`) — inspect layout modes, caption presets, BG presets, and active defaults.\n"
         "3. `list_recordings(directory?, limit?, since_hours?)` — discover local OBS/capture files sorted newest-first (local stdio only).\n"
         "4. `detect_highlights(source, overrides?)` — preview ranked `[start, end]` windows without rendering.\n"
-        "5. `submit_clip_job(source, ..., export_kits?)` — enqueue async multi-clip rendering with tier quota enforcement, "
+        "5. `submit_clip_job(source, ..., caption_style?, export_kits?)` — enqueue async multi-clip rendering with tier quota enforcement, "
         "then poll `get_job_status(job_id, export_kits?)` every `poll_after_sec` until `status` is terminal "
         "(`completed`, `partial`, `failed`, `cancelled`, `interrupted`). Use `cancel_job(job_id)` to stop an active job safely.\n"
-        "6. `render_segment(source, start, end, ..., export_kits?)` — synchronously render one exact `[start, end]` clip.\n"
+        "6. `render_segment(source, start, end, ..., caption_style?, export_kits?)` — synchronously render one exact `[start, end]` clip.\n"
         "7. `list_jobs(user_id?, limit?, tier?)` — inspect recent jobs and remaining monthly tier quota.\n\n"
         "## Layout Modes (`mode`)\n"
-        "- `greenscreen` (default): YOLO-seg speaker cutout overlaid on YOLOv11-tracked gameplay (falls back to `track` if no facecam).\n"
+        "- `greenscreen` (default, alias `pip`): rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay (falls back to `track` if no stationary facecam found).\n"
         "- `track`: YOLOv11 + ByteTrack pan/crop following the primary subject.\n"
         "- `split`: facecam top + tracked gameplay bottom vertical split.\n"
         "- `blur`: centered 16:9 frame over a blurred 9:16 background.\n"
         "- `dual`: two-speaker top/bottom vertical split.\n\n"
+        "## Caption Style Presets (`caption_style` / `captions.preset`)\n"
+        f"Available presets: {caption_list} (default: `{config.captions.preset}`).\n\n"
         "## DMCA-Safe BG Audio Presets (`bg_music.preset`)\n"
         f"{presets_block}\n"
         "When `assets/music/` has no matching track, FFmpeg `anoisesrc` synthesizes low-volume ambient noise automatically.\n\n"
         "## Publish Kits (`export_kits=true`)\n"
-        "Generates `{stem}.cover.jpg`, `{stem}.post.txt` (caption + 3–4 hashtags), and `{stem}.kit.zip` bundling clip, cover, metadata, and subtitles.\n\n"
+        "Generates `{stem}.cover.jpg`, `{stem}.post.txt` (caption + 3–4 hashtags), `{stem}.edl` (CMX 3600), "
+        "`{stem}.fcpxml` (FCPXML 1.10 for DaVinci Resolve / Final Cut Pro / Premiere Pro), and `{stem}.kit.zip` bundling clip, cover, timelines, metadata, and subtitles.\n\n"
         "## Per-Call `overrides` Examples\n"
         "`overrides` deep-merges into the active `config.json` for a single call:\n"
         "```json\n"
-        "{\"bg_music\": {\"preset\": \"cozy_lofi\"}, \"detection\": {\"max_clips\": 3}, \"render\": {\"fps\": 60}}\n"
+        "{\"bg_music\": {\"preset\": \"cozy_lofi\"}, \"captions\": {\"preset\": \"hormozi\"}, \"detection\": {\"max_clips\": 3}, \"render\": {\"fps\": 60}}\n"
         "```\n"
         "Disable background music/ambient fallback for a call: `{\"bg_music\": {\"enabled\": false}}`.\n\n"
+        "## Environment Variables (`QUIK_CLIP_*`)\n"
+        "- Server/config: `QUIK_CLIP_CONFIG`, `QUIK_CLIP_TRANSPORT`, `QUIK_CLIP_HOST`, `QUIK_CLIP_PORT`, `QUIK_CLIP_MCP_PATH`, `QUIK_CLIP_PUBLIC_BASE_URL`, `QUIK_CLIP_API_KEYS_JSON`.\n"
+        "- Optional OpenAI-compatible LLM highlight & hook selection: `QUIK_CLIP_LLM_BASE_URL`, `QUIK_CLIP_LLM_MODEL`, `QUIK_CLIP_LLM_API_KEY`.\n\n"
         "## Auth, Remote URLs & Output Fields\n"
         "- **Local (`stdio`)**: `source` may be an `http(s)` URL or an existing absolute local file path.\n"
         "- **Remote (Bearer token over HTTP)**: `source` MUST be an `http(s)` URL (local host paths and `list_recordings` are rejected). "
         "`user_id`, `tier`, `list_jobs`, `get_job_status`, and `cancel_job` are strictly scoped to the caller's Bearer token.\n"
         "- **Outputs**: clip objects include `clip`, `download_url`, `meta`, `music_credit`, `start`, `end`, `hook`, `mode`, "
-        "and when `export_kits=true`: `cover`, `cover_download_url`, `post_text`, `kit_path`, `kit_download_url`.\n\n"
+        "and when `export_kits=true`: `cover`, `cover_download_url`, `post_text`, `edl`, `fcpxml`, `kit_path`, `kit_download_url`.\n\n"
         "## Error Contract\n"
         "All tools return structured dicts and never raise raw errors to the caller: failures return `{\"error\": \"...\"}`.\n"
     )
@@ -494,7 +528,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
 
     @server.tool(annotations=_READ_ONLY_LOCAL)
     async def list_styles() -> dict[str, Any]:
-        """List all 5 vertical 9:16 layout modes and 6 DMCA-safe background audio presets with active defaults."""
+        """List all 5 vertical 9:16 layout modes, 5 caption style presets, and 6 DMCA-safe background audio presets with active defaults."""
         try:
             presets = [
                 {
@@ -507,10 +541,28 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 }
                 for name, p in config.bg_music.presets.items()
             ]
+            modes = [
+                ({**m, "aliases": list(m["aliases"])} if "aliases" in m else dict(m))
+                for m in _LAYOUT_MODE_CATALOG
+            ]
+            caption_presets = [
+                {
+                    "id": name,
+                    "font_size": p["font_size"],
+                    "primary_color": p["primary_color"],
+                    "secondary_color": p["secondary_color"],
+                    "outline": p["outline"],
+                    "max_words": p["max_words"],
+                    "uppercase": p["uppercase"],
+                }
+                for name, p in CAPTION_PRESETS.items()
+            ]
             return {
                 "ok": True,
                 "default_mode": config.reframe.default_mode,
-                "modes": [dict(m) for m in _LAYOUT_MODE_CATALOG],
+                "modes": modes,
+                "default_caption_preset": config.captions.preset,
+                "caption_presets": caption_presets,
                 "default_bg_preset": config.bg_music.preset,
                 "bg_presets": presets,
             }
@@ -568,7 +620,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             str | None,
             Field(
                 description=(
-                    "9:16 layout mode: 'greenscreen' (default; YOLO-seg cutout over tracked gameplay), "
+                    "9:16 layout mode: 'greenscreen' (default; alias 'pip'; dual-bezel facecam PiP over tracked gameplay), "
                     "'track', 'split', 'blur', or 'dual'. Omit to use config.reframe.default_mode."
                 )
             ),
@@ -577,6 +629,12 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             int | None,
             Field(description="Maximum number of non-overlapping highlight clips to render. Defaults to config.detection.max_clips."),
         ] = None,
+        caption_style: Annotated[
+            str,
+            Field(
+                description="Optional caption style preset: 'wordpop', 'hormozi', 'mrbeast', 'minimal', or 'neon'."
+            ),
+        ] = "",
         overrides: Annotated[
             dict[str, Any] | None,
             Field(
@@ -608,9 +666,12 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 eff_user_id = user_id
                 eff_tier = tier
 
-            eff_mode = mode if mode is not None else config.reframe.default_mode
-            if eff_mode not in _VALID_MODES:
-                return {"error": f"Invalid mode '{eff_mode}'. Must be one of {sorted(_VALID_MODES)}"}
+            eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
+            if mode_err is not None or eff_mode is None:
+                return {"error": mode_err or "Invalid mode"}
+            eff_overrides, cap_err = _merge_caption_style(overrides, caption_style)
+            if cap_err is not None:
+                return {"error": cap_err}
             ok, err = validate_source(source, require_absolute_local=True)
             if not ok:
                 return {"error": err}
@@ -627,7 +688,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                     tier=eff_tier,
                     mode=eff_mode,
                     max_clips=max_clips,
-                    overrides=overrides,
+                    overrides=eff_overrides,
                     vod_duration_sec=vod_dur,
                     require_absolute_local=True,
                     export_kits=bool(export_kits),
@@ -784,7 +845,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             str | None,
             Field(
                 description=(
-                    "9:16 layout mode: 'greenscreen', 'track', 'split', 'blur', or 'dual'. "
+                    "9:16 layout mode: 'greenscreen' (alias 'pip'), 'track', 'split', 'blur', or 'dual'. "
                     "Defaults to config.reframe.default_mode ('greenscreen')."
                 )
             ),
@@ -797,6 +858,12 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             bool | None,
             Field(description="Override background music/ambient audio on (true) or off (false). Defaults to config.bg_music.enabled."),
         ] = None,
+        caption_style: Annotated[
+            str,
+            Field(
+                description="Optional caption style preset: 'wordpop', 'hormozi', 'mrbeast', 'minimal', or 'neon'."
+            ),
+        ] = "",
         overrides: Annotated[
             dict[str, Any] | None,
             Field(
@@ -815,9 +882,12 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         try:
             if get_access_token() is not None and not _is_http_url(source):
                 return {"error": _REMOTE_URL_ERROR}
-            eff_mode = mode if mode is not None else config.reframe.default_mode
-            if eff_mode not in _VALID_MODES:
-                return {"error": f"Invalid mode '{eff_mode}'. Must be one of {sorted(_VALID_MODES)}"}
+            eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
+            if mode_err is not None or eff_mode is None:
+                return {"error": mode_err or "Invalid mode"}
+            eff_overrides, cap_err = _merge_caption_style(overrides, caption_style)
+            if cap_err is not None:
+                return {"error": cap_err}
             res = await asyncio.to_thread(
                 pipeline_render_segment,
                 source,
@@ -828,7 +898,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 hook=hook,
                 bg_music=bg_music,
                 require_absolute_local=True,
-                overrides=overrides,
+                overrides=eff_overrides,
                 export_kits=bool(export_kits),
             )
             return _attach_download_urls(res, config.server.public_base_url)

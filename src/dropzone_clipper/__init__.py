@@ -89,6 +89,8 @@ def build_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("asr", {})["model"] = args.whisper
     if getattr(args, "fps", None) is not None:
         overrides.setdefault("render", {})["fps"] = int(args.fps)
+    if getattr(args, "caption_style", None) is not None:
+        overrides.setdefault("captions", {})["preset"] = args.caption_style
     return overrides
 
 
@@ -223,6 +225,42 @@ def cmd_outputs(args: argparse.Namespace) -> None:
         queue.shutdown(wait=False)
 
 
+def cmd_watch(args: argparse.Namespace) -> None:
+    from .watcher import watch_folder
+
+    cfg = load_config(getattr(args, "config", None))
+    results = watch_folder(
+        Path(args.folder),
+        cfg,
+        mode=args.mode,
+        clip_len=args.len,
+        max_clips=args.top,
+        export_kits=not bool(args.no_kits),
+        bg_preset=args.bg_preset,
+        caption_preset=args.caption_style,
+        poll_interval=args.poll,
+        settle_sec=args.settle,
+        process_existing=bool(args.process_existing),
+        once=bool(args.once),
+    )
+    if args.json:
+        print(json.dumps({"ok": True, "processed": results}, indent=2))
+        return
+    for entry in results:
+        if entry.get("ok"):
+            clips = entry.get("clips") or []
+            print(f"[ok] {entry.get('source')} -> {len(clips)} clip(s)")
+        else:
+            print(f"[error] {entry.get('source')}: {entry.get('error', 'failed')}", file=sys.stderr)
+
+
+def cmd_ui(args: argparse.Namespace) -> None:
+    from .ui_server import serve_ui
+
+    cfg = load_config(getattr(args, "config", None))
+    serve_ui(cfg, host=args.host, port=args.port, open_browser=bool(args.open))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="quik-clip", description="QuiK-Clip automated vertical clipping pipeline & MCP server")
     parser.add_argument("-V", "--version", action="version", version=f"{PACKAGE_DIST_NAME} {get_version()}")
@@ -254,7 +292,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("source", help="Local video path or URL")
     p_run.add_argument("--config", default=None, help="Optional path to config.json")
     p_run.add_argument("--section", default="", help="Optional yt-dlp --download-sections range (e.g. '*815-850')")
-    p_run.add_argument("--mode", choices=["blur", "track", "split", "greenscreen", "dual"], default=None)
+    p_run.add_argument("--mode", choices=["blur", "track", "split", "greenscreen", "pip", "dual"], default=None)
+    p_run.add_argument(
+        "--caption-style",
+        choices=["wordpop", "hormozi", "mrbeast", "minimal", "neon"],
+        default=None,
+        help="Caption style preset",
+    )
     p_run.add_argument("--cam-box", default="", help="Webcam crop x,y,w,h for split/greenscreen mode")
     p_run.add_argument("--len", type=float, default=None, help="Target clip length in seconds")
     p_run.add_argument("--top", type=int, default=None, help="Max clips to render")
@@ -284,6 +328,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_out.add_argument("--limit", type=int, default=20, help="Max clips to list when job_id is omitted")
     p_out.add_argument("--export-kits", action="store_true", help="Generate Publish Kits (.cover.jpg, .post.txt, .kit.zip)")
     p_out.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_watch = sub.add_parser("watch", help="OBS Replay Buffer / folder auto-clipper")
+    p_watch.add_argument("folder", help="Local folder to watch for new video captures")
+    p_watch.add_argument("--config", default=None, help="Optional path to config.json")
+    p_watch.add_argument("--mode", choices=["blur", "track", "split", "greenscreen", "pip", "dual"], default=None)
+    p_watch.add_argument(
+        "--caption-style",
+        choices=["wordpop", "hormozi", "mrbeast", "minimal", "neon"],
+        default=None,
+        help="Caption style preset",
+    )
+    p_watch.add_argument("--len", type=float, default=None, help="Target clip length in seconds")
+    p_watch.add_argument("--top", type=int, default=1, help="Max clips to render per capture")
+    p_watch.add_argument("--bg-preset", default=None, help="Background music / ambient preset name")
+    p_watch.add_argument("--no-kits", action="store_true", help="Skip generating Publish Kits")
+    p_watch.add_argument("--poll", type=float, default=2.0, help="Folder polling interval in seconds")
+    p_watch.add_argument("--settle", type=float, default=1.5, help="File size settle wait in seconds")
+    p_watch.add_argument("--process-existing", action="store_true", help="Clip existing unseen files on startup")
+    p_watch.add_argument("--once", action="store_true", help="Run a single scan pass and exit")
+    p_watch.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_ui = sub.add_parser("ui", help="Local Studio Web UI")
+    p_ui.add_argument("--config", default=None, help="Optional path to config.json")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
+    p_ui.add_argument("--open", action="store_true", help="Open the Studio UI in the default browser")
 
     p_mcp = sub.add_parser("mcp", help="Launch the universal FastMCP server (stdio, streamable-http, sse)")
     p_mcp.add_argument("mcp_args", nargs=argparse.REMAINDER, help="Flags forwarded to quik-clip-mcp")
@@ -316,6 +386,10 @@ def main(argv: list[str] | None = None) -> None:
         cmd_run(args)
     elif args.command == "outputs":
         cmd_outputs(args)
+    elif args.command == "watch":
+        cmd_watch(args)
+    elif args.command == "ui":
+        cmd_ui(args)
 
 
 if __name__ == "__main__":

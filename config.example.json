@@ -64,7 +64,7 @@
   "asr": {
     "enabled": true,
     "model": "large-v3-turbo",
-    "device": "cuda",
+    "device": "auto",
     "compute_type": "int8_float16",
     "vad_filter": true,
     "no_speech_threshold": 0.6,
@@ -72,6 +72,7 @@
   },
   "captions": {
     "enabled": true,
+    "preset": "wordpop",
     "font": "Fira Sans",
     "font_size": 74,
     "hook_font_size": 58,
@@ -205,7 +206,7 @@
     "width": 1080,
     "height": 1920,
     "fps": 30,
-    "encoder": "h264_nvenc",
+    "encoder": "auto",
     "fallback_encoder": "libx264",
     "cq": 25,
     "nvenc_preset": "p4",

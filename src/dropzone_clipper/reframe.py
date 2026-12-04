@@ -14,6 +14,8 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
 
+from .hw import detect_torch_device
+
 
 def build_blur_stack_filter(
     width: int = 1080,
@@ -148,6 +150,7 @@ def detect_facecam_regions(
     owns_model = model is None
     if owns_model:
         model = YOLO(str(model_path))
+    torch_dev = detect_torch_device()
 
     buckets: dict[str, list[tuple[float, float, float, float, float]]] = {
         "TL": [], "ML": [], "BL": [], "TR": [], "MR": [], "BR": []
@@ -162,7 +165,7 @@ def detect_facecam_regions(
                 break
             frame = np.frombuffer(buf, dtype=np.uint8).reshape((pipe_h, pipe_w, 3)).copy()
             frames_buf.append(frame)
-            res = model.predict(frame, classes=[0], conf=0.28, verbose=False)
+            res = model.predict(frame, classes=[0], conf=0.28, device=torch_dev, verbose=False)
             if not res or res[0].boxes is None or len(res[0].boxes) == 0:
                 continue
             boxes = res[0].boxes.xyxy.cpu().numpy()
@@ -489,6 +492,7 @@ def plan_track_sendcmd(
         model = YOLO(str(model_path))
     else:
         model.predictor = None
+    torch_dev = detect_torch_device()
 
     if exclude_boxes is None:
         detected_cam, exclude_boxes = detect_facecam_regions(video_path, start, duration, src_w, src_h, model_path, model=model)
@@ -501,7 +505,7 @@ def plan_track_sendcmd(
     max_x = max(0, src_w - target_w)
     center_x = max_x // 2
 
-    # Avoid showing the raw primary streamer webcam in the background when greenscreen overlay is active,
+    # Avoid showing the raw primary streamer webcam in the background when pip/greenscreen overlay is active,
     # without restricting pans toward the opposite side of the screen.
     left_edge_max = 0
     right_edge_min = src_w
@@ -564,7 +568,7 @@ def plan_track_sendcmd(
                     challenger_streak = 0
                 cut_idx += 1
 
-            results = model.track(frame, persist=True, classes=[0, 2, 3, 7], verbose=False)
+            results = model.track(frame, persist=True, classes=[0, 2, 3, 7], device=torch_dev, verbose=False)
             chosen_x: float | None = None
 
             if results and results[0].boxes is not None and len(results[0].boxes) > 0:
@@ -714,7 +718,7 @@ def render_greenscreen_cutout(
     batch_size: int = 32,
     seg_model: Any = None,
 ) -> Path:
-    """Render a clean rounded-rectangle facecam PiP overlay (studio dual bezel + dual-stage shadow) to BGRA FFV1 MKV."""
+    """Render a clean rounded-rectangle facecam PiP overlay (pip / legacy greenscreen mode; studio dual bezel + dual-stage shadow) to BGRA FFV1 MKV."""
     del seg_model_path, batch_size, seg_model  # Signature kept compatible; static mask needs no YOLO-seg.
 
     cx, cy, cw, ch = cam_box
@@ -848,3 +852,6 @@ def render_greenscreen_cutout(
             raise RuntimeError(f"ffmpeg cutout encode failed (exit {enc_rc}): {enc_err}")
 
     return output_mkv
+
+
+render_pip_overlay = render_greenscreen_cutout

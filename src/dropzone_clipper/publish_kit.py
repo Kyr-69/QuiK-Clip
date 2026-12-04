@@ -1,9 +1,10 @@
-"""Post-ready Publish Kit generator (cover frame, caption/hashtags copy, CMX 3600 EDL, ZIP bundle)."""
+"""Post-ready Publish Kit generator (cover frame, caption/hashtags copy, CMX 3600 EDL, FCPXML 1.10, ZIP bundle)."""
 
 from __future__ import annotations
 
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,96 @@ def write_cmx3600_edl(
     ]
     edl_path.write_text("\n".join(lines), encoding="utf-8")
     return edl_path
+
+
+def write_fcpxml(
+    fcpxml_path: Path,
+    title: str,
+    media_path: Path,
+    duration_sec: float,
+    fps: int = 30,
+    width: int = 1080,
+    height: int = 1920,
+    hook: str = "",
+) -> Path:
+    """Write a valid FCPXML 1.10 timeline for DaVinci Resolve / Final Cut Pro / Premiere Pro."""
+    fcpxml_path.parent.mkdir(parents=True, exist_ok=True)
+    eff_fps = max(1, int(fps))
+    eff_w = max(1, int(width))
+    eff_h = max(1, int(height))
+    frames = max(1, int(round(max(0.0, float(duration_sec)) * eff_fps)))
+    dur_str = f"{frames}/{eff_fps}s"
+    frame_dur = f"1/{eff_fps}s"
+    clip_title = (title or media_path.stem or "QuiK-Clip").strip()
+    media_uri = media_path.resolve().as_uri()
+
+    root = ET.Element("fcpxml", {"version": "1.10"})
+    resources = ET.SubElement(root, "resources")
+    ET.SubElement(
+        resources,
+        "format",
+        {
+            "id": "r1",
+            "name": f"FFVideoFormat{eff_w}x{eff_h}p{eff_fps}",
+            "frameDuration": frame_dur,
+            "width": str(eff_w),
+            "height": str(eff_h),
+        },
+    )
+    asset = ET.SubElement(
+        resources,
+        "asset",
+        {
+            "id": "r2",
+            "name": media_path.name,
+            "start": "0s",
+            "duration": dur_str,
+            "hasVideo": "1",
+            "format": "r1",
+            "hasAudio": "1",
+            "audioSources": "1",
+            "audioChannels": "2",
+            "audioRate": "48000",
+        },
+    )
+    ET.SubElement(asset, "media-rep", {"kind": "original-media", "src": media_uri})
+
+    library = ET.SubElement(root, "library")
+    event = ET.SubElement(library, "event", {"name": "QuiK-Clip"})
+    project = ET.SubElement(event, "project", {"name": clip_title})
+    sequence = ET.SubElement(
+        project,
+        "sequence",
+        {
+            "format": "r1",
+            "duration": dur_str,
+            "tcStart": "0s",
+            "tcFormat": "NDF",
+            "audioLayout": "stereo",
+            "audioRate": "48k",
+        },
+    )
+    spine = ET.SubElement(sequence, "spine")
+    asset_clip = ET.SubElement(
+        spine,
+        "asset-clip",
+        {
+            "ref": "r2",
+            "offset": "0s",
+            "name": clip_title,
+            "start": "0s",
+            "duration": dur_str,
+            "tcFormat": "NDF",
+        },
+    )
+    clean_hook = (hook or "").strip()
+    if clean_hook:
+        ET.SubElement(asset_clip, "marker", {"start": "0s", "duration": "1s", "value": clean_hook})
+
+    ET.indent(root, space="  ")
+    xml_text = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + ET.tostring(root, encoding="unicode") + "\n"
+    fcpxml_path.write_text(xml_text, encoding="utf-8")
+    return fcpxml_path
 
 
 def extract_cover_frame(
@@ -163,17 +254,32 @@ def build_publish_kit(
     )
     start_sec = float(clip_entry.get("start") or 0.0)
     end_sec = float(clip_entry.get("end") or (start_sec + 30.0))
+    eff_fps = int(clip_entry.get("fps") or fps or 30)
+    eff_width = int(clip_entry.get("width") or 1080)
+    eff_height = int(clip_entry.get("height") or 1920)
+    hook_text = str(clip_entry.get("hook") or "")
+    clip_title = hook_text or mp4_path.stem
     edl_path = write_cmx3600_edl(
         Path(f"{stem_base}.edl"),
-        title=str(clip_entry.get("hook") or mp4_path.stem),
+        title=clip_title,
         source_name=mp4_path.name,
         start_sec=start_sec,
         end_sec=end_sec,
-        fps=fps,
+        fps=eff_fps,
+    )
+    fcpxml_path = write_fcpxml(
+        Path(f"{stem_base}.fcpxml"),
+        title=clip_title,
+        media_path=mp4_path,
+        duration_sec=max(0.5, end_sec - start_sec),
+        fps=eff_fps,
+        width=eff_width,
+        height=eff_height,
+        hook=hook_text,
     )
 
     zip_path = Path(f"{stem_base}.kit.zip")
-    bundle_files: list[Path] = [mp4_path, post_path, edl_path]
+    bundle_files: list[Path] = [mp4_path, post_path, edl_path, fcpxml_path]
     if cover_path is not None and cover_path.is_file():
         bundle_files.append(cover_path)
     meta_raw = clip_entry.get("meta")
@@ -196,5 +302,6 @@ def build_publish_kit(
         "post_file": str(post_path),
         "post_text": post_text.strip(),
         "edl": str(edl_path),
+        "fcpxml": str(fcpxml_path),
         "kit_path": str(zip_path),
     }

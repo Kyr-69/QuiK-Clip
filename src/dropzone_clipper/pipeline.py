@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .config import Config, apply_overrides, resolve_bg_music_config
+from .hw import probe_hardware_summary
 from .paths import (
     get_cache_root,
     get_install_mode,
@@ -40,7 +41,13 @@ from .render import (
     write_ass_captions,
     write_clip_metadata,
 )
-from .selector import derive_hook_text, score_windows, select_chat_spike_windows
+from .selector import (
+    derive_hook_text,
+    llm_configured,
+    score_windows,
+    select_chat_spike_windows,
+    select_highlights_with_llm,
+)
 from .signals import (
     WordTiming,
     compute_chat_bins,
@@ -51,6 +58,7 @@ from .signals import (
     load_chat_offsets,
     load_or_extract_signals,
     load_yt_heatmap,
+    merge_subwords,
     probe_video,
     transcribe_audio,
 )
@@ -68,6 +76,14 @@ def log_err(msg: str) -> None:
 
 def is_url(source: str) -> bool:
     return "://" in source
+
+
+def _normalize_mode(mode: str | None) -> str | None:
+    """Normalize layout mode aliases (e.g. 'pip' -> 'greenscreen')."""
+    if mode is None:
+        return None
+    clean = mode.strip().lower()
+    return "greenscreen" if clean == "pip" else clean
 
 
 def validate_source(source: str, require_absolute_local: bool = False) -> tuple[bool, str]:
@@ -140,6 +156,7 @@ def check_environment(config: Config | None = None) -> dict[str, Any]:
             "ctranslate2_cuda_devices": ctranslate2.get_cuda_device_count(),
             "scenedetect": scenedetect.__version__,
             "ultralytics": ultralytics.__version__,
+            "hardware": probe_hardware_summary(),
             "tools": tools,
         }
     except Exception as exc:  # noqa: BLE001
@@ -256,18 +273,34 @@ def detect_highlights(
                 asr_config=eff_asr,
                 detection_config=config.detection,
             )
-            candidates = score_windows(
-                duration=meta.duration,
-                scenes=scenes,
-                audio_bins=audio_bins,
-                words=words,
-                heatmap=heatmap,
-                chat_bins=chat_bins,
-                chat_bin_sec=eff_chat_bin,
-                clip_len=target_len,
-                top_k=config.detection.max_clips,
-                detection=config.detection,
-            )
+            merged_words = merge_subwords(words) if words else []
+            llm_cands = None
+            if llm_configured() and merged_words:
+                llm_cands = select_highlights_with_llm(
+                    merged_words,
+                    meta.duration,
+                    clip_len=target_len,
+                    max_clips=config.detection.max_clips,
+                    scenes=scenes,
+                    audio_bins=audio_bins,
+                    chat_bins=chat_bins,
+                    detection=config.detection,
+                )
+            if llm_cands:
+                candidates = llm_cands
+            else:
+                candidates = score_windows(
+                    duration=meta.duration,
+                    scenes=scenes,
+                    audio_bins=audio_bins,
+                    words=words,
+                    heatmap=heatmap,
+                    chat_bins=chat_bins,
+                    chat_bin_sec=eff_chat_bin,
+                    clip_len=target_len,
+                    top_k=config.detection.max_clips,
+                    detection=config.detection,
+                )
 
         if config.queue.cleanup_temp and url_mode:
             _cleanup_paths(temp_files)
@@ -278,7 +311,14 @@ def detect_highlights(
             "duration": meta.duration,
             "is_url": url_mode,
             "candidates": [
-                {"start": c.start, "end": c.end, "peak": c.peak, "score": c.score}
+                {
+                    "start": c.start,
+                    "end": c.end,
+                    "peak": c.peak,
+                    "score": c.score,
+                    **({"hook": c.hook} if c.hook else {}),
+                    **({"reason": c.reason} if c.reason else {}),
+                }
                 for c in candidates
             ],
         }
@@ -317,7 +357,7 @@ def _render_one_clip(
     meta = probe_video(video_path)
     dur = max(0.5, round(clip_end - clip_start, 3))
     fps = fps_override or config.render.fps
-    eff_mode = mode if mode is not None else config.reframe.default_mode
+    eff_mode = _normalize_mode(mode if mode is not None else config.reframe.default_mode) or "greenscreen"
     eff_overlay = overlay if overlay is not None else config.reframe.overlay
     eff_handle = handle if handle is not None else config.reframe.handle
     clip_words = words or []
@@ -557,6 +597,9 @@ def _render_one_clip(
         "score": score,
         "hook": clip_hook,
         "mode": effective_mode,
+        "width": config.render.width,
+        "height": config.render.height,
+        "fps": fps,
         "cam_box": list(active_cam_box) if active_cam_box else None,
         "bg_track": str(bg_track) if bg_track is not None else None,
         "music_credit": music_credit,
@@ -647,7 +690,7 @@ def render_segment(
             out_mp4=out_mp4,
             work_dir=wdir,
             config=cfg,
-            mode=mode,
+            mode=_normalize_mode(mode),
             hook=hook,
             bg_music=bg_music,
             words=seg_words,
@@ -714,7 +757,7 @@ def run_pipeline(
     if max_clips is not None:
         cfg = apply_overrides(cfg, {"detection": {"max_clips": int(max_clips)}})
 
-    eff_mode = mode if mode is not None else cfg.reframe.default_mode
+    eff_mode = _normalize_mode(mode if mode is not None else cfg.reframe.default_mode) or "greenscreen"
     eff_overlay = overlay if overlay is not None else cfg.reframe.overlay
     eff_handle = handle if handle is not None else cfg.reframe.handle
     eff_chat_bin = cfg.detection.chat_bin_sec if chat_bin is None else chat_bin
@@ -829,18 +872,34 @@ def run_pipeline(
             )
             _report("selecting", 0.40)
             _check_cancel()
-            candidates = score_windows(
-                duration=meta.duration,
-                scenes=scenes,
-                audio_bins=audio_bins,
-                words=words,
-                heatmap=heatmap,
-                chat_bins=chat_bins,
-                chat_bin_sec=eff_chat_bin,
-                clip_len=target_len,
-                top_k=cfg.detection.max_clips,
-                detection=cfg.detection,
-            )
+            merged_words = merge_subwords(words) if words else []
+            llm_cands = None
+            if llm_configured() and merged_words:
+                llm_cands = select_highlights_with_llm(
+                    merged_words,
+                    meta.duration,
+                    clip_len=target_len,
+                    max_clips=cfg.detection.max_clips,
+                    scenes=scenes,
+                    audio_bins=audio_bins,
+                    chat_bins=chat_bins,
+                    detection=cfg.detection,
+                )
+            if llm_cands:
+                candidates = llm_cands
+            else:
+                candidates = score_windows(
+                    duration=meta.duration,
+                    scenes=scenes,
+                    audio_bins=audio_bins,
+                    words=words,
+                    heatmap=heatmap,
+                    chat_bins=chat_bins,
+                    chat_bin_sec=eff_chat_bin,
+                    clip_len=target_len,
+                    top_k=cfg.detection.max_clips,
+                    detection=cfg.detection,
+                )
 
         model_path = cfg.resolve_model(cfg.reframe.det_model)
         seg_model_path = cfg.resolve_model(cfg.reframe.seg_model)
@@ -923,7 +982,7 @@ def run_pipeline(
                     work_dir=wdir,
                     config=cfg,
                     mode=eff_mode,
-                    hook=hook,
+                    hook=hook or cand.hook,
                     cam_box_tuple=cam_box_tuple,
                     words=clip_words,
                     scenes=scenes,

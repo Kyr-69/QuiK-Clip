@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.request
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -19,6 +21,16 @@ class ClipCandidate:
     end: float
     peak: float
     score: float
+    hook: str = ""
+    reason: str = ""
+
+
+def llm_configured() -> bool:
+    """Return True iff both QUIK_CLIP_LLM_BASE_URL and QUIK_CLIP_LLM_MODEL are non-empty."""
+    return bool(
+        os.environ.get("QUIK_CLIP_LLM_BASE_URL", "").strip()
+        and os.environ.get("QUIK_CLIP_LLM_MODEL", "").strip()
+    )
 
 
 def _nearest_snap(target: float, anchors: list[float], max_delta: float = 0.8) -> float:
@@ -30,6 +42,22 @@ def _nearest_snap(target: float, anchors: list[float], max_delta: float = 0.8) -
             best = a
             best_dist = dist
     return round(best, 3)
+
+
+def _build_boundary_anchors(
+    merged_words: list[WordTiming],
+    scenes: list[float],
+) -> tuple[list[float], list[float]]:
+    start_anchors = set(scenes)
+    end_anchors = set(scenes)
+    for idx_w, w in enumerate(merged_words):
+        prev_w = merged_words[idx_w - 1] if idx_w > 0 else None
+        next_w = merged_words[idx_w + 1] if idx_w + 1 < len(merged_words) else None
+        if prev_w is None or (w.start - prev_w.end) >= 0.30 or prev_w.word.rstrip("\"')").endswith((".", "?", "!")):
+            start_anchors.add(w.start)
+        if next_w is None or (next_w.start - w.end) >= 0.30 or w.word.rstrip("\"')").endswith((".", "?", "!")):
+            end_anchors.add(w.end)
+    return sorted(start_anchors), sorted(end_anchors)
 
 
 _FILLER_WORDS = {
@@ -235,10 +263,11 @@ def enhance_hook_with_llm(
     Active ONLY when both QUIK_CLIP_LLM_BASE_URL and QUIK_CLIP_LLM_MODEL are set.
     Zero external SDK dependencies; silently returns fallback_hook on any error.
     """
+    if not llm_configured():
+        return fallback_hook
+
     base_url = os.environ.get("QUIK_CLIP_LLM_BASE_URL", "").strip().rstrip("/")
     model = os.environ.get("QUIK_CLIP_LLM_MODEL", "").strip()
-    if not base_url or not model:
-        return fallback_hook
 
     transcript = " ".join(
         w.word.strip() for w in words if w.end > clip_start and w.start < clip_end and w.word.strip()
@@ -281,6 +310,321 @@ def enhance_hook_with_llm(
     except Exception:  # noqa: BLE001
         return fallback_hook
     return fallback_hook
+
+
+def _to_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _compute_audio_z_bins(audio_bins: list[dict[str, float]] | None) -> list[tuple[float, float]]:
+    if not audio_bins:
+        return []
+    dbs = [float(b["db"]) for b in audio_bins if "db" in b]
+    med_db = float(np.median(dbs)) if dbs else 0.0
+    std_db = (float(np.std(dbs)) + 1e-6) if dbs else 1.0
+    out: list[tuple[float, float]] = []
+    for b in audio_bins:
+        t = float(b.get("t", 0.0))
+        if "z" in b:
+            z = float(b["z"])
+        elif "db" in b:
+            z = (float(b["db"]) - med_db) / std_db
+        else:
+            z = 0.0
+        out.append((t, z))
+    return out
+
+
+def _compute_chat_z_bins(chat_bins: list[dict[str, float]] | None) -> list[tuple[float, float]]:
+    if not chat_bins:
+        return []
+    counts = [float(b["count"]) for b in chat_bins if "count" in b]
+    med_c = float(np.median(counts)) if counts else 0.0
+    std_c = (float(np.std(counts)) + 1e-6) if counts else 1.0
+    out: list[tuple[float, float]] = []
+    for b in chat_bins:
+        t = float(b.get("t", 0.0))
+        if "z" in b:
+            z = float(b["z"])
+        elif "count" in b:
+            z = (float(b["count"]) - med_c) / std_c
+        else:
+            z = 0.0
+        out.append((t, z))
+    return out
+
+
+def _format_llm_transcript(
+    merged_words: list[WordTiming],
+    audio_bins: list[dict[str, float]] | None = None,
+    chat_bins: list[dict[str, float]] | None = None,
+    chat_bin_sec: float = 10.0,
+    max_chars: int = 12_000,
+) -> str:
+    chunks: list[tuple[float, float, str]] = []
+    cur_words: list[WordTiming] = []
+    cur_start = 0.0
+    for w in merged_words:
+        tok = w.word.strip()
+        if not tok:
+            continue
+        if cur_words and (w.start - cur_start) >= 6.0:
+            chunks.append((cur_start, cur_words[-1].end, " ".join(x.word.strip() for x in cur_words)))
+            cur_words = []
+        if not cur_words:
+            cur_start = w.start
+        cur_words.append(w)
+    if cur_words:
+        chunks.append((cur_start, cur_words[-1].end, " ".join(x.word.strip() for x in cur_words)))
+    if not chunks:
+        return ""
+
+    audio_z = _compute_audio_z_bins(audio_bins)
+    chat_z = _compute_chat_z_bins(chat_bins)
+    lines: list[str] = []
+    activities: list[float] = []
+    for c_start, c_end, text in chunks:
+        max_az = max((z for t, z in audio_z if c_start - 0.5 <= t <= c_end + 0.5), default=0.0)
+        max_cz = max((z for t, z in chat_z if t <= c_end and (t + chat_bin_sec) >= c_start), default=0.0)
+        tags: list[str] = []
+        if max_az >= 1.5:
+            tags.append("[LOUD]")
+        if max_cz >= 1.5:
+            tags.append("[CHAT SPIKE]")
+        tag_part = f" {' '.join(tags)}" if tags else ""
+        lines.append(f"[{c_start:.1f}s]{tag_part} {text}")
+        activities.append(max(0.0, max_az) + max(0.0, max_cz) * 1.2 + (0.2 if tags else 0.0))
+
+    full = "\n".join(lines)
+    if len(full) <= max_chars:
+        return full
+
+    ranked_indices = sorted(range(len(lines)), key=lambda i: (-activities[i], i))
+    selected: set[int] = set()
+    used_chars = 0
+    for idx in ranked_indices:
+        for cand in (idx, idx - 1, idx + 1):
+            if 0 <= cand < len(lines) and cand not in selected:
+                cost = len(lines[cand]) + 5
+                if used_chars + cost <= max_chars:
+                    selected.add(cand)
+                    used_chars += cost
+    if not selected:
+        return full[:max_chars]
+
+    ordered = sorted(selected)
+    out_parts: list[str] = []
+    prev_idx = -1
+    for idx in ordered:
+        if prev_idx >= 0 and idx != prev_idx + 1:
+            out_parts.append("...")
+        out_parts.append(lines[idx])
+        prev_idx = idx
+    return "\n".join(out_parts)[:max_chars]
+
+
+def _parse_llm_clips_json(raw_content: str) -> list[dict[str, Any]] | None:
+    text = (raw_content or "").strip()
+    if not text:
+        return None
+    if "```" in text:
+        parts = text.split("```")
+        for idx in range(1, len(parts), 2):
+            block = parts[idx].strip()
+            if block.lower().startswith("json"):
+                block = block[4:].strip()
+            if block:
+                text = block
+                break
+
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        for open_ch, close_ch in (("[", "]"), ("{", "}")):
+            lo = text.find(open_ch)
+            hi = text.rfind(close_ch)
+            if 0 <= lo < hi:
+                try:
+                    parsed = json.loads(text[lo : hi + 1])
+                    break
+                except json.JSONDecodeError:
+                    continue
+
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, dict)]
+    if isinstance(parsed, dict):
+        for key in ("clips", "highlights", "candidates", "segments"):
+            val = parsed.get(key)
+            if isinstance(val, list):
+                return [item for item in val if isinstance(item, dict)]
+    return None
+
+
+def _find_window_peak(
+    start: float,
+    end: float,
+    audio_bins: list[dict[str, float]] | None,
+) -> float:
+    if audio_bins:
+        in_win = [b for b in audio_bins if start <= float(b.get("t", -1.0)) <= end]
+        if in_win:
+            best = max(in_win, key=lambda b: float(b.get("db", b.get("z", -999.0))))
+            return max(start, min(end, float(best["t"]) + 0.5))
+    return 0.5 * (start + end)
+
+
+def select_highlights_with_llm(
+    words: list[WordTiming],
+    duration: float,
+    clip_len: float = 30.0,
+    max_clips: int = 8,
+    scenes: list[float] | None = None,
+    audio_bins: list[dict[str, float]] | None = None,
+    chat_bins: list[dict[str, float]] | None = None,
+    detection: DetectionConfig | None = None,
+    timeout: float = 25.0,
+) -> list[ClipCandidate] | None:
+    """Optional OpenAI-compatible LLM story-arc highlight selector.
+
+    Returns None when unconfigured, transcript is too short, or on any HTTP/parse error
+    so callers seamlessly fall back to heuristic score_windows().
+    """
+    if not llm_configured() or len(words) < 15 or duration <= 0 or max_clips <= 0:
+        return None
+
+    cfg = detection or DetectionConfig()
+    min_dur = max(1.0, float(cfg.min_duration_sec))
+    max_dur = max(min_dur, float(cfg.max_duration_sec))
+    target_len = max(min_dur, min(max_dur, float(clip_len)))
+    min_gap = max(0.0, float(cfg.min_gap_sec))
+    hook_max_chars = int(cfg.hook_max_chars)
+
+    merged_words = merge_subwords(words)
+    transcript = _format_llm_transcript(
+        merged_words=merged_words,
+        audio_bins=audio_bins,
+        chat_bins=chat_bins,
+        chat_bin_sec=float(cfg.chat_bin_sec),
+        max_chars=12_000,
+    )
+    if not transcript:
+        return None
+
+    base_url = os.environ.get("QUIK_CLIP_LLM_BASE_URL", "").strip().rstrip("/")
+    model = os.environ.get("QUIK_CLIP_LLM_MODEL", "").strip()
+    api_key = os.environ.get("QUIK_CLIP_LLM_API_KEY", "").strip()
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+
+    system_prompt = (
+        "You are an expert short-form stream/gaming video editor. "
+        f"Pick up to {max_clips} complete, funny, clutch, or standalone story-arc clips from the timestamped transcript. "
+        f"Target ~{target_len:.0f}s per clip within [{min_dur:.0f}s, {max_dur:.0f}s] (total duration {duration:.1f}s). "
+        "Use [LOUD] and [CHAT SPIKE] annotations as high-energy cues, ensuring each clip has setup and payoff. "
+        "Return ONLY a strict JSON array: "
+        '[{"start": float, "end": float, "hook": "UPPERCASE 3-6 WORDS", "reason": "brief", "score": 0.0-10.0}]. '
+        f"Each hook must be <= {hook_max_chars} chars, uppercase, no quotes, hashtags, or emojis."
+    )
+    payload = json.dumps(
+        {
+            "model": model,
+            "temperature": 0.2,
+            "max_tokens": 1200,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": transcript},
+            ],
+        }
+    ).encode("utf-8")
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = str(data["choices"][0]["message"]["content"])
+    except Exception:  # noqa: BLE001
+        return None
+
+    items = _parse_llm_clips_json(content)
+    if not items:
+        return None
+
+    sorted_starts, sorted_ends = _build_boundary_anchors(merged_words, scenes or [])
+    parsed_candidates: list[tuple[float, float, float, str, str]] = []
+    for item in items:
+        raw_start = _to_finite_float(item.get("start"))
+        raw_end = _to_finite_float(item.get("end"))
+        if raw_start is None or raw_end is None:
+            continue
+        start = max(0.0, min(duration, raw_start))
+        end = max(0.0, min(duration, raw_end))
+        if end <= start or (end - start) < 1.0:
+            continue
+
+        if duration >= min_dur:
+            if (end - start) > max_dur:
+                end = min(duration, start + max_dur)
+            if (end - start) < min_dur:
+                end = min(duration, start + min_dur)
+                start = max(0.0, end - min_dur)
+        elif (end - start) > max_dur:
+            end = min(duration, start + max_dur)
+
+        if cfg.snap_to_sentence and (sorted_starts or sorted_ends):
+            snap_d = float(cfg.snap_max_delta_sec)
+            start = max(0.0, _nearest_snap(start, sorted_starts, max_delta=snap_d))
+            end = min(duration, max(start + 1.0, _nearest_snap(end, sorted_ends, max_delta=snap_d)))
+            if duration >= min_dur:
+                if (end - start) > max_dur:
+                    end = min(duration, start + max_dur)
+                if (end - start) < min_dur:
+                    end = min(duration, start + min_dur)
+                    start = max(0.0, end - min_dur)
+
+        start = round(start, 3)
+        end = round(end, 3)
+        raw_score = _to_finite_float(item.get("score"))
+        score = max(0.0, min(10.0, raw_score)) if raw_score is not None else 5.0
+
+        raw_hook = str(item.get("hook") or "").strip().strip("\"'`")
+        hook_line = raw_hook.splitlines()[0].strip().rstrip(".!?,;:") if raw_hook else ""
+        clean_hook = hook_line[:hook_max_chars].upper()
+        clean_reason = str(item.get("reason") or "").strip()[:200]
+        parsed_candidates.append((start, end, score, clean_hook, clean_reason))
+
+    if not parsed_candidates:
+        return None
+
+    parsed_candidates.sort(key=lambda c: (-c[2], c[0]))
+    chosen: list[ClipCandidate] = []
+    for start, end, score, hook_txt, reason_txt in parsed_candidates:
+        if any(not (end + min_gap <= c.start or start >= c.end + min_gap) for c in chosen):
+            continue
+        peak = _find_window_peak(start, end, audio_bins)
+        chosen.append(ClipCandidate(
+            start=round(start, 3),
+            end=round(end, 3),
+            peak=round(peak, 2),
+            score=round(score, 3),
+            hook=hook_txt,
+            reason=reason_txt,
+        ))
+        if len(chosen) >= max_clips:
+            break
+
+    if not chosen:
+        return None
+    return sorted(chosen, key=lambda c: c.start)
 
 
 def select_chat_spike_windows(
@@ -431,17 +775,7 @@ def score_windows(
         win_scores[s] = 0.65 * float(np.mean(weighted_slice)) + 0.35 * float(np.max(weighted_slice))
 
     ranked_starts = np.argsort(-win_scores)
-    start_anchors = set(scenes)
-    end_anchors = set(scenes)
-    for idx_w, w in enumerate(merged_words):
-        prev_w = merged_words[idx_w - 1] if idx_w > 0 else None
-        next_w = merged_words[idx_w + 1] if idx_w + 1 < len(merged_words) else None
-        if prev_w is None or (w.start - prev_w.end) >= 0.30 or prev_w.word.rstrip("\"')").endswith((".", "?", "!")):
-            start_anchors.add(w.start)
-        if next_w is None or (next_w.start - w.end) >= 0.30 or w.word.rstrip("\"')").endswith((".", "?", "!")):
-            end_anchors.add(w.end)
-    sorted_starts = sorted(start_anchors)
-    sorted_ends = sorted(end_anchors)
+    sorted_starts, sorted_ends = _build_boundary_anchors(merged_words, scenes)
     chosen: list[ClipCandidate] = []
     for s_idx in ranked_starts:
         w_slice = smoothed[s_idx : s_idx + win_sec]

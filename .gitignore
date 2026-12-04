@@ -22,3 +22,6 @@ models/
 config.json
 *.db
 *.sqlite*
+
+# Heavy showcase MP4s (hosted on GitHub Release `showcase-clips`)
+web/public/clips/*.mp4

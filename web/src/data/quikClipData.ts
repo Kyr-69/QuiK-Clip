@@ -41,6 +41,7 @@ export interface McpToolSpec {
 
 export const PACKAGE_VERSION = '0.2.0';
 export const GITHUB_URL = 'https://github.com/Kyr-69/QuiK-Clip';
+export const SHOWCASE_CDN = 'https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips';
 
 export const REFRAME_MODES: ReframeModeSpec[] = [
   {
@@ -49,24 +50,24 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     shortLabel: 'Facecam PiP',
     tag: 'Default',
     summary:
-      'Detects the corner webcam automatically, segments or frames the speaker cleanly bottom-left, and tracks vertical gameplay behind it.',
+      'Detects the corner webcam automatically, frames the speaker cleanly in a rounded dual-bezel PiP bottom-left, and tracks vertical gameplay at 60 Hz behind it.',
     bestFor: 'Gaming streams, live reactions, commentary',
-    cliFlag: '--mode greenscreen',
+    cliFlag: '--mode pip',
     timecode: '00:13:35 -> 00:14:05',
-    videoSrc: './clips/greenscreen.mp4',
+    videoSrc: `${SHOWCASE_CDN}/greenscreen.mp4`,
     posterSrc: './clips/greenscreen.jpg'
   },
   {
     id: 'track',
     displayName: 'Auto-follow camera',
     shortLabel: 'Auto-follow',
-    tag: '20 Hz ByteTrack',
+    tag: '60 Hz PCHIP',
     summary:
       'Spring-damped virtual camera follows the active subject across 16:9 footage with challenger hysteresis and instant snap on scene cuts.',
     bestFor: 'IRL streams, vlogs, tutorials, solo commentary',
     cliFlag: '--mode track',
     timecode: '00:08:12 -> 00:08:42',
-    videoSrc: './clips/track.mp4',
+    videoSrc: `${SHOWCASE_CDN}/track.mp4`,
     posterSrc: './clips/track.jpg'
   },
   {
@@ -79,7 +80,7 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     bestFor: 'Twitch VODs, horror games, reaction moments',
     cliFlag: '--mode split',
     timecode: '00:41:10 -> 00:41:40',
-    videoSrc: './clips/split.mp4',
+    videoSrc: `${SHOWCASE_CDN}/split.mp4`,
     posterSrc: './clips/split.jpg'
   },
   {
@@ -92,7 +93,7 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     bestFor: 'HUD-heavy esports, slides, cinematic plays',
     cliFlag: '--mode blur',
     timecode: '01:02:18 -> 01:02:48',
-    videoSrc: './clips/blur.mp4',
+    videoSrc: `${SHOWCASE_CDN}/blur.mp4`,
     posterSrc: './clips/blur.jpg'
   },
   {
@@ -105,7 +106,7 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     bestFor: 'Podcasts, interviews, co-op streams, debates',
     cliFlag: '--mode dual',
     timecode: '00:24:05 -> 00:24:35',
-    videoSrc: './clips/dual.mp4',
+    videoSrc: `${SHOWCASE_CDN}/dual.mp4`,
     posterSrc: './clips/dual.jpg'
   }
 ];
@@ -114,17 +115,17 @@ export const SPEC_METRICS: SpecMetric[] = [
   {
     label: 'Output master',
     value: '1080x1920',
-    note: '30fps NVENC / x264, -14 LUFS AAC'
+    note: 'NVENC / VideoToolbox / AMF / QSV / VAAPI, -14 LUFS'
   },
   {
     label: 'API cost',
     value: '$0 local',
-    note: 'Optional BYO-LLM hook polish'
+    note: 'Optional Ollama / BYO-LLM story-arc selection'
   },
   {
     label: 'Layout modes',
     value: '5 styles',
-    note: 'Auto facecam + 6 ducked BG presets'
+    note: '5 caption presets + 6 ducked BG presets'
   },
   {
     label: 'Agent interface',
@@ -135,8 +136,8 @@ export const SPEC_METRICS: SpecMetric[] = [
 
 export const RUNTIME_STACK: string[] = [
   'Python 3.12',
-  'FFmpeg NVENC',
-  'YOLOv11n + Seg',
+  'FFmpeg Auto-HW',
+  'YOLOv11n ByteTrack',
   'faster-whisper',
   'PySceneDetect',
   'yt-dlp',
@@ -163,15 +164,15 @@ export const PIPELINE_STAGES: PipelineStageSpec[] = [
     step: '03',
     title: 'Vertical reframing',
     detail:
-      'Runs corner facecam detection, YOLOv11-seg person cutout with temporal smoothing, or 20 Hz ByteTrack fluid-head panning tailored to the selected layout mode.',
-    artifacts: ['greenscreen', 'track', 'split', 'blur', 'dual']
+      'Runs stationary corner facecam detection, rounded dual-bezel PiP framing, or 60 Hz PCHIP ByteTrack fluid-head panning tailored to the selected layout mode.',
+    artifacts: ['pip / greenscreen', 'track', 'split', 'blur', 'dual']
   },
   {
     step: '04',
     title: 'Single-pass master & kit',
     detail:
-      'Burns word-synced ASS karaoke captions, ducks DMCA-safe music with sidechain compression and limiter, and exports a Publish Kit with cover frame, post copy, and CMX 3600 EDL.',
-    artifacts: ['.mp4', '.cover.jpg', '.post.txt', '.edl', '.kit.zip']
+      'Burns word-synced ASS karaoke captions (5 presets), ducks DMCA-safe music with sidechain compression and limiter, and exports a Publish Kit with cover frame, post copy, CMX 3600 EDL, and FCPXML 1.10.',
+    artifacts: ['.mp4', '.cover.jpg', '.post.txt', '.edl', '.fcpxml', '.kit.zip']
   }
 ];
 

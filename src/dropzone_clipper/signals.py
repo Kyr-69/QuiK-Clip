@@ -17,6 +17,7 @@ from scenedetect import SceneManager, open_video
 from scenedetect.detectors import AdaptiveDetector
 
 from .config import AsrConfig, DetectionConfig
+from .hw import resolve_whisper_device
 from .resume import load_stamp, record_stage, source_fingerprint, stage_hash, stamp_matches
 
 
@@ -193,6 +194,8 @@ def transcribe_audio(
         vad_filter = asr_config.vad_filter
         no_speech_threshold = asr_config.no_speech_threshold
         avg_logprob_min = asr_config.avg_logprob_min
+
+    device, compute_type = resolve_whisper_device(device, compute_type)
 
     audio_np, _ = _load_wav_float32(wav_path)
     words: list[WordTiming] = []

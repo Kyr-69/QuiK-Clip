@@ -64,7 +64,7 @@ class DetectionConfig:
 class AsrConfig:
     enabled: bool = True
     model: str = "large-v3-turbo"
-    device: str = "cuda"
+    device: str = "auto"
     compute_type: str = "int8_float16"
     vad_filter: bool = True
     no_speech_threshold: float = 0.6
@@ -74,6 +74,7 @@ class AsrConfig:
 @dataclass(frozen=True)
 class CaptionsConfig:
     enabled: bool = True
+    preset: str = "wordpop"
     font: str = "Fira Sans"
     font_size: int = 74
     hook_font_size: int = 58
@@ -277,7 +278,7 @@ class RenderConfig:
     width: int = 1080
     height: int = 1920
     fps: int = 30
-    encoder: str = "h264_nvenc"
+    encoder: str = "auto"
     fallback_encoder: str = "libx264"
     cq: int = 25
     nvenc_preset: str = "p4"
@@ -422,7 +423,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
     asr = AsrConfig(
         enabled=bool(asr_d.get("enabled", True)),
         model=str(asr_d.get("model", "large-v3-turbo")),
-        device=str(asr_d.get("device", "cuda")),
+        device=str(asr_d.get("device", "auto")),
         compute_type=str(asr_d.get("compute_type", "int8_float16")),
         vad_filter=bool(asr_d.get("vad_filter", True)),
         no_speech_threshold=float(asr_d.get("no_speech_threshold", 0.6)),
@@ -432,6 +433,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
     cap_d = data.get("captions") or {}
     captions = CaptionsConfig(
         enabled=bool(cap_d.get("enabled", True)),
+        preset=str(cap_d.get("preset", "wordpop")),
         font=str(cap_d.get("font", "Fira Sans")),
         font_size=int(cap_d.get("font_size", 74)),
         hook_font_size=int(cap_d.get("hook_font_size", 58)),
@@ -541,7 +543,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         width=int(ren_d.get("width", 1080)),
         height=int(ren_d.get("height", 1920)),
         fps=int(ren_d.get("fps", 30)),
-        encoder=str(ren_d.get("encoder", "h264_nvenc")),
+        encoder=str(ren_d.get("encoder", "auto")),
         fallback_encoder=str(ren_d.get("fallback_encoder", "libx264")),
         cq=int(ren_d.get("cq", 25)),
         nvenc_preset=str(ren_d.get("nvenc_preset", "p4")),
@@ -681,6 +683,7 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
         },
         "captions": {
             "enabled": cfg.captions.enabled,
+            "preset": cfg.captions.preset,
             "font": cfg.captions.font,
             "font_size": cfg.captions.font_size,
             "hook_font_size": cfg.captions.hook_font_size,
