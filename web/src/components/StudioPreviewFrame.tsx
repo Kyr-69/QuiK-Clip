@@ -45,7 +45,6 @@ export function StudioPreviewFrame({ mode }: StudioPreviewFrameProps) {
       <video
         key={mode.id}
         ref={videoRef}
-        src={mode.videoSrc}
         poster={mode.posterSrc}
         autoPlay
         muted={isMuted}
@@ -54,7 +53,9 @@ export function StudioPreviewFrame({ mode }: StudioPreviewFrameProps) {
         preload="auto"
         aria-label={`${mode.displayName} 9:16 preview clip`}
         className="absolute inset-0 h-full w-full object-cover"
-      />
+      >
+        <source src={mode.videoSrc} type="video/mp4" />
+      </video>
 
       <div
         className="pointer-events-none absolute inset-x-0 top-0 z-10 h-20 bg-gradient-to-b from-bg-base/80 to-transparent"

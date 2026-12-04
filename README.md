@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://kyr-69.github.io/QuiK-Clip/"><strong>Live Showcase</strong></a> &nbsp;·&nbsp;
+  <a href="https://quik-clip-rho.vercel.app/"><strong>Live Showcase</strong></a> &nbsp;·&nbsp;
   <a href="#features">Features</a> &nbsp;·&nbsp;
   <a href="#5-clip-styles">5 Clip Styles</a> &nbsp;·&nbsp;
   <a href="#quickstart--cli-reference">Quickstart</a> &nbsp;·&nbsp;
@@ -29,7 +29,7 @@
     <img src="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo.gif" alt="QuiK-Clip Before & After Demo — 16:9 Raw Stream VOD to 9:16 Vertical Short with 60Hz Tracking, Facecam PiP, and Karaoke Captions" width="100%" />
   </a>
   <br />
-  <sub><em>16:9 raw stream VOD &rarr; 9:16 post-ready Short in one local command (<a href="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">watch HD MP4 with audio</a> &nbsp;·&nbsp; <a href="https://kyr-69.github.io/QuiK-Clip/">try all 5 styles live</a>).</em></sub>
+  <sub><em>16:9 raw stream VOD &rarr; 9:16 post-ready Short in one local command (<a href="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">watch HD MP4 with audio</a> &nbsp;·&nbsp; <a href="https://quik-clip-rho.vercel.app/">try all 5 styles live</a>).</em></sub>
 </p>
 
 **QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI, Local Studio Web UI, OBS replay watcher, and universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, 5 word-synced `.ass` caption presets, DMCA-safe ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, FCPXML 1.10 `.fcpxml`, CMX 3600 `.edl`, `.kit.zip`), and cross-platform GPU acceleration (`encoder: "auto"`).
@@ -326,7 +326,7 @@ Connect remote MCP clients to `https://clip.example.com/mcp` with header `Author
 
 ## Static Website (`web/`)
 
-Live interactive 5-style studio showcase: **[https://kyr-69.github.io/QuiK-Clip/](https://kyr-69.github.io/QuiK-Clip/)** (auto-deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml); HQ 1080x1920@60fps showcase clips are streamed from the [`showcase-clips`](https://github.com/Kyr-69/QuiK-Clip/releases/tag/showcase-clips) GitHub Release so `git clone` stays lightweight).
+Live interactive 5-style studio showcase: **[https://quik-clip-rho.vercel.app/](https://quik-clip-rho.vercel.app/)** (deployed on Vercel; HQ 1080x1920@60fps showcase clips stream from the [`showcase-clips`](https://github.com/Kyr-69/QuiK-Clip/releases/tag/showcase-clips) GitHub Release so `git clone` stays lightweight).
 
 The React 19 + Vite + Tailwind CSS v4 + TypeScript source lives in [`web/`](web/):
 
@@ -337,7 +337,7 @@ npm run dev     # Local dev server
 npm run build   # Type-check & production build -> web/dist/
 ```
 
-- **Deploy (GitHub Pages / Vercel / Cloudflare Pages)**: GitHub Pages auto-deploys on push to `main`; for Vercel/Cloudflare Pages, set **Root Directory** to `web`, **Build Command** to `npm run build`, and **Output Directory** to `dist`.
+- **Deploy (Vercel / Cloudflare Pages)**: Set **Root Directory** to `web`, **Build Command** to `npm run build`, and **Output Directory** to `dist`.
 
 ---
 
