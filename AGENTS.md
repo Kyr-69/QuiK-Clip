@@ -1,40 +1,51 @@
-# AGENTS.md — Dropzone Stream Clipper (`dropzone_clipper`)
+# AGENTS.md — QuiK-Clip (`dropzone_clipper`)
 
-Automated 16:9 -> 9:16 vertical short-form clipper (CLI + universal FastMCP server) using YOLOv11 tracking/segmentation, `faster-whisper` karaoke `.ass` captions, DMCA-safe ducked BG audio (with `anoisesrc` ambient fallback), and NVIDIA NVENC (`libx264` fallback).
+Automated 16:9 -> 9:16 vertical short-form clipper (CLI, offline Local Studio Web UI, OBS Replay Buffer watcher, and universal FastMCP server) using 60 Hz YOLOv11-ByteTrack PCHIP tracking, rounded dual-bezel facecam PiP, 9:16 platform safe zones, audio-peak cosine `sendcmd` punch-in zooms, `faster-whisper` kinetic `.ass` captions, DMCA-safe ducked BG audio (`anoisesrc` ambient fallback), FCPXML 1.10 / CMX 3600 EDL Publish Kits, and cross-platform HW acceleration (`encoder: "auto"`, `device: "auto"`).
+
+## Agent & Skill Entrypoints
+- `agents/clippy.md` — Portable Clippy specialist agent for end-to-end clipping workflows, framing/audio guardrails, and visual/technical QA before delivery.
+- `skills/quik-clip/SKILL.md` — Bundled QuiK-Clip CLI & MCP skill with workflow guide and Clippy QA checklist.
+- `.claude-plugin/plugin.json` — Plugin manifest wiring `agents/clippy.md`, `skills/quik-clip`, and `.mcp.json`.
 
 ## Module Map (`src/dropzone_clipper/`)
 - `clip.py` — Repo-root CLI wrapper calling `dropzone_clipper:main`.
-- `__init__.py` — `quik-clip` / `dropzone-clipper` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `mcp`, `--json`, `--version`, `--export-kits`, `--fresh`), non-None flag override mapping (`build_cli_overrides`).
+- `__init__.py` — `quik-clip` / `dropzone-clipper` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `ui`, `watch`, `mcp`, `--mode pip`, `--caption-style`, `--safe-zone`, `--punch-zoom`/`--no-punch-zoom`, `--json`, `--version`, `--export-kits`, `--fresh`), non-None flag override mapping (`build_cli_overrides`).
+- `hw.py` — Cross-platform HW video encoder (`encoder: "auto"` — NVENC, VideoToolbox, AMF, QSV, VAAPI, CPU `libx264`) and PyTorch/Whisper compute device (`device: "auto"`) auto-detection.
 - `paths.py` — Relocatable `QUIK_CLIP_HOME`/XDG data root, persistent model cache (`resolve_model_path`), `importlib.resources` bundled fonts/catalog, optional HyperFrames lookup.
 - `resume.py` — `pipeline_stamp.json` stage-artifact resume & `clear_pipeline_cache`.
-- `publish_kit.py` — Cover thumbnail (`.cover.jpg`), post copy (`.post.txt`), and Publish Kit (`.kit.zip`) builder.
+- `publish_kit.py` — Cover thumbnail (`.cover.jpg`), post copy (`.post.txt`), FCPXML 1.10 (`.fcpxml`, with probed mono/stereo audio channels), CMX 3600 EDL (`.edl`), and Publish Kit (`.kit.zip`) builder.
 - `config.py` — Frozen dataclass `Config`, 10-section JSON loader, deep-merge `apply_overrides()`, `resolve_bg_music_config()`, `QUIK_CLIP_API_KEYS_JSON` / `DROPZONE_API_KEYS_JSON` loader.
 - `pipeline.py` — Stdout-clean orchestration (`check_environment`, `detect_highlights`, `render_segment`, `run_pipeline`, `validate_source`, progress & cancel hooks).
-- `signals.py` — `ffprobe`, `yt-dlp` ingest & `probe_url_duration`, 16 kHz WAV extraction, RMS/centroid bins, PySceneDetect, `faster-whisper` ASR, YouTube heatmap & Twitch/YT chat parsing.
-- `selector.py` — Sliding-window highlight scoring, sentence/cut snapping, chat-spike selection, filler-filtered `derive_hook_text`.
-- `reframe.py` — 5 vertical layout modes (`greenscreen`, `track`, `split`, `blur`, `dual`), YOLOv11n + ByteTrack `sendcmd` panning, facecam detection, YOLO-seg cutout rendering.
-- `render.py` — `.ass` karaoke caption generator, HyperFrames overlay runner, BG music track selection + bundled `CATALOG.json` credit lookup, EQ/ducking/ambient fallback/loudnorm/limiter FFmpeg filtergraph, cancellable NVENC/x264 render, `.meta.json` writer.
+- `signals.py` — `ffprobe`, `yt-dlp` ingest & `probe_url_duration`, 16 kHz WAV extraction, RMS/centroid bins, PySceneDetect, `faster-whisper` ASR (`resolve_whisper_device`), YouTube heatmap, `load_chat_messages`, bot/`!command` filtering, and emote-weighted `compute_chat_bins`.
+- `selector.py` — Sliding-window highlight scoring, `detect_voice_bookmarks` (`"Clip It!"` anchors), 0–100 `score_breakdown`, optional `select_highlights_with_llm` story-arc selection (`QUIK_CLIP_LLM_*`), sentence/cut snapping, chat-spike selection, filler-filtered `derive_hook_text`.
+- `reframe.py` — 5 vertical layout modes (`pip`/`greenscreen`, `track`, `split`, `blur`, `dual`), 60 Hz YOLOv11n + ByteTrack PCHIP tracking, rounded dual-bezel PiP (`pip`/`greenscreen`), facecam/dual detection, `build_punch_zoom_keyframes` silence-filtered MAD + p85 `sendcmd` punch-in zooms.
+- `render.py` — `CAPTION_PRESETS` (5 styles: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`), `SAFE_ZONE_PROFILES`, kinetic `.ass` bounce + power-word emphasis, HyperFrames overlay runner, BG music track selection + bundled `CATALOG.json` credit lookup, EQ/ducking/`anoisesrc`/loudnorm/limiter FFmpeg filtergraph, multi-backend HW/CPU encoder args, `.meta.json` writer.
 - `queue.py` — SQLite WAL job queue (`JobQueue`), bounded `ThreadPoolExecutor` (max 2 workers), stage/ETA/`poll_after_sec`, `cancel_job` subprocess kill, `partial`/`interrupted` restart recovery, per-user monthly tier quota enforcement.
-- `mcp_server.py` — FastMCP (`MCPServer`) entrypoint (`quik-clip-mcp`, `stdio`, `streamable-http`, `sse`), 11 tools, 4 resources (`quikclip://guide`, `quikclip://config`, plus `dropzone://` aliases), 3 prompts, Bearer auth, tenant isolation, `/health` & `/downloads/{filename}` (`.mp4`/`.json`/`.jpg`/`.zip`).
+- `watcher.py` — OBS Replay Buffer folder auto-clipper (`quik-clip watch`), debounced file-settle detection and automatic 9:16 render + Publish Kit dispatch.
+- `ui_server.py` — Offline dark NLE Local Studio Web UI on `127.0.0.1:8765` (`quik-clip ui`), interactive drag-to-select facecam box, Safe-Zone dead-zone overlay toggle, Virality Score cards, live progress, and 9:16 playback.
+- `mcp_server.py` — FastMCP (`MCPServer`) entrypoint (`quik-clip-mcp`, `stdio`, `streamable-http`, `sse`), 11 tools (`pip` alias, `caption_style`, `safe_zone`, `punch_zoom`, `list_styles` presets/safe zones, `hardware` in `check_health`), 4 resources (`quikclip://guide`, `quikclip://config`, plus `dropzone://` aliases), 3 prompts, Bearer auth, tenant isolation, `/health` & `/downloads/{filename}` (`.mp4`/`.json`/`.jpg`/`.zip`/`.edl`).
 
 ## Configuration & Assets
 - `config.json` (`config.example.json` template): 10 sections (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `tiers`, `server`).
-- Defaults: `1080x1920@30fps`, `max_clips=8`, `clip_len_sec=30.0`, `default_mode=greenscreen`, `bg_music.preset=chill_ukulele`.
+- Defaults: `1080x1920@30fps`, `max_clips=8`, `clip_len_sec=30.0`, `default_mode=greenscreen` (`pip` alias), `caption_style=wordpop`, `safe_zone=universal`, `punch_zoom=true`, `bg_music.preset=chill_ukulele`, `encoder=auto`, `device=auto`.
 - 6 DMCA-safe BG presets: `chill_ukulele`, `cozy_lofi`, `ambient_brown`, `ambient_rain`, `comedy_gaming`, `dreamy_ambient`.
 - `assets/music/CATALOG.json` maps track keywords/subdirs to attribution credit templates written to `{stem}.meta.json`.
 
 ## Run & Verify
 - Verify: `uv run pytest -v` and `uv run quik-clip check --json`
 - Build wheel: `uv build` (distribution `quik-clip-mcp`, scripts `quik-clip`, `quik-clip-mcp`, `dropzone-clipper`, `dropzone-clipper-mcp`)
-- CLI: `uv run quik-clip run /abs/path/or/url --mode greenscreen --bg-preset cozy_lofi --export-kits`
+- CLI: `uv run quik-clip run /abs/path/or/url --mode pip --safe-zone universal --punch-zoom --caption-style wordpop --bg-preset cozy_lofi --export-kits`
+- Local Studio UI: `uv run quik-clip ui` (serves `http://127.0.0.1:8765`)
+- OBS Replay Watcher: `uv run quik-clip watch /path/to/replays --mode pip --export-kits`
 - MCP (local stdio): `uv run quik-clip-mcp` (or `uv run quik-clip mcp`)
-- MCP (remote Streamable HTTP): `QUIK_CLIP_API_KEYS_JSON='{"dz_key":{"user_id":"u1","tier":"pro"}}' QUIK_CLIP_PUBLIC_BASE_URL='https://clip.example.com' uv run quik-clip-mcp --transport streamable-http --host 0.0.0.0 --port 8000 --stateless`
-- Env vars: `QUIK_CLIP_HOME`, `QUIK_CLIP_CACHE`, `QUIK_CLIP_CONFIG`, `QUIK_CLIP_TRANSPORT`, `QUIK_CLIP_HOST`, `QUIK_CLIP_PORT`, `QUIK_CLIP_MCP_PATH`, `QUIK_CLIP_STATELESS_HTTP`, `QUIK_CLIP_PUBLIC_BASE_URL`, `QUIK_CLIP_API_KEYS_JSON` (all legacy `DROPZONE_*` aliases still supported).
+- MCP (remote Streamable HTTP): `QUIK_CLIP_API_KEYS_JSON='{"qc_key":{"user_id":"u1","tier":"pro"}}' QUIK_CLIP_PUBLIC_BASE_URL='https://clip.example.com' uv run quik-clip-mcp --transport streamable-http --host 0.0.0.0 --port 8000 --stateless`
+- Env vars: `QUIK_CLIP_HOME`, `QUIK_CLIP_CACHE`, `QUIK_CLIP_CONFIG`, `QUIK_CLIP_LLM_BASE_URL`, `QUIK_CLIP_LLM_MODEL`, `QUIK_CLIP_LLM_API_KEY`, `QUIK_CLIP_TRANSPORT`, `QUIK_CLIP_HOST`, `QUIK_CLIP_PORT`, `QUIK_CLIP_MCP_PATH`, `QUIK_CLIP_STATELESS_HTTP`, `QUIK_CLIP_PUBLIC_BASE_URL`, `QUIK_CLIP_API_KEYS_JSON` (legacy `DROPZONE_*` aliases still supported).
 
 ## Hard Invariants
-1. Never print to stdout in MCP or pipeline modules — log to stderr only (`log_err`).
-2. All MCP tools catch errors and return `{"error": "..."}` (keep `mode: str | None` so invalid modes return clean error dicts).
-3. Invoke external binaries via `argv` lists only (no `shell=True`).
-4. Pass `Config` explicitly (no mutable module globals); open/close SQLite connections inside each `JobQueue` call.
-5. Never commit API keys in `config.json`; redact `server.api_keys` from `get_config()` and `dropzone://config`; remote authenticated callers may only pass `http(s)` URLs and inspect their own jobs; `/downloads/` serves `.mp4`/`.json` only.
-6. DMCA-safe BG audio only (`assets/music/` tracks in `CATALOG.json` or FFmpeg `anoisesrc` fallback).
+1. Python compatibility: keep `requires-python = ">=3.12,<3.14"` aligned across `pyproject.toml` and dependencies.
+2. Never print to stdout in MCP or pipeline modules — log to stderr only (`log_err`), and never emit dangling cleaned-up temporary `ass` paths in stdout JSON.
+3. All MCP tools catch errors and return `{"error": "..."}` (keep `mode: str | None` so invalid modes return clean error dicts).
+4. Invoke external binaries via `argv` lists only (no `shell=True`).
+5. Pass `Config` explicitly (no mutable module globals); open/close SQLite connections inside each `JobQueue` call; persist `mode`, `cam_box`, and `score_breakdown` in `{stem}.meta.json`.
+6. Never commit API keys in `config.json`; redact `server.api_keys` from `get_config()` and `quikclip://config` / `dropzone://config`; remote authenticated callers may only pass `http(s)` URLs and inspect their own jobs; `/downloads/` serves `.mp4`/`.json`/`.jpg`/`.zip`/`.edl` only.
+7. DMCA-safe BG audio only (`assets/music/` tracks in `CATALOG.json` or FFmpeg `anoisesrc` fallback).

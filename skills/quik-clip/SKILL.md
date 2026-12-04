@@ -10,6 +10,8 @@ description: >-
 
 Use **QuiK-Clip** (`uvx quik-clip-mcp` / `uv tool install quik-clip-mcp` — live on PyPI) — a free, 100% local, open-source alternative to Powder.gg, OpusClip, and Eklipse — to clip finished 16:9 videos, YouTube/Twitch VODs, or local OBS recordings into post-ready 9:16 vertical shorts with 60 Hz YOLOv11-ByteTrack PCHIP tracking, rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 9:16 platform safe zones (`--safe-zone universal|tiktok|shorts|reels|none`), audio-peak cosine `sendcmd` punch-in zooms (`--punch-zoom` / `--no-punch-zoom`, `1.0x -> 1.14x`), 5 kinetic word-synced `.ass` caption presets (active-word bounce + power-word accent), DMCA-safe ducked background audio, FCPXML 1.10 / CMX 3600 EDL timelines, and cross-platform HW acceleration (`encoder: "auto"`, `device: "auto"` — NVENC, VideoToolbox, AMF, QSV, VAAPI, CPU `libx264`/`int8` fallback).
 
+> **Companion Specialist Agent:** see [`agents/clippy.md`](../../agents/clippy.md) for the Clippy specialist workflow, framing/audio guardrails, and delivery checks.
+
 ## MCP Workflow
 
 1. Call `get_version()` and `check_health()` to confirm version, GPU/HW encoder, FFmpeg, and model cache readiness.
@@ -55,3 +57,12 @@ quik-clip outputs [JOB_ID] --export-kits --json
 quik-clip mcp
 quik-clip mcp --transport streamable-http --host 0.0.0.0 --port 8000 --stateless
 ```
+
+## Clippy QA & Delivery Checklist
+
+Before delivering finished clips (see [`agents/clippy.md`](../../agents/clippy.md)):
+- **Geometry**: confirm `1080x1920`, `SAR 1:1` vertical output with no accidental stretch or facecam panning.
+- **Safe-zone clearance**: verify hooks, kinetic `.ass` captions, and rounded dual-bezel facecam PiP stay clear of platform UI dead zones (`--safe-zone universal` or target platform).
+- **Encoder & audio**: confirm clean HW encoding (`h264_nvenc` / `h264_videotoolbox` / `h264_amf` / `h264_qsv` / `h264_vaapi`, or clean `libx264` fallback) and `-14 LUFS` DMCA-safe audio (`CATALOG.json` track or `anoisesrc` fallback).
+- **Publish Kits**: confirm `.cover.jpg`, `.post.txt`, valid `.fcpxml`, `.edl`, and `.kit.zip` are present and non-empty when `--export-kits` / `export_kits=true`.
+- **Post copy**: deliver **one combined post description + hashtags block (3–4 hashtags max)** per clip alongside clip and Publish Kit paths/URLs.

@@ -2,7 +2,7 @@
   "name": "quik-clip",
   "version": "0.2.0",
   "displayName": "QuiK-Clip",
-  "description": "Packaged 16:9 to 9:16 gaming & livestream clipping pipeline (CLI + universal FastMCP server) with YOLOv11 tracking, karaoke captions, DMCA-safe ducked audio, Publish Kits, and NVENC.",
+  "description": "Local-first 16:9 to 9:16 stream clipper (CLI + FastMCP + Clippy agent) with cross-platform HW acceleration, 9:16 Safe Zones, 5 kinetic caption presets, Local Studio UI, OBS watcher, and FCPXML/EDL Publish Kits.",
   "author": {
     "name": "Kyr-69",
     "url": "https://github.com/Kyr-69"
@@ -10,6 +10,7 @@
   "homepage": "https://github.com/Kyr-69/QuiK-Clip",
   "repository": "https://github.com/Kyr-69/QuiK-Clip",
   "license": "MIT",
+  "agents": ["./agents/clippy.md"],
   "skills": ["./skills/quik-clip"],
   "mcpServers": "./.mcp.json"
 }
