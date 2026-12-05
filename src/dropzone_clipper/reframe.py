@@ -16,6 +16,47 @@ from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
 
 from .hw import detect_torch_device
+from .render import _escape_filter_path
+
+
+def _finalize_popen(
+    proc: subprocess.Popen[bytes],
+    *,
+    label: str,
+    aborted: bool = False,
+) -> None:
+    """Safely close pipes, drain stderr before waiting, and terminate on abort to prevent pipe deadlocks."""
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    if aborted and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    err_msg = ""
+    if proc.stderr is not None:
+        try:
+            err_msg = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        except OSError:
+            err_msg = ""
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+    rc = proc.wait()
+    if not aborted and rc != 0:
+        raise RuntimeError(f"{label} failed (exit {rc}): {err_msg}")
 
 
 def build_blur_stack_filter(
@@ -26,11 +67,12 @@ def build_blur_stack_filter(
 ) -> str:
     """16:9 sharp center overlay with 2px frame over darkened, blurred 9:16 background."""
     fg_w = max(64, (width - 4) & ~1)
+    fg_h = max(64, (height - 4) & ~1)
     return (
         "split=2[bg][fg];"
         f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
         f"crop={width}:{height},gblur=sigma={int(blur_radius)},eq=brightness={blur_brightness:.3f}[bg2];"
-        f"[fg]scale={fg_w}:-2:flags=lanczos,pad=iw+4:ih+4:2:2:color=0x1E1E24[fg2];"
+        f"[fg]scale={fg_w}:{fg_h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=iw+4:ih+4:2:2:color=0x1E1E24[fg2];"
         "[bg2][fg2]overlay=(W-w)/2:(H-h)/2,setsar=1"
     )
 
@@ -48,7 +90,10 @@ def build_split_stack_filter(
     if game_track_filter:
         game_chain = f"[game]{game_track_filter}[game2];"
     else:
-        game_chain = f"[game]scale=-2:{game_h}:flags=lanczos,crop={width}:{game_h}[game2];"
+        game_chain = (
+            f"[game]scale={width}:{game_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={width}:{game_h}[game2];"
+        )
     return (
         "split=2[cam][game];"
         f"[cam]crop={cw}:{ch}:{cx}:{cy},hqdn3d=1.5:1.5:3:3,scale={width}:{cam_h}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop={width}:{cam_h}:(iw-{width})/2:(ih-{cam_h})/2,cas=strength=0.55[cam2];"
@@ -82,19 +127,31 @@ def detect_dual_cam_regions(
     src_w: int,
     src_h: int,
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
-    """Detect side-by-side dual-cam split (e.g. Omegle) and trim any bottom bright UI bar."""
-    sample_t = start + min(duration * 0.5, 5.0)
-    cmd = [
-        "ffmpeg", "-v", "quiet", "-ss", f"{sample_t:.3f}", "-t", "1",
-        "-i", str(video_path), "-vf", "fps=1", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
-    ]
-    raw = subprocess.check_output(cmd)
+    """Detect side-by-side dual-cam split (e.g. Omegle) across 3 median-blended frames and trim bright UI bar."""
     frame_bytes = src_w * src_h * 3
+    eff_dur = max(0.2, float(duration))
+    sample_ts = [
+        start + min(eff_dur * frac, max(0.0, eff_dur - 0.05))
+        for frac in (0.2, 0.5, 0.8)
+    ]
+    grays: list[np.ndarray] = []
+    for sample_t in sample_ts:
+        cmd = [
+            "ffmpeg", "-v", "quiet", "-ss", f"{sample_t:.3f}",
+            "-i", str(video_path), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+        ]
+        try:
+            res = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+            if res.returncode == 0 and len(res.stdout) >= frame_bytes:
+                fr = np.frombuffer(res.stdout[:frame_bytes], dtype=np.uint8).reshape((src_h, src_w, 3))
+                grays.append(fr.mean(axis=2))
+        except (OSError, subprocess.SubprocessError):
+            continue
+
     content_h = src_h
     split_x = (src_w // 2) & ~1
-    if len(raw) >= frame_bytes:
-        fr = np.frombuffer(raw[:frame_bytes], dtype=np.uint8).reshape((src_h, src_w, 3))
-        gray = fr.mean(axis=2)
+    if grays:
+        gray = np.median(np.stack(grays, axis=0), axis=0)
         # Trim uniform bright bottom UI bar (e.g., Omegle chat/controls below cams)
         row_means = gray.mean(axis=1)
         row_stds = gray.std(axis=1)
@@ -102,12 +159,15 @@ def detect_dual_cam_regions(
             if row_means[y] > 215.0 and row_stds[y] < 55.0:
                 content_h = max(200, y & ~1)
                 break
-        # Refine vertical seam near center via column-gradient peak
+        # Refine vertical seam near center via column-gradient peak; fall back to src_w // 2 if weak
         lo = int(src_w * 0.45)
         hi = int(src_w * 0.55)
         col_prof = gray[:content_h, lo:hi].mean(axis=0)
-        seam_offset = int(np.argmax(np.abs(np.diff(col_prof))))
-        split_x = (lo + seam_offset) & ~1
+        if len(col_prof) >= 2:
+            grad = np.abs(np.diff(col_prof))
+            if float(grad.max()) >= 8.0:
+                seam_offset = int(np.argmax(grad))
+                split_x = (lo + seam_offset) & ~1
 
     left_box = (0, 0, split_x, content_h)
     right_x = min(src_w - 64, split_x + 2)
@@ -158,49 +218,55 @@ def detect_facecam_regions(
     }
     frames_buf: list[np.ndarray] = []
 
+    aborted = False
     try:
-        assert proc.stdout is not None
-        while True:
-            buf = proc.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            frame = np.frombuffer(buf, dtype=np.uint8).reshape((pipe_h, pipe_w, 3)).copy()
-            frames_buf.append(frame)
-            res = model.predict(frame, classes=[0], conf=0.28, device=torch_dev, verbose=False)
-            if not res or res[0].boxes is None or len(res[0].boxes) == 0:
-                continue
-            boxes = res[0].boxes.xyxy.cpu().numpy()
-            confs = res[0].boxes.conf.cpu().numpy()
-            per_bucket: dict[str, tuple[float, float, float, float, float]] = {}
-            for (x1, y1, x2, y2), conf in zip(boxes, confs):
-                bw, bh = x2 - x1, y2 - y1
-                area_ratio = (bw * bh) / float(pipe_w * pipe_h)
-                if not (0.006 <= area_ratio <= 0.12):
+        try:
+            assert proc.stdout is not None
+            while True:
+                buf = proc.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape((pipe_h, pipe_w, 3)).copy()
+                frames_buf.append(frame)
+        except Exception:
+            aborted = True
+            raise
+        finally:
+            _finalize_popen(proc, label="ffmpeg facecam decode", aborted=aborted)
+
+        if frames_buf:
+            batch_res = model.predict(frames_buf, classes=[0], conf=0.28, device=torch_dev, verbose=False)
+            for item_res in batch_res:
+                if item_res is None or item_res.boxes is None or len(item_res.boxes) == 0:
                     continue
-                if (bh / float(pipe_h)) > 0.42 or (bw / float(pipe_w)) > 0.30:
-                    continue
-                cx_n = 0.5 * (x1 + x2) / pipe_w
-                cy_n = 0.5 * (y1 + y2) / pipe_h
-                side = "L" if cx_n <= 0.28 else ("R" if cx_n >= 0.72 else "")
-                if not side:
-                    continue
-                vert = "T" if cy_n < 0.34 else ("M" if cy_n < 0.68 else "B")
-                bk = vert + side
-                c_val = float(conf)
-                if bk not in per_bucket or c_val > per_bucket[bk][4]:
-                    per_bucket[bk] = (float(x1), float(y1), float(x2), float(y2), c_val)
-            for bk, item in per_bucket.items():
-                buckets[bk].append(item)
+                boxes = item_res.boxes.xyxy.cpu().numpy()
+                confs = item_res.boxes.conf.cpu().numpy()
+                per_bucket: dict[str, tuple[float, float, float, float, float]] = {}
+                for (x1, y1, x2, y2), conf in zip(boxes, confs):
+                    bw, bh = x2 - x1, y2 - y1
+                    area_ratio = (bw * bh) / float(pipe_w * pipe_h)
+                    if not (0.006 <= area_ratio <= 0.12):
+                        continue
+                    if (bh / float(pipe_h)) > 0.42 or (bw / float(pipe_w)) > 0.30:
+                        continue
+                    cx_n = 0.5 * (x1 + x2) / pipe_w
+                    cy_n = 0.5 * (y1 + y2) / pipe_h
+                    side = "L" if cx_n <= 0.28 else ("R" if cx_n >= 0.72 else "")
+                    if not side:
+                        continue
+                    vert = "T" if cy_n < 0.34 else ("M" if cy_n < 0.68 else "B")
+                    bk = vert + side
+                    c_val = float(conf)
+                    if bk not in per_bucket or c_val > per_bucket[bk][4]:
+                        per_bucket[bk] = (float(x1), float(y1), float(x2), float(y2), c_val)
+                for bk, item in per_bucket.items():
+                    buckets[bk].append(item)
     finally:
-        rc = proc.wait()
-        err_msg = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
         if owns_model:
             del model
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg facecam decode failed (exit {rc}): {err_msg}")
 
     n_frames = max(1, len(frames_buf))
     min_hits = max(3, round(n_frames * 0.40))
@@ -247,7 +313,7 @@ def detect_facecam_regions(
         rx2 = int(np.clip(round(x2_s + pad_x), rx1 + 64, src_w)) & ~1
         ry2 = int(np.clip(round(y2_s + pad_bot), ry1 + 64, src_h)) & ~1
 
-        # Snap padded crop inward to any strong persistent static webcam border so gameplay doesn't bleed in
+        # Snap padded crop inward to any strong persistent static webcam border (top/bottom + left/right)
         if arr_frames is not None:
             mean_f = arr_frames.mean(axis=0)
             px_lo = int(np.clip(round(x1_s / scale_x), 0, pipe_w - 4))
@@ -268,6 +334,25 @@ def detect_facecam_regions(
                     snap_y2 = int(round((by_lo + int(np.argmax(gy_bot)) - 0.5) * scale_y)) & ~1
                     if ry1 + 64 <= snap_y2 < ry2:
                         ry2 = snap_y2
+
+            py_lo = int(np.clip(round(y1_s / scale_y), 0, pipe_h - 4))
+            py_hi = int(np.clip(round(y2_s / scale_y), py_lo + 4, pipe_h))
+            lx_lo = int(np.clip(round(rx1 / scale_x) - 2, 0, pipe_w - 2))
+            lx_hi = int(np.clip(round(x1_s / scale_x) + 2, lx_lo + 1, pipe_w - 1))
+            if lx_hi > lx_lo:
+                gx_left = np.abs(np.diff(mean_f[py_lo:py_hi, lx_lo : lx_hi + 1, :], axis=1)).mean(axis=(0, 2))
+                if len(gx_left) > 0 and float(gx_left.max()) >= 12.0:
+                    snap_x1 = int(round((lx_lo + int(np.argmax(gx_left)) + 1.5) * scale_x)) & ~1
+                    if rx1 < snap_x1 <= rx2 - 64:
+                        rx1 = snap_x1
+            rx_lo = int(np.clip(round(x2_s / scale_x) - 2, 0, pipe_w - 2))
+            rx_hi = int(np.clip(round(rx2 / scale_x) + 2, rx_lo + 1, pipe_w - 1))
+            if rx_hi > rx_lo:
+                gx_right = np.abs(np.diff(mean_f[py_lo:py_hi, rx_lo : rx_hi + 1, :], axis=1)).mean(axis=(0, 2))
+                if len(gx_right) > 0 and float(gx_right.max()) >= 12.0:
+                    snap_x2 = int(round((rx_lo + int(np.argmax(gx_right)) - 0.5) * scale_x)) & ~1
+                    if rx1 + 64 <= snap_x2 < rx2:
+                        rx2 = snap_x2
         rect = (rx1, ry1, rx2 - rx1, ry2 - ry1)
         bucket_rects[bk] = rect
         all_cam_boxes.append(rect)
@@ -327,15 +412,18 @@ def _box_overlaps_excluded(
     """Check if a candidate detection in source coords belongs to a stationary corner/edge cam or HUD icon."""
     cx = 0.5 * (x1 + x2)
     cy = 0.5 * (y1 + y2)
-    bw = x2 - x1
-    bh = y2 - y1
-    # Reject tiny edge HUD portraits / minimap icons
-    if (cx < src_w * 0.24 or cx > src_w * 0.76) and (bw * bh) < (src_w * src_h * 0.14):
-        return True
+    bw = max(0.0, x2 - x1)
+    bh = max(0.0, y2 - y1)
+    area_ratio = (bw * bh) / float(max(1, src_w * src_h))
     for ex, ey, ew, eh in excluded:
         pad = 24
         if (ex - pad) <= cx <= (ex + ew + pad) and (ey - pad) <= cy <= (ey + eh + pad):
             return True
+    # Only reject tiny (<1.5%) corner-pinned HUD artifacts (or edge HUD icons when excluded cams exist)
+    in_outer_x = cx < src_w * 0.24 or cx > src_w * 0.76
+    in_corner_y = cy < src_h * 0.24 or cy > src_h * 0.76
+    if in_outer_x and area_ratio < 0.015 and (bool(excluded) or in_corner_y):
+        return True
     return False
 
 
@@ -615,14 +703,14 @@ def plan_track_sendcmd(
     owns_model = model is None
     if owns_model:
         model = YOLO(str(model_path))
-    else:
-        model.predictor = None
     torch_dev = detect_torch_device()
 
     if exclude_boxes is None:
         detected_cam, exclude_boxes = detect_facecam_regions(video_path, start, duration, src_w, src_h, model_path, model=model)
         if primary_cam_box is None:
             primary_cam_box = detected_cam
+    # Reset predictor after facecam detection (and before tracking) so ByteTrack starts cleanly
+    model.predictor = None
 
     target_w = crop_w_override or round(src_h * out_w / out_h)
     target_w = min(src_w & ~1, target_w - (target_w % 2))
@@ -675,6 +763,7 @@ def plan_track_sendcmd(
     min_challenger_streak = max(2, int(sample_fps * 0.35))
     last_x = clean_center_x
 
+    aborted = False
     try:
         assert proc.stdout is not None
         while True:
@@ -686,7 +775,14 @@ def plan_track_sendcmd(
             t_prev_rel = (frame_idx - 1) / float(sample_fps)
             while cut_idx < len(local_cuts) and local_cuts[cut_idx] <= t_rel:
                 if frame_idx > 0 and local_cuts[cut_idx] > t_prev_rel:
-                    model.predictor = None
+                    pred = getattr(model, "predictor", None)
+                    trackers = getattr(pred, "trackers", None) if pred is not None else None
+                    if trackers:
+                        for trk in trackers:
+                            if hasattr(trk, "reset"):
+                                trk.reset()
+                    else:
+                        model.predictor = None
                     locked_id = None
                     lost_frames = 0
                     challenger_id = None
@@ -766,16 +862,18 @@ def plan_track_sendcmd(
             last_x = float(np.clip(chosen_x, clean_min_x, clean_max_x))
             raw_xs.append(last_x)
             frame_idx += 1
+    except Exception:
+        aborted = True
+        raise
     finally:
-        rc = proc.wait()
-        err_msg = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
-        if owns_model:
-            del model
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg track decode failed (exit {rc}): {err_msg}")
+        try:
+            _finalize_popen(proc, label="ffmpeg track decode", aborted=aborted)
+        finally:
+            if owns_model:
+                del model
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     if not raw_xs:
         raw_xs = [clean_center_x]
@@ -856,10 +954,8 @@ def plan_track_sendcmd(
     sendcmd_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     init_x = round(float(np.clip(segments[0][1], 0.0, float(max_x))), 2)
-    escaped_sendcmd = sendcmd_path.as_posix()
-    for ch in ("\\", ":", "'", ",", ";", "[", "]", "="):
-        escaped_sendcmd = escaped_sendcmd.replace(ch, f"\\{ch}")
-    return f"sendcmd=f={escaped_sendcmd},crop@reframe={target_w}:{target_h}:{init_x:.2f}:0,scale={out_w}:{out_h}:flags=lanczos,setsar=1"
+    escaped_sendcmd = _escape_filter_path(sendcmd_path)
+    return f"sendcmd=f={escaped_sendcmd},crop@reframe={target_w}:{target_h}:{init_x:.2f}:0:exact=1,scale={out_w}:{out_h}:flags=lanczos,setsar=1"
 
 
 def _rounded_rect_sdf(
@@ -886,28 +982,17 @@ def _rounded_rect_sdf(
     return outside + inside - r
 
 
-def render_greenscreen_cutout(
-    video_path: Path,
-    start: float,
-    duration: float,
+def _build_pip_masks(
     cam_box: tuple[int, int, int, int],
-    seg_model_path: Path,
-    output_mkv: Path,
-    fps: int = 60,
     target_height: int = 430,
-    batch_size: int = 32,
-    seg_model: Any = None,
-) -> Path:
-    """Render a clean rounded-rectangle facecam PiP overlay (pip / legacy greenscreen mode; studio dual bezel + dual-stage shadow) to BGRA FFV1 MKV."""
-    del seg_model_path, batch_size, seg_model  # Signature kept compatible; static mask needs no YOLO-seg.
-
+) -> dict[str, Any]:
+    """Compute smoothstep-AA rounded-rect geometry, dual-layer studio bezel, and dual-stage shadow masks."""
     cx, cy, cw, ch = cam_box
     eff_target_h = min(int(target_height), max(280, round(max(64, ch) * 1.42)))
     scale = eff_target_h / float(max(64, ch))
     out_w = max(64, round(cw * scale) & ~1)
     out_h = max(64, eff_target_h & ~1)
 
-    # Generous even shadow padding around the rounded PiP box so wide ambient blur never clips
     pad_left = 20
     pad_top = 16
     pad_right = 20
@@ -915,7 +1000,6 @@ def render_greenscreen_cutout(
     canvas_w = (out_w + pad_left + pad_right) & ~1
     canvas_h = (out_h + pad_top + pad_bottom) & ~1
 
-    # Precompute smoothstep-AA rounded-rectangle SDF, dual-layer studio bezel, and dual-stage shadow
     corner_radius = min(28.0, out_w * 0.20, out_h * 0.20)
     outer_rim_bgr = np.array([13.0, 11.0, 11.0], dtype=np.float32)  # #0B0B0D matte dark hairline
     inner_rim_bgr = np.array([245.0, 244.0, 244.0], dtype=np.float32)  # Cool off-white glass sheen
@@ -935,7 +1019,6 @@ def render_greenscreen_cutout(
     mid_alpha = _smoothstep_aa(sdf + 1.5)
     inner_alpha = _smoothstep_aa(sdf + 3.0)
 
-    # Outer 1.5px dark matte hairline rim (sdf in [-1.5, 0]) + inner 1.5px glass sheen rim (sdf in [-3.0, -1.5])
     outer_rim_cov = np.clip(box_alpha - mid_alpha, 0.0, 1.0)
     inner_rim_cov = np.clip(mid_alpha - inner_alpha, 0.0, 1.0)
 
@@ -947,7 +1030,6 @@ def render_greenscreen_cutout(
     inner_rim_a = inner_rim_cov * inner_rim_opacity
     cam_a = np.clip(box_alpha - outer_rim_a - inner_rim_a, 0.0, 1.0)
 
-    # Dual-stage drop shadow: tight contact shadow + wide soft ambient shadow, masked outside box_alpha
     sdf_sh1 = _rounded_rect_sdf(canvas_w, canvas_h, x0, y0 + 2.5, x1, y1 + 2.5, corner_radius)
     sh1_raw = _smoothstep_aa(sdf_sh1)
     s1 = np.clip(
@@ -967,21 +1049,103 @@ def render_greenscreen_cutout(
     sh_combined = 1.0 - (1.0 - s1) * (1.0 - s2)
     sh_only = np.clip(sh_combined * (1.0 - box_alpha), 0.0, 1.0)
 
-    # Premultiplied composite (cam + inner rim + outer rim + shadow) cleanly un-premultiplied by total_a
-    total_a = np.clip(box_alpha + sh_only, 0.0, 1.0)
-    alpha_u8 = np.clip(np.round(total_a * 255.0), 0.0, 255.0).astype(np.uint8)
-    inv_a = np.where(total_a > 1e-5, 1.0 / np.maximum(total_a, 1e-5), 0.0).astype(np.float32)
-
     static_premul = (
         inner_rim_a[:, :, None] * inner_rim_bgr[None, None, :]
         + outer_rim_a[:, :, None] * outer_rim_bgr[None, None, :]
         + sh_only[:, :, None] * shadow_bgr[None, None, :]
     )
-    static_straight = static_premul * inv_a[:, :, None]
+    return {
+        "cx": cx,
+        "cy": cy,
+        "cw": cw,
+        "ch": ch,
+        "out_w": out_w,
+        "out_h": out_h,
+        "canvas_w": canvas_w,
+        "canvas_h": canvas_h,
+        "pad_left": pad_left,
+        "pad_top": pad_top,
+        "box_alpha": box_alpha,
+        "cam_a": cam_a,
+        "outer_rim_a": outer_rim_a,
+        "inner_rim_a": inner_rim_a,
+        "sh_only": sh_only,
+        "static_premul": static_premul,
+    }
+
+
+def render_pip_overlay_assets(
+    cam_box: tuple[int, int, int, int],
+    work_dir: Path,
+    stem: str,
+    target_height: int = 430,
+) -> dict[str, Any]:
+    """Generate static grayscale rounded-rect alpha PNG + BGRA studio bezel/shadow PNG for single-pass FFmpeg PiP."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    m = _build_pip_masks(cam_box, target_height=target_height)
+
+    box_alpha_u8 = np.clip(np.round(m["box_alpha"] * 255.0), 0.0, 255.0).astype(np.uint8)
+    bezel_a = np.clip(m["outer_rim_a"] + m["inner_rim_a"] + m["sh_only"], 0.0, 1.0)
+    inv_bezel_a = np.where(bezel_a > 1e-5, 1.0 / np.maximum(bezel_a, 1e-5), 0.0).astype(np.float32)
+    bezel_straight = m["static_premul"] * inv_bezel_a[:, :, None]
+
+    bezel_bgra = np.zeros((m["canvas_h"], m["canvas_w"], 4), dtype=np.uint8)
+    bezel_bgra[:, :, :3] = np.clip(np.round(bezel_straight), 0.0, 255.0).astype(np.uint8)
+    bezel_bgra[:, :, 3] = np.clip(np.round(bezel_a * 255.0), 0.0, 255.0).astype(np.uint8)
+
+    alpha_png = work_dir / f"{stem}_pip_alpha.png"
+    bezel_png = work_dir / f"{stem}_pip_bezel.png"
+    if not cv2.imwrite(str(alpha_png), box_alpha_u8):
+        raise RuntimeError(f"Failed to write PiP alpha PNG: {alpha_png}")
+    if not cv2.imwrite(str(bezel_png), bezel_bgra):
+        raise RuntimeError(f"Failed to write PiP bezel PNG: {bezel_png}")
+
+    return {
+        "alpha_png": alpha_png,
+        "bezel_png": bezel_png,
+        "cx": m["cx"],
+        "cy": m["cy"],
+        "cw": m["cw"],
+        "ch": m["ch"],
+        "out_w": m["out_w"],
+        "out_h": m["out_h"],
+        "canvas_w": m["canvas_w"],
+        "canvas_h": m["canvas_h"],
+        "pad_left": m["pad_left"],
+        "pad_top": m["pad_top"],
+    }
+
+
+def render_greenscreen_cutout(
+    video_path: Path,
+    start: float,
+    duration: float,
+    cam_box: tuple[int, int, int, int],
+    seg_model_path: Path,
+    output_mkv: Path,
+    fps: int = 60,
+    target_height: int = 430,
+    batch_size: int = 32,
+    seg_model: Any = None,
+) -> Path:
+    """Render a clean rounded-rectangle facecam PiP overlay (pip / legacy greenscreen mode; studio dual bezel + dual-stage shadow) to BGRA FFV1 MKV."""
+    del seg_model_path, batch_size, seg_model  # Signature kept compatible; static mask needs no YOLO-seg.
+
+    m = _build_pip_masks(cam_box, target_height=target_height)
+    cx, cy, cw, ch = m["cx"], m["cy"], m["cw"], m["ch"]
+    out_w, out_h = m["out_w"], m["out_h"]
+    canvas_w, canvas_h = m["canvas_w"], m["canvas_h"]
+    pad_left, pad_top = m["pad_left"], m["pad_top"]
+
+    # Premultiplied composite (cam + inner rim + outer rim + shadow) cleanly un-premultiplied by total_a
+    total_a = np.clip(m["box_alpha"] + m["sh_only"], 0.0, 1.0)
+    alpha_u8 = np.clip(np.round(total_a * 255.0), 0.0, 255.0).astype(np.uint8)
+    inv_a = np.where(total_a > 1e-5, 1.0 / np.maximum(total_a, 1e-5), 0.0).astype(np.float32)
+    static_straight = m["static_premul"] * inv_a[:, :, None]
 
     y_slice = slice(pad_top, pad_top + out_h)
     x_slice = slice(pad_left, pad_left + out_w)
-    roi_cam_gain = (cam_a * inv_a)[y_slice, x_slice, None].astype(np.float32)
+    roi_cam_gain = (m["cam_a"] * inv_a)[y_slice, x_slice, None].astype(np.float32)
     roi_static_add = static_straight[y_slice, x_slice, :].astype(np.float32)
 
     # Decode cropped webcam ROI at full output FPS
@@ -1008,6 +1172,7 @@ def render_greenscreen_cutout(
     bgra[:, :, :3] = np.clip(np.round(static_straight), 0.0, 255.0).astype(np.uint8)
     bgra[:, :, 3] = alpha_u8
 
+    aborted = False
     try:
         assert dec_proc.stdout is not None
         assert enc_proc.stdin is not None
@@ -1019,17 +1184,22 @@ def render_greenscreen_cutout(
             comp = fr * roi_cam_gain + roi_static_add
             bgra[y_slice, x_slice, :3] = np.clip(comp, 0.0, 255.0).astype(np.uint8)
             enc_proc.stdin.write(bgra.tobytes())
+    except Exception:
+        aborted = True
+        raise
     finally:
-        if enc_proc.stdin:
-            enc_proc.stdin.close()
-        dec_rc = dec_proc.wait()
-        enc_rc = enc_proc.wait()
-        dec_err = dec_proc.stderr.read().decode("utf-8", errors="replace").strip() if dec_proc.stderr else ""
-        enc_err = enc_proc.stderr.read().decode("utf-8", errors="replace").strip() if enc_proc.stderr else ""
-        if dec_rc != 0:
-            raise RuntimeError(f"ffmpeg cutout decode failed (exit {dec_rc}): {dec_err}")
-        if enc_rc != 0:
-            raise RuntimeError(f"ffmpeg cutout encode failed (exit {enc_rc}): {enc_err}")
+        dec_err: Exception | None = None
+        try:
+            _finalize_popen(enc_proc, label="ffmpeg cutout encode", aborted=aborted)
+        except Exception as exc:
+            dec_err = exc
+        try:
+            _finalize_popen(dec_proc, label="ffmpeg cutout decode", aborted=aborted or (dec_err is not None))
+        except Exception as exc:
+            if dec_err is None:
+                dec_err = exc
+        if dec_err is not None and not aborted:
+            raise dec_err
 
     return output_mkv
 

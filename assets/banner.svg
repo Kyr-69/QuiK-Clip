@@ -36,7 +36,7 @@
       <!-- Eyebrow metadata line -->
       <g transform="translate(0, 0)">
         <circle cx="4" cy="6" r="3.5" fill="#FF0033"/>
-        <text x="16" y="10" fill="#A1A1AA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="500">v0.2.0</text>
+        <text x="16" y="10" fill="#A1A1AA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="500">v3.0.0</text>
         <text x="74" y="10" fill="#3F3F46" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">/</text>
         <text x="90" y="10" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">MIT Open Source</text>
         <text x="220" y="10" fill="#3F3F46" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">/</text>

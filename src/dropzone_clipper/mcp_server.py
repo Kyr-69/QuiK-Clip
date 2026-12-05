@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import os
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,7 +38,7 @@ from .pipeline import (
     render_segment as pipeline_render_segment,
 )
 from .publish_kit import build_publish_kit
-from .queue import JobQueue
+from .queue import JobQueue, _artifact_stem
 from .render import CAPTION_PRESETS, SAFE_ZONE_PROFILES
 from .signals import find_chat_file
 
@@ -49,7 +51,10 @@ _DOWNLOAD_MEDIA_TYPES = {
     ".jpg": "image/jpeg",
     ".zip": "application/zip",
     ".edl": "text/plain",
+    ".fcpxml": "application/xml",
+    ".txt": "text/plain; charset=utf-8",
 }
+_RENDER_SEGMENT_LOCK = threading.Lock()
 _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".flv", ".ts", ".m4v"}
 _REMOTE_URL_ERROR = "Remote authenticated callers must provide an http(s) URL"
 _REMOTE_LOCAL_SCAN_ERROR = "list_recordings is disabled for remote authenticated callers"
@@ -133,6 +138,17 @@ _WRITE_CANCEL = ToolAnnotations(
 )
 
 
+def _verify_api_key(token: str, api_keys: dict[str, dict[str, str]]) -> dict[str, str] | None:
+    """Constant-time API key lookup via hmac.compare_digest."""
+    if not token or not api_keys:
+        return None
+    matched: dict[str, str] | None = None
+    for candidate, meta in api_keys.items():
+        if hmac.compare_digest(token, candidate):
+            matched = meta
+    return matched
+
+
 class ApiKeyTokenVerifier(TokenVerifier):
     """Bearer API-key verifier mapping tokens to bound user_id claims."""
 
@@ -140,7 +156,7 @@ class ApiKeyTokenVerifier(TokenVerifier):
         self._api_keys = api_keys
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        entry = self._api_keys.get(token)
+        entry = _verify_api_key(token, self._api_keys)
         if entry is None:
             return None
         user_id = str(entry.get("user_id", "default"))
@@ -301,6 +317,15 @@ def _attach_download_urls(payload: dict[str, Any], public_base_url: str) -> dict
         kit_path = item.get("kit_path")
         if isinstance(kit_path, str) and kit_path:
             item["kit_download_url"] = f"{base}/downloads/{Path(kit_path).name}"
+        edl_path = item.get("edl") or item.get("edl_path")
+        if isinstance(edl_path, str) and edl_path:
+            item["edl_download_url"] = f"{base}/downloads/{Path(edl_path).name}"
+        fcpxml_path = item.get("fcpxml") or item.get("fcpxml_path")
+        if isinstance(fcpxml_path, str) and fcpxml_path:
+            item["fcpxml_download_url"] = f"{base}/downloads/{Path(fcpxml_path).name}"
+        post_path = item.get("post_file")
+        if isinstance(post_path, str) and post_path:
+            item["post_text_download_url"] = f"{base}/downloads/{Path(post_path).name}"
 
     _enrich_clip(payload)
     res = payload.get("result")
@@ -395,6 +420,24 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         auth=auth_settings,
     )
     job_queue = queue or JobQueue(config)
+    segment_owners: dict[str, set[str]] = {}
+    segment_owners_lock = threading.Lock()
+
+    def _record_segment_owner(user_id: str, result: dict[str, Any]) -> None:
+        if not user_id or not isinstance(result, dict):
+            return
+        keys = ("clip", "mp4", "meta", "cover", "kit_path", "edl", "edl_path", "fcpxml", "fcpxml_path", "post_file")
+        with segment_owners_lock:
+            for k in keys:
+                val = result.get(k)
+                if isinstance(val, str) and val:
+                    stem = _artifact_stem(Path(val).name)
+                    segment_owners.setdefault(stem, set()).add(user_id)
+
+    def _lookup_segment_owners(filename: str) -> set[str]:
+        stem = _artifact_stem(Path(filename).name)
+        with segment_owners_lock:
+            return set(segment_owners.get(stem, set()))
 
     @server.custom_route("/health", methods=["GET"])
     async def http_health(_request: Request) -> Response:
@@ -402,6 +445,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
 
     @server.custom_route("/downloads/{filename}", methods=["GET"])
     async def http_download(request: Request) -> Response:
+        caller_user_id: str | None = None
         if api_keys:
             auth_hdr = request.headers.get("authorization", "")
             token = ""
@@ -409,8 +453,10 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 token = auth_hdr[7:].strip()
             else:
                 token = request.query_params.get("token", "").strip()
-            if not token or token not in api_keys:
+            key_meta = _verify_api_key(token, api_keys)
+            if key_meta is None:
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            caller_user_id = str(key_meta.get("user_id", "default"))
 
         filename = request.path_params.get("filename", "")
         if not filename or "/" in filename or "\\" in filename or ".." in filename:
@@ -421,11 +467,19 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         if not target.is_relative_to(out_dir):
             return JSONResponse({"error": "Invalid path"}, status_code=400)
 
-        media_type = _DOWNLOAD_MEDIA_TYPES.get(target.suffix.lower())
-        if media_type is None:
+        ext = target.suffix.lower()
+        media_type = _DOWNLOAD_MEDIA_TYPES.get(ext)
+        if media_type is None or (ext == ".txt" and not target.name.lower().endswith(".post.txt")):
             return JSONResponse({"error": "Unsupported file type"}, status_code=400)
         if not target.is_file():
             return JSONResponse({"error": "File not found"}, status_code=404)
+
+        if caller_user_id is not None:
+            owners = await asyncio.to_thread(job_queue.find_artifact_owners, target.name)
+            owners |= _lookup_segment_owners(target.name)
+            if owners and caller_user_id not in owners:
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+
         return FileResponse(target, media_type=media_type, filename=target.name)
 
     # Resources (canonical quikclip:// + backwards-compatible dropzone://)
@@ -757,13 +811,18 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 clips = res["result"].get("clips")
                 if isinstance(clips, list):
                     def _ensure_kits() -> None:
+                        changed = False
                         for clip_item in clips:
                             if isinstance(clip_item, dict) and not clip_item.get("kit_path"):
                                 kit = build_publish_kit(
                                     clip_item,
                                     default_hashtags=config.render.default_hashtags,
                                 )
-                                clip_item.update(kit)
+                                if kit:
+                                    clip_item.update(kit)
+                                    changed = True
+                        if changed:
+                            job_queue.update_result_json(clean_id, res["result"])
 
                     await asyncio.to_thread(_ensure_kits)
 
@@ -917,7 +976,8 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         """Synchronously render one [start, end] 9:16 vertical clip. Returns {ok, clip, download_url?, meta, music_credit, start, end, hook, mode, kit_path?} or {error}."""
         try:
-            if get_access_token() is not None and not _is_http_url(source):
+            tok = get_access_token()
+            if tok is not None and not _is_http_url(source):
                 return {"error": _REMOTE_URL_ERROR}
             eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
             if mode_err is not None or eff_mode is None:
@@ -930,19 +990,25 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             )
             if opt_err is not None:
                 return {"error": opt_err}
-            res = await asyncio.to_thread(
-                pipeline_render_segment,
-                source,
-                float(start),
-                float(end),
-                config,
-                mode=eff_mode,
-                hook=hook,
-                bg_music=bg_music,
-                require_absolute_local=True,
-                overrides=eff_overrides,
-                export_kits=bool(export_kits),
-            )
+
+            def _locked_render() -> dict[str, Any]:
+                with _RENDER_SEGMENT_LOCK:
+                    return pipeline_render_segment(
+                        source,
+                        float(start),
+                        float(end),
+                        config,
+                        mode=eff_mode,
+                        hook=hook,
+                        bg_music=bg_music,
+                        require_absolute_local=True,
+                        overrides=eff_overrides,
+                        export_kits=bool(export_kits),
+                    )
+
+            res = await asyncio.to_thread(_locked_render)
+            if tok is not None and isinstance(res, dict) and res.get("ok"):
+                _record_segment_owner(_token_user_id(tok) or "default", res)
             return _attach_download_urls(res, config.server.public_base_url)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}

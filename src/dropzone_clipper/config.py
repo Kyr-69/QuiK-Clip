@@ -51,7 +51,6 @@ class DetectionConfig:
         "clip that",
         "wait what",
         "clutch",
-        "bro",
         "wtf",
     )
     filler_words: tuple[str, ...] = DEFAULT_FILLER_WORDS
@@ -246,7 +245,7 @@ def resolve_bg_music_config(bg: BgMusicConfig) -> BgMusicConfig:
     lp_hz = p.lowpass_hz if bg.eq.lowpass_hz == BgEqConfig.lowpass_hz else bg.eq.lowpass_hz
     amb_type = p.ambient_type if bg.ambient_fallback.type == AmbientFallbackConfig.type else bg.ambient_fallback.type
     amb_vol = p.ambient_volume if bg.ambient_fallback.volume == AmbientFallbackConfig.volume else bg.ambient_fallback.volume
-    amb_lp = p.lowpass_hz if bg.ambient_fallback.lowpass_hz == AmbientFallbackConfig.lowpass_hz else bg.ambient_fallback.lowpass_hz
+    amb_lp = bg.ambient_fallback.lowpass_hz
     duck_ratio = p.ducking_ratio if bg.ducking.ratio == DuckingConfig.ratio else bg.ducking.ratio
     return BgMusicConfig(
         enabled=bg.enabled,
@@ -343,7 +342,7 @@ class Config:
     queue: QueueConfig = field(default_factory=QueueConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
-    root_dir: Path = DEFAULT_ROOT_DIR
+    root_dir: Path = field(default_factory=get_data_root)
 
     def resolve_path(self, raw: str | Path) -> Path:
         p = Path(raw)
@@ -813,8 +812,9 @@ def load_config(
     data: dict[str, Any] = {}
     if path is not None:
         cfg_path = Path(path)
-        if cfg_path.exists():
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Config file not found: {cfg_path}")
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
     else:
         default_cfg = base_root / "config.json"
         if default_cfg.exists():

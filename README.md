@@ -49,12 +49,12 @@
 
 - **Multi-Signal, Voice Bookmarks & Emote-Weighted Chat Detection** — Combines 1s-bin RMS dBFS & spectral centroid peaks, `faster-whisper` transcripts (`large-v3-turbo` default + Silero VAD), `PySceneDetect` cuts, YouTube most-replayed heatmaps, **emote-weighted bot-filtered chat spikes** (weights hype emotes like `KEKW`, `LUL`, `POG`, `CLUTCH`, `💀`, `🔥` 2.5–3× while filtering bot authors such as `Nightbot`/`StreamElements` and `!commands`), and **voice-triggered `"Clip It!"` bookmarks** (saying *"clip that"*, *"clip it"*, or *"save that"* on stream auto-anchors `[t-24s, t+3.5s]` at top priority). Optionally set `QUIK_CLIP_LLM_BASE_URL` + `QUIK_CLIP_LLM_MODEL` (local Ollama, OpenAI, DeepSeek, or Gemini) to pick complete funny/clutch story arcs and hooks automatically.
 - **Clean Cuts, Auto Hooks & Virality Score (0–100)** — Sliding-window scoring (`0.65*mean + 0.35*peak`) snapped to natural sentence boundaries and scene cuts, filler-filtered auto-derived hook headlines, and a transparent **Virality Score (0–100)** breakdown (`energy`, `hook`, `chat`, `voice_bookmark`) surfaced in CLI JSON, MCP responses, and Studio UI cards.
-- **5 Ready-to-Post 9:16 Clip Styles & Audio-Peak Punch-In Zooms** — Automatic facecam detection, studio rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 60 Hz YOLOv11n + ByteTrack PCHIP panning, cam+game split, cinema blur, two-speaker splits, and **audio-peak punch-in zooms** (`--punch-zoom` / `--no-punch-zoom`) delivering smooth single-pass cosine `sendcmd` zoom pulses (`1.0x -> 1.14x`) on energy spikes.
+- **5 Ready-to-Post 9:16 Clip Styles & Audio-Peak Punch-In Zooms** — Automatic facecam detection, single-pass PNG-masked studio rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 60 Hz YOLOv11n + ByteTrack PCHIP panning, cam+game split, cinema blur, two-speaker splits, automatic HDR10/HLG-to-SDR BT.709 tonemapping, and **audio-peak punch-in zooms** (`--punch-zoom` / `--no-punch-zoom`) delivering smooth single-pass cosine `sendcmd` zoom pulses (`1.0x -> 1.14x`) on energy spikes.
 - **Kinetic ASS Captions, Power-Word Emphasis & 9:16 Platform Safe Zones** — 5 pause/punctuation-aware word-synced `.ass` karaoke presets (`--caption-style`: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`) using bundled `Fira Sans` with **kinetic word bounce** (active-word scale pop) and **power-word emphasis** (contrasting accent color on numbers, exclamations, and power words), **9:16 platform safe zones** (`--safe-zone universal|tiktok|shorts|reels|none`) protecting hooks, captions, and facecam PiP from TikTok/Reels/Shorts UI bars, plus optional HyperFrames GSAP transparent VP9 hook overlays.
 - **Local Studio Web UI (`quik-clip ui`)** — Offline dark NLE workbench on `127.0.0.1:8765` with URL/local picker, interactive drag-to-select facecam box preview, **interactive Safe-Zone dead-zone overlay toggle**, Virality Score breakdown cards, live progress, 9:16 playback, and Publish Kit downloads.
 - **OBS Replay Buffer Auto-Clipper (`quik-clip watch`)** — Watches your replay folder (e.g. `quik-clip watch ~/Videos/Replays`) and auto-renders 9:16 clips + Publish Kits in the background whenever you save a replay.
-- **NLE Publish Kits & DMCA-Safe Mastering** — Publish Kits bundle `.cover.jpg`, `.post.txt`, **FCPXML 1.10** (`.fcpxml`) and **CMX 3600 EDL** (`.edl`) timelines for DaVinci Resolve, Final Cut Pro, and Premiere Pro — paired with 6 sidechain-ducked DMCA-safe audio presets (`anoisesrc` ambient fallback, `CATALOG.json` attribution credits in `{stem}.meta.json`, `-14 LUFS` `48 kHz` AAC mastering).
-- **Cross-Platform HW Acceleration & Universal MCP** — `encoder: "auto"` and `device: "auto"` auto-detect NVIDIA NVENC/CUDA, Apple Silicon VideoToolbox/MPS, AMD AMF/VAAPI, Intel QSV, and CPU `libx264`/`int8` fallback, backed by a FastMCP server (`stdio`, `streamable-http`, `sse`) with SQLite WAL job queueing and optional Bearer API-key user isolation.
+- **NLE Publish Kits & DMCA-Safe Mastering** — Publish Kits bundle `.cover.jpg`, `.post.txt`, **FCPXML 1.10** (`.fcpxml`) and clip-relative **CMX 3600 EDL** (`.edl`) timelines for DaVinci Resolve, Final Cut Pro, and Premiere Pro — paired with 6 sidechain-ducked DMCA-safe audio presets (`anoisesrc` ambient fallback, `CATALOG.json` attribution credits in `{stem}.meta.json`, true 2-pass `-14 LUFS` `48 kHz` AAC mastering).
+- **Cross-Platform HW Acceleration & Universal MCP** — `encoder: "auto"` and `device: "auto"` run live FFmpeg HW encoder probes for NVIDIA NVENC/CUDA, Apple Silicon VideoToolbox/MPS, AMD AMF/VAAPI, Intel QSV, and CPU `libx264`/`int8` fallback, backed by a FastMCP server (`stdio`, `streamable-http`, `sse`), SQLite WAL job queueing, optional Bearer API-key user isolation, and `quik-clip clean` scratch cache pruning.
 
 ---
 
@@ -92,8 +92,8 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
 | [Dockerfile](Dockerfile) | Slim self-hosted container running `quik-clip-mcp` over Streamable HTTP with `/health` |
 | [config.example.json](config.example.json) | 9-section config template (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `server`) |
 | [assets/music/CATALOG.json](assets/music/CATALOG.json) | DMCA-safe music pack attribution catalog (also bundled in wheel `data/music/`) |
-| [clip.py](clip.py) | Repo-root CLI wrapper calling `dropzone_clipper:main` (`check`, `ingest`, `detect`, `run`, `outputs`, `ui`, `watch`, `mcp`) |
-| [src/dropzone_clipper/__init__.py](src/dropzone_clipper/__init__.py) | `quik-clip` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `ui`, `watch`, `mcp`, `--caption-style`, `--json`, `--version`, `--export-kits`, `--fresh`) |
+| [clip.py](clip.py) | Repo-root CLI wrapper calling `dropzone_clipper:main` (`check`, `ingest`, `detect`, `run`, `outputs`, `clean`, `ui`, `watch`, `mcp`) |
+| [src/dropzone_clipper/__init__.py](src/dropzone_clipper/__init__.py) | `quik-clip` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `clean`, `ui`, `watch`, `mcp`, `--caption-style`, `--json`, `--version`, `--export-kits`, `--fresh`) |
 | [src/dropzone_clipper/paths.py](src/dropzone_clipper/paths.py) | Relocatable `QUIK_CLIP_HOME` / XDG data + model cache + `importlib.resources` bundled fonts/catalog resolver |
 | [src/dropzone_clipper/resume.py](src/dropzone_clipper/resume.py) | `pipeline_stamp.json` stage-artifact resume and `--fresh` cache invalidation |
 | [src/dropzone_clipper/publish_kit.py](src/dropzone_clipper/publish_kit.py) | Cover frame (`.cover.jpg`), post copy (`.post.txt`), FCPXML 1.10 (`.fcpxml`), CMX 3600 EDL (`.edl`), and Publish Kit (`.kit.zip`) generator |
@@ -130,6 +130,9 @@ quik-clip ui
 
 # Watch OBS Replay Buffer saves and auto-render 9:16 clips + Publish Kits
 quik-clip watch ~/Videos/Replays --mode pip --export-kits
+
+# Prune stale work_dir scratch files (preserves SQLite jobs DB & watcher state)
+quik-clip clean --max-age-days 7 --dry-run
 ```
 
 <details>

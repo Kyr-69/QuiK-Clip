@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import DEFAULT_ROOT_DIR, apply_overrides, load_config
 from .paths import PACKAGE_DIST_NAME, get_version
-from .pipeline import check_environment, detect_highlights, run_pipeline
+from .pipeline import check_environment, clean_work_dir, detect_highlights, run_pipeline
 from .publish_kit import build_publish_kit
 from .queue import JobQueue
 
@@ -179,9 +179,9 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 def cmd_outputs(args: argparse.Namespace) -> None:
     cfg = load_config(getattr(args, "config", None))
-    queue = JobQueue(cfg)
-    try:
-        if args.job_id:
+    if args.job_id:
+        queue = JobQueue(cfg, recover_orphans=False)
+        try:
             res = queue.get_status(args.job_id)
             if "error" in res:
                 if args.json:
@@ -191,9 +191,13 @@ def cmd_outputs(args: argparse.Namespace) -> None:
                 raise SystemExit(1)
             clips = (res.get("result") or {}).get("clips") if isinstance(res.get("result"), dict) else []
             if args.export_kits and isinstance(clips, list):
+                changed = False
                 for item in clips:
                     if isinstance(item, dict) and not item.get("kit_path"):
                         item.update(build_publish_kit(item, default_hashtags=cfg.render.default_hashtags))
+                        changed = True
+                if changed and isinstance(res.get("result"), dict):
+                    queue.update_result_json(args.job_id, res["result"])
             if args.json:
                 print(json.dumps(res, indent=2))
                 return
@@ -202,39 +206,68 @@ def cmd_outputs(args: argparse.Namespace) -> None:
                 kit = f" kit={item['kit_path']}" if item.get("kit_path") else ""
                 print(f"  - {item.get('clip')}{kit}")
             return
+        finally:
+            queue.shutdown(wait=False)
 
-        # List rendered clips in output_dir when no job_id is specified
-        out_dir = Path(args.output_dir) if args.output_dir else cfg.resolve_path(cfg.paths.output_dir)
-        mp4s = sorted(out_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True) if out_dir.is_dir() else []
-        items: list[dict[str, Any]] = []
-        for mp4 in mp4s[: args.limit]:
-            meta_p = mp4.with_suffix(".meta.json")
-            entry: dict[str, Any] = {"clip": str(mp4), "meta": str(meta_p) if meta_p.is_file() else None}
-            if meta_p.is_file():
-                try:
-                    mdata = json.loads(meta_p.read_text(encoding="utf-8"))
-                    entry["hook"] = mdata.get("hook", "")
-                    entry["music_credit"] = mdata.get("music_credit")
-                except (OSError, json.JSONDecodeError):
-                    pass
-            if args.export_kits:
-                entry.update(build_publish_kit(entry, default_hashtags=cfg.render.default_hashtags))
-            items.append(entry)
-        payload = {"ok": True, "output_dir": str(out_dir), "clips": items}
-        if args.json:
-            print(json.dumps(payload, indent=2))
-            return
-        for item in items:
-            kit = f" kit={item['kit_path']}" if item.get("kit_path") else ""
-            print(f"- {item['clip']}{kit}")
-    finally:
-        queue.shutdown(wait=False)
+    # List rendered clips in output_dir when no job_id is specified (no JobQueue/SQLite touched)
+    limit = max(1, int(args.limit))
+    out_dir = Path(args.output_dir) if args.output_dir else cfg.resolve_path(cfg.paths.output_dir)
+    mp4_entries: list[tuple[float, Path]] = []
+    if out_dir.is_dir():
+        for p in out_dir.glob("*.mp4"):
+            try:
+                mp4_entries.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+    mp4_entries.sort(key=lambda pair: pair[0], reverse=True)
+    mp4s = [p for _, p in mp4_entries[:limit]]
+
+    items: list[dict[str, Any]] = []
+    for mp4 in mp4s:
+        meta_p = mp4.with_suffix(".meta.json")
+        entry: dict[str, Any] = {"clip": str(mp4), "meta": str(meta_p) if meta_p.is_file() else None}
+        if meta_p.is_file():
+            try:
+                mdata = json.loads(meta_p.read_text(encoding="utf-8"))
+                entry["hook"] = mdata.get("hook", "")
+                entry["music_credit"] = mdata.get("music_credit")
+            except (OSError, json.JSONDecodeError):
+                pass
+        if args.export_kits:
+            entry.update(build_publish_kit(entry, default_hashtags=cfg.render.default_hashtags))
+        items.append(entry)
+    payload = {"ok": True, "output_dir": str(out_dir), "clips": items}
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return
+    for item in items:
+        kit = f" kit={item['kit_path']}" if item.get("kit_path") else ""
+        print(f"- {item['clip']}{kit}")
+
+
+def cmd_clean(args: argparse.Namespace) -> None:
+    cfg = load_config(getattr(args, "config", None))
+    wdir = Path(args.work_dir) if getattr(args, "work_dir", None) else cfg.resolve_path(cfg.paths.work_dir)
+    res = clean_work_dir(
+        wdir,
+        max_age_days=float(args.max_age_days),
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return
+    action = "Would remove" if res["dry_run"] else "Removed"
+    mb = res["freed_bytes"] / (1024 * 1024)
+    print(f"{action} {res['removed_count']} scratch file(s) ({mb:.2f} MB) in {res['work_dir']}")
 
 
 def cmd_watch(args: argparse.Namespace) -> None:
     from .watcher import watch_folder
 
     cfg = load_config(getattr(args, "config", None))
+    cli_ov = build_cli_overrides(args)
+    if cli_ov:
+        cfg = apply_overrides(cfg, cli_ov)
     results = watch_folder(
         Path(args.folder),
         cfg,
@@ -244,6 +277,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
         export_kits=not bool(args.no_kits),
         bg_preset=args.bg_preset,
         caption_preset=args.caption_style,
+        cam_box=str(getattr(args, "cam_box", "") or ""),
+        no_asr=bool(getattr(args, "no_asr", False)),
         poll_interval=args.poll,
         settle_sec=args.settle,
         process_existing=bool(args.process_existing),
@@ -351,6 +386,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_out.add_argument("--export-kits", action="store_true", help="Generate Publish Kits (.cover.jpg, .post.txt, .kit.zip)")
     p_out.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
+    p_clean = sub.add_parser("clean", help="Remove stale scratch files from work_dir while preserving SQLite DB and watcher state")
+    p_clean.add_argument("--config", default=None, help="Optional path to config.json")
+    p_clean.add_argument("--work-dir", default=None, help="Override work directory to clean")
+    p_clean.add_argument("--max-age-days", type=float, default=7.0, help="Remove scratch files older than N days (0 removes all)")
+    p_clean.add_argument("--dry-run", action="store_true", help="List files that would be removed without deleting them")
+    p_clean.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     p_watch = sub.add_parser("watch", help="OBS Replay Buffer / folder auto-clipper")
     p_watch.add_argument("folder", help="Local folder to watch for new video captures")
     p_watch.add_argument("--config", default=None, help="Optional path to config.json")
@@ -361,6 +403,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Caption style preset",
     )
+    p_watch.add_argument(
+        "--safe-zone",
+        choices=["universal", "tiktok", "shorts", "reels", "none"],
+        default=None,
+        help="9:16 platform UI safe-zone profile for captions and facecam placement",
+    )
+    p_watch.add_argument(
+        "--punch-zoom",
+        action="store_true",
+        help="Enable dynamic audio-peak punch-in zooms during tracking",
+    )
+    p_watch.add_argument(
+        "--no-punch-zoom",
+        action="store_true",
+        help="Disable dynamic audio-peak punch-in zooms during tracking",
+    )
+    p_watch.add_argument("--cam-box", default="", help="Webcam crop x,y,w,h for split/greenscreen mode")
+    p_watch.add_argument("--no-asr", action="store_true", help="Skip Whisper transcription")
     p_watch.add_argument("--len", type=float, default=None, help="Target clip length in seconds")
     p_watch.add_argument("--top", type=int, default=1, help="Max clips to render per capture")
     p_watch.add_argument("--bg-preset", default=None, help="Background music / ambient preset name")
@@ -396,18 +456,27 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "check":
         cmd_check(as_json=args.json, config_path=args.config)
     elif args.command == "ingest":
-        cfg = load_config(args.config)
-        path = cmd_ingest(args.url, cfg.resolve_path(cfg.paths.input_dir), section=args.section)
-        if args.json:
-            print(json.dumps({"ok": True, "path": str(path)}))
-        else:
-            print(f"Downloaded: {path}")
+        try:
+            cfg = load_config(args.config)
+            path = cmd_ingest(args.url, cfg.resolve_path(cfg.paths.input_dir), section=args.section)
+            if args.json:
+                print(json.dumps({"ok": True, "path": str(path)}))
+            else:
+                print(f"Downloaded: {path}")
+        except Exception as exc:  # noqa: BLE001
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
     elif args.command == "detect":
         cmd_detect(args)
     elif args.command == "run":
         cmd_run(args)
     elif args.command == "outputs":
         cmd_outputs(args)
+    elif args.command == "clean":
+        cmd_clean(args)
     elif args.command == "watch":
         cmd_watch(args)
     elif args.command == "ui":

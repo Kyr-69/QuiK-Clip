@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
+import sys
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,6 +15,34 @@ import numpy as np
 
 from .config import DetectionConfig
 from .signals import WordTiming, merge_subwords
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*\Z", flags=re.IGNORECASE | re.DOTALL)
+
+
+def log_err(msg: str) -> None:
+    """Write diagnostic logs to stderr only so stdio MCP remains uncorrupted."""
+    sys.stderr.write(f"{msg.rstrip()}\n")
+    sys.stderr.flush()
+
+
+def _strip_think_blocks(text: str) -> str:
+    """Remove <think>...</think> reasoning blocks emitted by reasoning models."""
+    cleaned = _THINK_BLOCK_RE.sub("", text or "")
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _robust_scale(values: np.ndarray) -> tuple[float, float]:
+    """Return (median, robust_scale) using MAD with fallback to std or 1.0."""
+    if values.size == 0:
+        return 0.0, 1.0
+    med = float(np.median(values))
+    mad = float(np.median(np.abs(values - med)))
+    if mad > 1e-6:
+        return med, 1.4826 * mad
+    std = float(np.std(values))
+    return med, (std if std > 1e-6 else 1.0)
 
 CLIP_TRIGGER_PHRASES: tuple[str, ...] = (
     "clip that",
@@ -53,6 +83,85 @@ def _nearest_snap(target: float, anchors: list[float], max_delta: float = 0.8) -
             best = a
             best_dist = dist
     return round(best, 3)
+
+
+def _nearest_snap_bounded(
+    target: float,
+    anchors: list[float],
+    lo: float,
+    hi: float,
+    max_delta: float = 1.0,
+) -> float:
+    best = target
+    best_dist = max_delta
+    for a in anchors:
+        if a < lo - 1e-9 or a > hi + 1e-9:
+            continue
+        dist = abs(a - target)
+        if dist < best_dist:
+            best = a
+            best_dist = dist
+    return round(max(lo, min(hi, best)), 3)
+
+
+def _clamp_and_snap_window(
+    start: float,
+    end: float,
+    duration: float,
+    min_dur: float,
+    max_dur: float,
+    sorted_starts: list[float],
+    sorted_ends: list[float],
+    merged_words: list[WordTiming],
+    snap_to_sentence: bool,
+    snap_max_delta: float,
+) -> tuple[float, float]:
+    """Clamp [start, end] into [min_dur, max_dur] without slicing mid-word when snapping is enabled."""
+    start = max(0.0, min(duration, start))
+    end = max(start, min(duration, end))
+
+    if (end - start) > max_dur:
+        clamped_end = min(duration, start + max_dur)
+        if snap_to_sentence and sorted_ends:
+            lo_e = min(clamped_end, start + min_dur)
+            end = _nearest_snap_bounded(clamped_end, sorted_ends, lo_e, clamped_end, max_delta=snap_max_delta)
+        else:
+            end = clamped_end
+
+    if (end - start) < min_dur and duration >= min_dur:
+        clamped_end = min(duration, start + min_dur)
+        if snap_to_sentence and sorted_ends and clamped_end - start >= min_dur - 1e-6:
+            hi_e = min(duration, start + max_dur)
+            end = _nearest_snap_bounded(clamped_end, sorted_ends, clamped_end, hi_e, max_delta=snap_max_delta)
+        else:
+            end = clamped_end
+        if (end - start) < min_dur:
+            clamped_start = max(0.0, end - min_dur)
+            if snap_to_sentence and sorted_starts:
+                lo_s = max(0.0, end - max_dur)
+                start = _nearest_snap_bounded(clamped_start, sorted_starts, lo_s, clamped_start, max_delta=snap_max_delta)
+            else:
+                start = clamped_start
+
+    # Avoid slicing mid-word if snapping is active and an intact word boundary fits [min_dur, max_dur]
+    if snap_to_sentence and merged_words:
+        eff_min = min_dur if duration >= min_dur else 1.0
+        for w in merged_words:
+            if w.start < end - 1e-3 and end < w.end - 1e-3:
+                if w.end <= duration and (w.end - start) <= max_dur:
+                    end = w.end
+                elif (w.start - start) >= eff_min:
+                    end = w.start
+                break
+        for w in merged_words:
+            if w.start < start - 1e-3 and start < w.end - 1e-3:
+                if w.start >= 0.0 and (end - w.start) <= max_dur:
+                    start = w.start
+                elif (end - w.end) >= eff_min:
+                    start = w.end
+                break
+
+    return round(start, 3), round(end, 3)
 
 
 def _build_boundary_anchors(
@@ -162,7 +271,7 @@ def derive_hook_text(
     db_map: dict[int, float] = {}
     if audio_bins:
         for b in audio_bins:
-            db_map[int(b["t"])] = float(b["db"])
+            db_map[max(0, int(b["t"]))] = float(b["db"])
 
     # Split into natural clauses on pauses (>0.6s) or sentence punctuation
     clauses: list[list[WordTiming]] = []
@@ -292,7 +401,7 @@ def enhance_hook_with_llm(
         {
             "model": model,
             "temperature": 0.2,
-            "max_tokens": 24,
+            "max_tokens": 64,
             "messages": [
                 {
                     "role": "system",
@@ -314,11 +423,14 @@ def enhance_hook_with_llm(
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        raw = str(data["choices"][0]["message"]["content"]).strip().strip("\"'`")
-        line = raw.splitlines()[0].strip().rstrip(".!?,;:")
+        raw = _strip_think_blocks(str(data["choices"][0]["message"]["content"])).strip().strip("\"'`")
+        if not raw:
+            return fallback_hook
+        line = raw.splitlines()[0].strip().strip("\"'`").rstrip(".!?,;:")
         if 3 <= len(line) <= max_chars + 4:
             return line[:max_chars].upper()
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log_err(f"[warn] enhance_hook_with_llm failed: {exc}")
         return fallback_hook
     return fallback_hook
 
@@ -336,16 +448,15 @@ def _to_finite_float(val: Any) -> float | None:
 def _compute_audio_z_bins(audio_bins: list[dict[str, float]] | None) -> list[tuple[float, float]]:
     if not audio_bins:
         return []
-    dbs = [float(b["db"]) for b in audio_bins if "db" in b]
-    med_db = float(np.median(dbs)) if dbs else 0.0
-    std_db = (float(np.std(dbs)) + 1e-6) if dbs else 1.0
+    dbs = np.array([float(b["db"]) for b in audio_bins if "db" in b], dtype=np.float32)
+    med_db, scale_db = _robust_scale(dbs)
     out: list[tuple[float, float]] = []
     for b in audio_bins:
         t = float(b.get("t", 0.0))
         if "z" in b:
             z = float(b["z"])
         elif "db" in b:
-            z = (float(b["db"]) - med_db) / std_db
+            z = (float(b["db"]) - med_db) / scale_db
         else:
             z = 0.0
         out.append((t, z))
@@ -478,6 +589,10 @@ def detect_voice_bookmarks(
     scenes: list[float] | None = None,
     snap_to_sentence: bool = True,
     snap_max_delta: float = 1.0,
+    audio_bins: list[dict[str, float]] | None = None,
+    chat_bins: list[dict[str, float]] | None = None,
+    hook_keywords: tuple[str, ...] = DetectionConfig.hook_keywords,
+    max_bookmarks: int | None = None,
 ) -> list[ClipCandidate]:
     """Detect spoken 'Clip that!' / 'Clip it!' triggers and emit high-priority bookmark candidates."""
     if not words or duration <= 0.0 or not trigger_phrases:
@@ -545,31 +660,45 @@ def detect_voice_bookmarks(
             start = round(raw_start, 3)
             end = round(raw_end, 3)
 
-        if (end - start) > max_dur:
-            start = round(max(0.0, end - max_dur), 3)
-        if (end - start) < min_dur and duration >= min_dur:
-            end = round(min(duration, start + min_dur), 3)
-            start = round(max(0.0, end - min_dur), 3)
+        start, end = _clamp_and_snap_window(
+            start=start,
+            end=end,
+            duration=duration,
+            min_dur=min_dur,
+            max_dur=max_dur,
+            sorted_starts=sorted_starts,
+            sorted_ends=sorted_ends,
+            merged_words=merged,
+            snap_to_sentence=snap_to_sentence,
+            snap_max_delta=snap_max_delta,
+        )
 
         if end <= start:
             continue
 
         last_trigger_t = t
         peak = round(max(start, min(end, t)), 2)
+        breakdown = _compute_score_breakdown(
+            start=start,
+            end=end,
+            audio_bins=audio_bins,
+            chat_bins=chat_bins,
+            words=merged,
+            hook_keywords=hook_keywords,
+            voice_bookmark=True,
+        )
         bookmarks.append(ClipCandidate(
-            start=round(start, 3),
-            end=round(end, 3),
+            start=start,
+            end=end,
             peak=peak,
-            score=9.5,
+            score=round(breakdown["virality"] / 10.0, 3),
             reason="voice_bookmark",
-            score_breakdown={
-                "virality": 95.0,
-                "voice_bookmark": 100.0,
-                "hook": 85.0,
-                "energy": 80.0,
-                "chat": 0.0,
-            },
+            score_breakdown=breakdown,
         ))
+
+    if max_bookmarks is not None and max_bookmarks > 0 and len(bookmarks) > max_bookmarks:
+        bookmarks.sort(key=lambda c: (-c.score, c.start))
+        bookmarks = bookmarks[:max_bookmarks]
 
     return sorted(bookmarks, key=lambda c: c.start)
 
@@ -644,7 +773,7 @@ def _format_llm_transcript(
 
 
 def _parse_llm_clips_json(raw_content: str) -> list[dict[str, Any]] | None:
-    text = (raw_content or "").strip()
+    text = _strip_think_blocks(raw_content)
     if not text:
         return None
     if "```" in text:
@@ -704,6 +833,8 @@ def select_highlights_with_llm(
     chat_bins: list[dict[str, float]] | None = None,
     detection: DetectionConfig | None = None,
     timeout: float = 25.0,
+    candidate_context: list[ClipCandidate] | None = None,
+    backfill_candidates: list[ClipCandidate] | None = None,
 ) -> list[ClipCandidate] | None:
     """Optional OpenAI-compatible LLM story-arc highlight selector.
 
@@ -731,6 +862,14 @@ def select_highlights_with_llm(
     if not transcript:
         return None
 
+    user_content = transcript
+    if candidate_context:
+        ctx_lines = ["\nSignal-detected candidate windows (use as hints or refine boundaries):"]
+        for cand in candidate_context[: max(8, max_clips * 2)]:
+            reason_tag = f", reason={cand.reason}" if cand.reason else ""
+            ctx_lines.append(f"- [{cand.start:.1f}s..{cand.end:.1f}s] score={cand.score:.2f}{reason_tag}")
+        user_content = f"{transcript}\n" + "\n".join(ctx_lines)
+
     base_url = os.environ.get("QUIK_CLIP_LLM_BASE_URL", "").strip().rstrip("/")
     model = os.environ.get("QUIK_CLIP_LLM_MODEL", "").strip()
     api_key = os.environ.get("QUIK_CLIP_LLM_API_KEY", "").strip()
@@ -749,10 +888,10 @@ def select_highlights_with_llm(
         {
             "model": model,
             "temperature": 0.2,
-            "max_tokens": 1200,
+            "max_tokens": max(1200, max_clips * 250),
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": transcript},
+                {"role": "user", "content": user_content},
             ],
         }
     ).encode("utf-8")
@@ -766,11 +905,13 @@ def select_highlights_with_llm(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         content = str(data["choices"][0]["message"]["content"])
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log_err(f"[warn] select_highlights_with_llm request failed: {exc}")
         return None
 
     items = _parse_llm_clips_json(content)
     if not items:
+        log_err("[warn] select_highlights_with_llm failed to parse clips JSON from LLM response")
         return None
 
     sorted_starts, sorted_ends = _build_boundary_anchors(merged_words, scenes or [])
@@ -798,19 +939,25 @@ def select_highlights_with_llm(
             snap_d = float(cfg.snap_max_delta_sec)
             start = max(0.0, _nearest_snap(start, sorted_starts, max_delta=snap_d))
             end = min(duration, max(start + 1.0, _nearest_snap(end, sorted_ends, max_delta=snap_d)))
-            if duration >= min_dur:
-                if (end - start) > max_dur:
-                    end = min(duration, start + max_dur)
-                if (end - start) < min_dur:
-                    end = min(duration, start + min_dur)
-                    start = max(0.0, end - min_dur)
+            start, end = _clamp_and_snap_window(
+                start=start,
+                end=end,
+                duration=duration,
+                min_dur=min_dur,
+                max_dur=max_dur,
+                sorted_starts=sorted_starts,
+                sorted_ends=sorted_ends,
+                merged_words=merged_words,
+                snap_to_sentence=True,
+                snap_max_delta=snap_d,
+            )
 
         start = round(start, 3)
         end = round(end, 3)
         raw_score = _to_finite_float(item.get("score"))
         score = max(0.0, min(10.0, raw_score)) if raw_score is not None else 5.0
 
-        raw_hook = str(item.get("hook") or "").strip().strip("\"'`")
+        raw_hook = _strip_think_blocks(str(item.get("hook") or "")).strip().strip("\"'`")
         hook_line = raw_hook.splitlines()[0].strip().rstrip(".!?,;:") if raw_hook else ""
         clean_hook = hook_line[:hook_max_chars].upper()
         clean_reason = str(item.get("reason") or "").strip()[:200]
@@ -848,6 +995,14 @@ def select_highlights_with_llm(
         if len(chosen) >= max_clips:
             break
 
+    if backfill_candidates and len(chosen) < max_clips:
+        for fb in sorted(backfill_candidates, key=lambda c: (-c.score, c.start)):
+            if len(chosen) >= max_clips:
+                break
+            if any(not (fb.end + min_gap <= c.start or fb.start >= c.end + min_gap) for c in chosen):
+                continue
+            chosen.append(fb)
+
     if not chosen:
         return None
     return sorted(chosen, key=lambda c: c.start)
@@ -860,10 +1015,14 @@ def select_chat_spike_windows(
     pre_roll: float = 20.0,
     top_k: int = 12,
     bin_sec: float = 10.0,
+    min_gap_sec: float = 30.0,
+    chat_reaction_lag_sec: float = 3.0,
 ) -> list[ClipCandidate]:
     """Pick non-overlapping clips from 10s chat-spike bins, starting pre_roll (20s) before each spike."""
-    if not chat_bins:
+    if not chat_bins or top_k <= 0:
         return []
+    gap = max(0.0, float(min_gap_sec))
+    lag = max(0.0, float(chat_reaction_lag_sec))
     ranked = sorted(
         chat_bins,
         key=lambda b: (float(b.get("weighted", b.get("count", 0))), float(b.get("z", 0.0))),
@@ -872,10 +1031,9 @@ def select_chat_spike_windows(
     chosen: list[ClipCandidate] = []
     for b in ranked:
         count = float(b.get("count", 0))
-        z = float(b.get("z", 0.0))
         if count <= 0:
             continue
-        spike_t = float(b["t"])
+        spike_t = max(0.0, float(b["t"]) - lag)
         start = max(0.0, spike_t - pre_roll)
         end = start + clip_len
         if duration is not None and duration > 0:
@@ -883,7 +1041,7 @@ def select_chat_spike_windows(
             start = max(0.0, end - clip_len)
         if end - start < 4.0:
             continue
-        if any(not (end <= c.start or start >= c.end) for c in chosen):
+        if any(not (end + gap <= c.start or start >= c.end + gap) for c in chosen):
             continue
         c_start = round(start, 3)
         c_end = round(end, 3)
@@ -895,11 +1053,12 @@ def select_chat_spike_windows(
             words=None,
             voice_bookmark=False,
         )
+        peak = min(c_end, max(c_start, spike_t + bin_sec * 0.5))
         chosen.append(ClipCandidate(
             start=c_start,
             end=c_end,
-            peak=round(spike_t + bin_sec * 0.5, 2),
-            score=round(z if z > 0 else count, 3),
+            peak=round(peak, 2),
+            score=round(breakdown["virality"] / 10.0, 3),
             score_breakdown=breakdown,
         ))
         if len(chosen) >= top_k:
@@ -931,7 +1090,7 @@ def score_windows(
     w_chat = float(cfg.weights.chat_velocity)
     w_hooks = float(cfg.weights.transcript_hooks)
 
-    if effective_top_k <= 0:
+    if effective_top_k <= 0 or duration <= 0.0:
         return []
 
     if duration <= min_dur:
@@ -958,15 +1117,13 @@ def score_windows(
 
     if audio_bins:
         dbs = np.array([b["db"] for b in audio_bins], dtype=np.float32)
-        med_db = float(np.median(dbs))
-        std_db = float(np.std(dbs)) + 1e-6
+        med_db, scale_db = _robust_scale(dbs)
         centroids = np.array([b.get("centroid", 0.0) for b in audio_bins], dtype=np.float32)
-        med_cent = float(np.median(centroids))
-        std_cent = float(np.std(centroids)) + 1e-6
+        med_cent, scale_cent = _robust_scale(centroids)
         for b in audio_bins:
-            idx = min(n_sec - 1, int(b["t"]))
-            z_db = max(0.0, (b["db"] - med_db) / std_db)
-            z_cent = max(0.0, (b.get("centroid", 0.0) - med_cent) / std_cent)
+            idx = min(n_sec - 1, max(0, int(b["t"])))
+            z_db = max(0.0, (b["db"] - med_db) / scale_db)
+            z_cent = max(0.0, (b.get("centroid", 0.0) - med_cent) / scale_cent)
             scores[idx] += w_audio * z_db + float(cfg.centroid_weight) * min(3.0, z_cent)
 
     for cut in scenes:
@@ -993,9 +1150,19 @@ def score_windows(
                     scores[idx] += w_hooks * 4.0
 
     if heatmap:
+        hm_weight = float(cfg.heatmap_weight)
         for h in heatmap:
-            idx = min(n_sec - 1, max(0, int(h["t"])))
-            scores[idx] += float(cfg.heatmap_weight) * float(h["value"])
+            val = float(h.get("value", 0.0))
+            if val <= 0.0:
+                continue
+            if "start" in h and "end" in h:
+                s_idx = min(n_sec - 1, max(0, int(float(h["start"]))))
+                e_idx = min(n_sec - 1, max(s_idx, int(math.ceil(float(h["end"]))) - 1))
+                for idx in range(s_idx, e_idx + 1):
+                    scores[idx] += hm_weight * val
+            else:
+                idx = min(n_sec - 1, max(0, int(float(h.get("t", 0.0)))))
+                scores[idx] += hm_weight * val
 
     if chat_bins:
         # Distribute 10s chat spike z-score across the bin, shifted slightly back for reaction lag
@@ -1007,7 +1174,7 @@ def score_windows(
             base_t = max(0, int(float(cb["t"]) - float(cfg.chat_reaction_lag_sec)))
             boost = w_chat * min(4.0, z_val)
             for offset_s in range(span):
-                idx = min(n_sec - 1, base_t + offset_s)
+                idx = min(n_sec - 1, max(0, base_t + offset_s))
                 scores[idx] += boost
 
     # Smooth local 3s spikes, then score full candidate windows (0.65 * mean + 0.35 * peak)
@@ -1038,6 +1205,7 @@ def score_windows(
         trigger_phrases = getattr(cfg, "voice_bookmark_phrases", CLIP_TRIGGER_PHRASES)
         bm_pre_roll = float(getattr(cfg, "voice_bookmark_pre_roll_sec", 24.0))
         bm_post_roll = float(getattr(cfg, "voice_bookmark_post_roll_sec", 3.5))
+        bm_cap = max(1, effective_top_k // 2)
         bookmarks = detect_voice_bookmarks(
             words=merged_words,
             duration=duration,
@@ -1050,9 +1218,13 @@ def score_windows(
             scenes=scenes,
             snap_to_sentence=cfg.snap_to_sentence,
             snap_max_delta=float(cfg.snap_max_delta_sec),
+            audio_bins=audio_bins,
+            chat_bins=chat_bins,
+            hook_keywords=cfg.hook_keywords,
         )
-        for bm in bookmarks:
-            if len(chosen) >= effective_top_k:
+        bookmarks_ranked = sorted(bookmarks, key=lambda c: (-c.score, c.start))
+        for bm in bookmarks_ranked:
+            if len(chosen) >= bm_cap:
                 break
             if any(not (bm.end + min_gap <= c.start or bm.start >= c.end + min_gap) for c in chosen):
                 continue
@@ -1072,19 +1244,37 @@ def score_windows(
             raw_end = min(duration, raw_start + min_dur)
             raw_start = max(0.0, raw_end - min_dur)
 
+        snap_d = float(cfg.snap_max_delta_sec)
         if cfg.snap_to_sentence:
-            snap_d = float(cfg.snap_max_delta_sec)
             start = _nearest_snap(raw_start, sorted_starts, max_delta=snap_d)
             end = min(duration, max(start + 4.0, _nearest_snap(raw_end, sorted_ends, max_delta=snap_d)))
         else:
             start = round(raw_start, 3)
             end = round(raw_end, 3)
 
-        if (end - start) > max_dur:
-            end = round(start + max_dur, 3)
-        if (end - start) < min_dur and duration >= min_dur:
-            end = round(min(duration, start + min_dur), 3)
-            start = round(max(0.0, end - min_dur), 3)
+        # Trim leading dead-air (>0.8s before first word in clip) when words are present
+        if merged_words:
+            first_w = next((w for w in merged_words if w.end > start and w.start < end), None)
+            if first_w is not None and (first_w.start - start) > 0.8:
+                lead_start = max(start, first_w.start - 0.15)
+                if lead_start < end - 1.0:
+                    prev_dur = min(max_dur, max(min_dur, end - start))
+                    start = round(lead_start, 3)
+                    if (end - start) < min_dur and duration >= min_dur:
+                        end = round(min(duration, start + prev_dur), 3)
+
+        start, end = _clamp_and_snap_window(
+            start=start,
+            end=end,
+            duration=duration,
+            min_dur=min_dur,
+            max_dur=max_dur,
+            sorted_starts=sorted_starts,
+            sorted_ends=sorted_ends,
+            merged_words=merged_words,
+            snap_to_sentence=cfg.snap_to_sentence,
+            snap_max_delta=snap_d,
+        )
 
         if any(not (end + min_gap <= c.start or start >= c.end + min_gap) for c in chosen):
             continue

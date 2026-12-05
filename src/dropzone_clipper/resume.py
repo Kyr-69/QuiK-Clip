@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +49,9 @@ def load_stamp(work_dir: Path, slug: str) -> dict[str, Any]:
 def save_stamp(work_dir: Path, slug: str, data: dict[str, Any]) -> Path:
     work_dir.mkdir(parents=True, exist_ok=True)
     p = stamp_path(work_dir, slug)
-    p.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, p)
     return p
 
 
@@ -89,11 +93,13 @@ def clear_pipeline_cache(work_dir: Path, slug: str) -> int:
     """Remove pipeline stamp and cached signal/audio artifacts for a source slug."""
     if not work_dir.is_dir():
         return 0
+    escaped = glob.escape(slug)
     removed = 0
     patterns = [
-        f"{slug}{STAMP_SUFFIX}",
-        f"{slug}_*_signals.json",
-        f"{slug}.wav",
+        f"{escaped}{STAMP_SUFFIX}",
+        f"{escaped}_*_signals.json",
+        f"{escaped}.wav",
+        f"{escaped}_16k.wav",
     ]
     for pattern in patterns:
         for path in work_dir.glob(pattern):

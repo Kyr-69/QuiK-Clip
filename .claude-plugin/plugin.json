@@ -1,6 +1,6 @@
 {
   "name": "quik-clip",
-  "version": "0.2.0",
+  "version": "3.0.0",
   "displayName": "QuiK-Clip",
   "description": "Local-first 16:9 to 9:16 stream clipper (CLI + FastMCP + Clippy agent) with cross-platform HW acceleration, 9:16 Safe Zones, 5 kinetic caption presets, Local Studio UI, OBS watcher, and FCPXML/EDL Publish Kits.",
   "author": {

@@ -39,7 +39,7 @@ export interface McpToolSpec {
   summary: string;
 }
 
-export const PACKAGE_VERSION = '0.2.0';
+export const PACKAGE_VERSION = '3.0.0';
 export const GITHUB_URL = 'https://github.com/Kyr-69/QuiK-Clip';
 export const SHOWCASE_CDN = 'https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips';
 
@@ -196,8 +196,8 @@ quik-clip check --json`
     code: `# Register QuiK-Clip MCP in Claude Code
 claude mcp add quik-clip -- uvx quik-clip-mcp
 
-# Or install directly from GitHub Release v0.2.0
-claude mcp add quik-clip -- uvx --from git+https://github.com/Kyr-69/QuiK-Clip@v0.2.0 quik-clip-mcp`
+# Or install directly from GitHub Release v3.0.0
+claude mcp add quik-clip -- uvx --from git+https://github.com/Kyr-69/QuiK-Clip@v3.0.0 quik-clip-mcp`
   },
   {
     id: 'cursor',

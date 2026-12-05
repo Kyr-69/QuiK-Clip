@@ -9,8 +9,8 @@ Automated 16:9 -> 9:16 vertical short-form clipper (CLI, offline Local Studio We
 
 ## Module Map (`src/dropzone_clipper/`)
 - `clip.py` — Repo-root CLI wrapper calling `dropzone_clipper:main`.
-- `__init__.py` — `quik-clip` / `dropzone-clipper` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `ui`, `watch`, `mcp`, `--mode pip`, `--caption-style`, `--safe-zone`, `--punch-zoom`/`--no-punch-zoom`, `--json`, `--version`, `--export-kits`, `--fresh`), non-None flag override mapping (`build_cli_overrides`).
-- `hw.py` — Cross-platform HW video encoder (`encoder: "auto"` — NVENC, VideoToolbox, AMF, QSV, VAAPI, CPU `libx264`) and PyTorch/Whisper compute device (`device: "auto"`) auto-detection.
+- `__init__.py` — `quik-clip` / `dropzone-clipper` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `clean`, `ui`, `watch`, `mcp`, `--mode pip`, `--caption-style`, `--safe-zone`, `--punch-zoom`/`--no-punch-zoom`, `--json`, `--version`, `--export-kits`, `--fresh`), non-None flag override mapping (`build_cli_overrides`).
+- `hw.py` — Cross-platform HW video encoder (`encoder: "auto"` — live FFmpeg probe for NVENC, VideoToolbox, AMF, QSV, VAAPI, CPU `libx264`) and PyTorch/Whisper compute device (`device: "auto"`) auto-detection.
 - `paths.py` — Relocatable `QUIK_CLIP_HOME`/XDG data root, persistent model cache (`resolve_model_path`), `importlib.resources` bundled fonts/catalog, optional HyperFrames lookup.
 - `resume.py` — `pipeline_stamp.json` stage-artifact resume & `clear_pipeline_cache`.
 - `publish_kit.py` — Cover thumbnail (`.cover.jpg`), post copy (`.post.txt`), FCPXML 1.10 (`.fcpxml`, with probed mono/stereo audio channels), CMX 3600 EDL (`.edl`), and Publish Kit (`.kit.zip`) builder.
@@ -18,8 +18,8 @@ Automated 16:9 -> 9:16 vertical short-form clipper (CLI, offline Local Studio We
 - `pipeline.py` — Stdout-clean orchestration (`check_environment`, `detect_highlights`, `render_segment`, `run_pipeline`, `validate_source`, progress & cancel hooks).
 - `signals.py` — `ffprobe`, `yt-dlp` ingest & `probe_url_duration`, 16 kHz WAV extraction, RMS/centroid bins, PySceneDetect, `faster-whisper` ASR (`resolve_whisper_device`), YouTube heatmap, `load_chat_messages`, bot/`!command` filtering, and emote-weighted `compute_chat_bins`.
 - `selector.py` — Sliding-window highlight scoring, `detect_voice_bookmarks` (`"Clip It!"` anchors), 0–100 `score_breakdown`, optional `select_highlights_with_llm` story-arc selection (`QUIK_CLIP_LLM_*`), sentence/cut snapping, chat-spike selection, filler-filtered `derive_hook_text`.
-- `reframe.py` — 5 vertical layout modes (`pip`/`greenscreen`, `track`, `split`, `blur`, `dual`), 60 Hz YOLOv11n + ByteTrack PCHIP tracking, rounded dual-bezel PiP (`pip`/`greenscreen`), facecam/dual detection, `build_punch_zoom_keyframes` silence-filtered MAD + p85 `sendcmd` punch-in zooms.
-- `render.py` — `CAPTION_PRESETS` (5 styles: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`), `SAFE_ZONE_PROFILES`, kinetic `.ass` bounce + power-word emphasis, HyperFrames overlay runner, BG music track selection + bundled `CATALOG.json` credit lookup, EQ/ducking/`anoisesrc`/loudnorm/limiter FFmpeg filtergraph, multi-backend HW/CPU encoder args, `.meta.json` writer.
+- `reframe.py` — 5 vertical layout modes (`pip`/`greenscreen`, `track`, `split`, `blur`, `dual`), 60 Hz YOLOv11n + ByteTrack PCHIP tracking, single-pass PNG-masked rounded dual-bezel PiP (`pip`/`greenscreen`), facecam/dual detection, `build_punch_zoom_keyframes` silence-filtered MAD + p85 `sendcmd` punch-in zooms.
+- `render.py` — `CAPTION_PRESETS` (5 styles: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`), `SAFE_ZONE_PROFILES`, kinetic `.ass` bounce + power-word emphasis, HDR10/HLG-to-SDR BT.709 tonemapping, HyperFrames overlay runner, BG music track selection + bundled `CATALOG.json` credit lookup, EQ/ducking/`anoisesrc`/2-pass loudnorm/limiter FFmpeg filtergraph, multi-backend HW/CPU encoder args, `.meta.json` writer.
 - `queue.py` — SQLite WAL job queue (`JobQueue`), bounded `ThreadPoolExecutor` (max 2 workers), stage/ETA/`poll_after_sec`, `cancel_job` subprocess kill, `partial`/`interrupted` restart recovery.
 - `watcher.py` — OBS Replay Buffer folder auto-clipper (`quik-clip watch`), debounced file-settle detection and automatic 9:16 render + Publish Kit dispatch.
 - `ui_server.py` — Offline dark NLE Local Studio Web UI on `127.0.0.1:8765` (`quik-clip ui`), interactive drag-to-select facecam box, Safe-Zone dead-zone overlay toggle, Virality Score cards, live progress, and 9:16 playback.
@@ -37,6 +37,7 @@ Automated 16:9 -> 9:16 vertical short-form clipper (CLI, offline Local Studio We
 - CLI: `uv run quik-clip run /abs/path/or/url --mode pip --safe-zone universal --punch-zoom --caption-style wordpop --bg-preset cozy_lofi --export-kits`
 - Local Studio UI: `uv run quik-clip ui` (serves `http://127.0.0.1:8765`)
 - OBS Replay Watcher: `uv run quik-clip watch /path/to/replays --mode pip --export-kits`
+- Clean scratch cache: `uv run quik-clip clean --max-age-days 7 --dry-run` (preserves SQLite jobs DB and per-folder watcher state)
 - MCP (local stdio): `uv run quik-clip-mcp` (or `uv run quik-clip mcp`)
 - MCP (remote Streamable HTTP): `QUIK_CLIP_API_KEYS_JSON='{"qc_key":{"user_id":"u1"}}' QUIK_CLIP_PUBLIC_BASE_URL='https://clip.example.com' uv run quik-clip-mcp --transport streamable-http --host 0.0.0.0 --port 8000 --stateless`
 - Env vars: `QUIK_CLIP_HOME`, `QUIK_CLIP_CACHE`, `QUIK_CLIP_CONFIG`, `QUIK_CLIP_LLM_BASE_URL`, `QUIK_CLIP_LLM_MODEL`, `QUIK_CLIP_LLM_API_KEY`, `QUIK_CLIP_TRANSPORT`, `QUIK_CLIP_HOST`, `QUIK_CLIP_PORT`, `QUIK_CLIP_MCP_PATH`, `QUIK_CLIP_STATELESS_HTTP`, `QUIK_CLIP_PUBLIC_BASE_URL`, `QUIK_CLIP_API_KEYS_JSON` (legacy `DROPZONE_*` aliases still supported).

@@ -8,6 +8,7 @@ import mimetypes
 import re
 import subprocess
 import threading
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +26,28 @@ _MODE_ALIASES: dict[str, str] = {"pip": "greenscreen"}
 _VALID_MODES: set[str] = {"greenscreen", "track", "split", "blur", "dual"}
 _MAX_BODY_BYTES = 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
+_HEALTH_CACHE_TTL_SEC = 30.0
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def _is_allowed_post_origin(origin: str, host_header: str, bound_port: int) -> bool:
+    """Allow only same-host loopback Origin headers on mutating POST routes."""
+    parsed = urlsplit(origin.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    orig_host = parsed.hostname.lower()
+    if orig_host not in _LOOPBACK_HOSTS:
+        return False
+    if host_header:
+        req = urlsplit(f"http://{host_header.strip()}")
+        if req.port is not None and parsed.port != req.port:
+            return False
+        if req.hostname and req.hostname.lower() not in _LOOPBACK_HOSTS and orig_host != req.hostname.lower():
+            return False
+    elif parsed.port is not None and parsed.port != bound_port:
+        return False
+    return True
 
 LAYOUT_MODES: tuple[dict[str, str], ...] = (
     {
@@ -303,7 +325,20 @@ class StudioHTTPServer(ThreadingHTTPServer):
         self._owns_queue = owns_queue
         self._shutdown_lock = threading.Lock()
         self._queue_closed = False
+        self._health_cache_lock = threading.Lock()
+        self._health_cache: tuple[float, dict[str, Any]] | None = None
         super().__init__(server_address, handler_cls)
+
+    def get_cached_health(self, *, refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not refresh:
+            with self._health_cache_lock:
+                if self._health_cache is not None and (now - self._health_cache[0]) < _HEALTH_CACHE_TTL_SEC:
+                    return self._health_cache[1]
+        data = check_environment(self.config)
+        with self._health_cache_lock:
+            self._health_cache = (time.monotonic(), data)
+        return data
 
     def server_close(self) -> None:
         super().server_close()
@@ -317,6 +352,7 @@ class StudioHTTPServer(ThreadingHTTPServer):
 class _StudioRequestHandler(BaseHTTPRequestHandler):
     server: StudioHTTPServer
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         log_err(f"[studio] {self.address_string()} - {format % args}")
@@ -358,14 +394,40 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             return None, "JSON body must be an object"
         return data, None
 
+    def _check_csrf(self) -> bool:
+        """Enforce JSON Content-Type and reject cross-origin Origin headers on mutating POST routes."""
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                {"error": "Content-Type must be application/json"},
+            )
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.strip():
+            bound_port = int(self.server.server_address[1])
+            host_hdr = self.headers.get("Host") or ""
+            if not _is_allowed_post_origin(origin, host_hdr, bound_port):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": f"Cross-origin POST rejected: {origin}"},
+                )
+                return False
+        return True
+
     def do_HEAD(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
-        if parsed.path == "/api/file":
-            self._handle_file(parse_qs(parsed.query), head_only=True)
+        try:
+            if parsed.path == "/api/file":
+                self._handle_file(parse_qs(parsed.query), head_only=True)
+                return
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
             return
-        self.send_response(HTTPStatus.NOT_FOUND)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
@@ -377,7 +439,8 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_html(_STUDIO_HTML)
                 return
             if path == "/api/health":
-                self._send_json(HTTPStatus.OK, check_environment(self.server.config))
+                refresh = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
+                self._send_json(HTTPStatus.OK, self.server.get_cached_health(refresh=refresh))
                 return
             if path == "/api/presets":
                 self._handle_presets()
@@ -424,6 +487,8 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
 
         try:
+            if not self._check_csrf():
+                return
             if path == "/api/jobs":
                 self._handle_create_job()
                 return
@@ -643,6 +708,36 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "overrides must be a JSON object"})
             return
         overrides: dict[str, Any] = dict(raw_overrides) if isinstance(raw_overrides, dict) else {}
+        for sec_name, sec_val in overrides.items():
+            if not isinstance(sec_val, dict):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"overrides.{sec_name} must be a JSON object"},
+                )
+                return
+        nested_dict_sections = (
+            ("detection", "weights"),
+            ("bg_music", "eq"),
+            ("bg_music", "ambient_fallback"),
+            ("bg_music", "ducking"),
+            ("bg_music", "presets"),
+        )
+        for parent_k, child_k in nested_dict_sections:
+            parent_d = overrides.get(parent_k)
+            if isinstance(parent_d, dict) and child_k in parent_d and parent_d[child_k] is not None:
+                if not isinstance(parent_d[child_k], dict):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"overrides.{parent_k}.{child_k} must be a JSON object"},
+                    )
+                    return
+
+        if overrides:
+            try:
+                apply_overrides(cfg, overrides)
+            except (TypeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid overrides: {exc}"})
+                return
 
         if clip_len is not None:
             det_ov = dict(overrides.get("detection") or {})
@@ -812,7 +907,9 @@ def serve_ui(
     url = f"http://{bound_host}:{bound_port}"
     log_err(f"[studio] QuiK-Clip Studio running at {url}")
     if open_browser:
-        threading.Timer(0.25, lambda: webbrowser.open(url)).start()
+        browser_timer = threading.Timer(0.25, lambda: webbrowser.open(url))
+        browser_timer.daemon = True
+        browser_timer.start()
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
@@ -1822,7 +1919,11 @@ _STUDIO_HTML = r"""<!doctype html>
     if (!state.activeJobId) return;
     $("cancelJobBtn").disabled = true;
     try {
-      await fetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" });
+      await fetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
       await pollActiveJob();
       loadJobs();
     } finally {

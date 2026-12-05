@@ -12,11 +12,12 @@ import importlib.resources
 import os
 import shutil
 import sys
+import uuid
 from pathlib import Path
 
 PACKAGE_DIST_NAME = "quik-clip-mcp"
 LEGACY_DIST_NAME = "dropzone-clipper"
-FALLBACK_VERSION = "0.2.0"
+FALLBACK_VERSION = "3.0.0"
 
 
 def get_version() -> str:
@@ -29,13 +30,18 @@ def get_version() -> str:
     return FALLBACK_VERSION
 
 
-def _repo_root_candidate() -> Path:
-    return Path(__file__).resolve().parents[2]
+def _repo_root_candidate() -> Path | None:
+    parents = Path(__file__).resolve().parents
+    if len(parents) <= 2:
+        return None
+    return parents[2]
 
 
 def is_repo_checkout() -> bool:
     """Return True when running from a source checkout rather than an installed wheel."""
     cand = _repo_root_candidate()
+    if cand is None:
+        return False
     return (cand / "pyproject.toml").is_file() and (cand / "config.example.json").is_file()
 
 
@@ -68,13 +74,30 @@ def _os_user_cache_dir() -> Path:
     return base / "quik-clip"
 
 
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Atomically write bytes to dest using a sibling temp file + os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def get_data_root() -> Path:
     """Resolve writable root directory for config.json, work/, output/, and SQLite jobs DB."""
     override = (os.environ.get("QUIK_CLIP_HOME") or os.environ.get("DROPZONE_HOME") or "").strip()
     if override:
         return Path(override).expanduser().resolve()
     if is_repo_checkout():
-        return _repo_root_candidate().resolve()
+        repo = _repo_root_candidate()
+        if repo is not None:
+            return repo.resolve()
     return _os_user_data_dir().resolve()
 
 
@@ -92,7 +115,9 @@ def resolve_fonts_dir(root_dir: Path | None = None) -> Path | None:
     if root_dir is not None:
         candidates.append(root_dir / "assets" / "fonts")
     if is_repo_checkout():
-        candidates.append(_repo_root_candidate() / "assets" / "fonts")
+        repo = _repo_root_candidate()
+        if repo is not None:
+            candidates.append(repo / "assets" / "fonts")
     for cand in candidates:
         if cand.is_dir() and any(cand.glob("*.ttf")):
             return cand.resolve()
@@ -103,14 +128,14 @@ def resolve_fonts_dir(root_dir: Path | None = None) -> Path | None:
             fs_path = Path(str(pkg_fonts))
             if fs_path.is_dir():
                 return fs_path.resolve()
-            # Materialize into cache dir if running from a zip/non-filesystem loader.
-            cache_fonts = get_cache_root() / "fonts"
+            # Atomically materialize into a versioned cache subdir when loaded from a zip/non-fs loader.
+            cache_fonts = get_cache_root() / "bundled" / get_version() / "fonts"
             cache_fonts.mkdir(parents=True, exist_ok=True)
             for item in pkg_fonts.iterdir():
                 if item.is_file():
                     dest = cache_fonts / item.name
                     if not dest.exists():
-                        dest.write_bytes(item.read_bytes())
+                        _atomic_write_bytes(dest, item.read_bytes())
             return cache_fonts.resolve()
     except Exception:  # noqa: BLE001
         return None
@@ -123,19 +148,20 @@ def resolve_catalog_path(track_dir: Path) -> Path | None:
     if local.is_file():
         return local.resolve()
     if is_repo_checkout():
-        repo_cat = _repo_root_candidate() / "assets" / "music" / "CATALOG.json"
-        if repo_cat.is_file():
-            return repo_cat.resolve()
+        repo = _repo_root_candidate()
+        if repo is not None:
+            repo_cat = repo / "assets" / "music" / "CATALOG.json"
+            if repo_cat.is_file():
+                return repo_cat.resolve()
     try:
         pkg_cat = importlib.resources.files("dropzone_clipper").joinpath("data", "music", "CATALOG.json")
         if pkg_cat.is_file():
             fs_path = Path(str(pkg_cat))
             if fs_path.is_file():
                 return fs_path.resolve()
-            cache_cat = get_cache_root() / "CATALOG.json"
-            cache_cat.parent.mkdir(parents=True, exist_ok=True)
+            cache_cat = get_cache_root() / "bundled" / get_version() / "music" / "CATALOG.json"
             if not cache_cat.exists():
-                cache_cat.write_bytes(pkg_cat.read_bytes())
+                _atomic_write_bytes(cache_cat, pkg_cat.read_bytes())
             return cache_cat.resolve()
     except Exception:  # noqa: BLE001
         return None
@@ -151,11 +177,12 @@ def resolve_model_path(raw: str | Path, root_dir: Path) -> Path:
     if local.is_file():
         return local
     if is_repo_checkout():
-        repo_model = (_repo_root_candidate() / p).resolve()
-        if repo_model.is_file():
-            return repo_model
+        repo = _repo_root_candidate()
+        if repo is not None:
+            repo_model = (repo / p).resolve()
+            if repo_model.is_file():
+                return repo_model
     cache_models = get_cache_root() / "models"
-    cache_models.mkdir(parents=True, exist_ok=True)
     return (cache_models / p.name).resolve()
 
 
@@ -164,9 +191,11 @@ def resolve_hyperframes_bin(root_dir: Path) -> tuple[Path | None, Path | None]:
     bin_names = ("hyperframes.cmd", "hyperframes") if os.name == "nt" else ("hyperframes",)
     proj_candidates = [root_dir / "hyperframes"]
     if is_repo_checkout():
-        repo_hf = _repo_root_candidate() / "hyperframes"
-        if repo_hf not in proj_candidates:
-            proj_candidates.append(repo_hf)
+        repo = _repo_root_candidate()
+        if repo is not None:
+            repo_hf = repo / "hyperframes"
+            if repo_hf not in proj_candidates:
+                proj_candidates.append(repo_hf)
 
     for proj in proj_candidates:
         for bname in bin_names:

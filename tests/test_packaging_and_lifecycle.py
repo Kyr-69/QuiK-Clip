@@ -123,7 +123,7 @@ def test_publish_kit_cover_post_and_zip(tmp_path: Path) -> None:
     assert kit["edl"] and Path(kit["edl"]).is_file()
     edl_text = Path(kit["edl"]).read_text(encoding="utf-8")
     assert "TITLE: INSANE CLUTCH" in edl_text
-    assert "00:00:12:15 00:00:14:15" in edl_text
+    assert "00:00:00:00 00:00:02:00" in edl_text
     assert Path(kit["post_file"]).is_file()
     assert Path(kit["kit_path"]).is_file()
     # Capped at 4 hashtags max

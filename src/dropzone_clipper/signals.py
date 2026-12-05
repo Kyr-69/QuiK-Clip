@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gc
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
@@ -38,6 +40,25 @@ class WordTiming:
     prob: float
 
 
+def _parse_fps(rate_str: Any) -> float | None:
+    if not rate_str or not isinstance(rate_str, str):
+        return None
+    parts = rate_str.split("/")
+    try:
+        if len(parts) == 2:
+            num, den = float(parts[0]), float(parts[1])
+            if den <= 0.0:
+                return None
+            fps = num / den
+        elif len(parts) == 1:
+            fps = float(parts[0])
+        else:
+            return None
+    except ValueError:
+        return None
+    return fps if 0.0 < fps <= 240.0 else None
+
+
 def probe_video(video_path: Path) -> VideoMeta:
     """Probe video dimensions, fps, and duration via ffprobe (falls back to audio-only duration)."""
     cmd = [
@@ -46,16 +67,23 @@ def probe_video(video_path: Path) -> VideoMeta:
     ]
     out = subprocess.check_output(cmd, text=True)
     data = json.loads(out)
+    fmt = data.get("format") or {}
     vstream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
     if vstream is None:
-        duration = float(data.get("format", {}).get("duration", 0.0))
+        try:
+            duration = float(fmt.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
         return VideoMeta(width=0, height=0, fps=0.0, duration=duration)
-    num, den = map(float, vstream["r_frame_rate"].split("/"))
-    fps = num / den if den else 60.0
-    duration = float(vstream.get("duration") or data["format"]["duration"])
+    fps = _parse_fps(vstream.get("avg_frame_rate")) or _parse_fps(vstream.get("r_frame_rate")) or 60.0
+    raw_dur = vstream.get("duration") or fmt.get("duration") or 0.0
+    try:
+        duration = float(raw_dur)
+    except (TypeError, ValueError):
+        duration = 0.0
     return VideoMeta(
-        width=int(vstream["width"]),
-        height=int(vstream["height"]),
+        width=int(vstream.get("width") or 0),
+        height=int(vstream.get("height") or 0),
         fps=fps,
         duration=duration,
     )
@@ -110,12 +138,35 @@ def extract_audio_wav(video_path: Path, wav_path: Path) -> Path:
     return wav_path
 
 
-def detect_scenes(video_path: Path, min_scene_len: int = 30, threshold: float = 3.0) -> list[float]:
+def detect_scenes(
+    video_path: Path,
+    min_scene_len: int = 30,
+    threshold: float = 3.0,
+    min_scene_len_sec: float | None = None,
+    downscale: int = 4,
+) -> list[float]:
     """Detect hard scene cuts using PySceneDetect AdaptiveDetector."""
     video = open_video(str(video_path))
+    fps = float(getattr(video, "frame_rate", 0.0) or 0.0)
+    if min_scene_len_sec is not None and min_scene_len_sec > 0.0:
+        eff_min_len = max(1, round(min_scene_len_sec * (fps if fps > 0.0 else 30.0)))
+    elif fps > 0.0:
+        eff_min_len = max(1, round(min_scene_len * (fps / 30.0)))
+    else:
+        eff_min_len = max(1, int(min_scene_len))
+
     manager = SceneManager()
-    manager.add_detector(AdaptiveDetector(adaptive_threshold=threshold, min_scene_len=min_scene_len))
-    manager.detect_scenes(video, show_progress=False)
+    if downscale > 1 and hasattr(manager, "downscale"):
+        try:
+            manager.auto_downscale = False
+            manager.downscale = int(downscale)
+        except Exception:  # noqa: BLE001
+            pass
+    manager.add_detector(AdaptiveDetector(adaptive_threshold=threshold, min_scene_len=eff_min_len))
+    try:
+        manager.detect_scenes(video, show_progress=False, frame_skip=0)
+    except TypeError:
+        manager.detect_scenes(video, show_progress=False)
     scene_list = manager.get_scene_list()
     cuts = [float(start.get_seconds()) for start, _ in scene_list[1:]]
     return cuts
@@ -138,8 +189,8 @@ def compute_audio_bins(wav_path: Path, bin_sec: float = 1.0) -> list[dict[str, f
         chunk = samples[idx : idx + step]
         if len(chunk) < step // 4:
             continue
-        rms = float(np.sqrt(np.mean(chunk ** 2)) + 1e-9)
-        db = float(20.0 * np.log10(rms))
+        rms = float(np.sqrt(np.mean(chunk ** 2)))
+        db = max(-60.0, 20.0 * math.log10(rms + 1e-9))
         spec = np.abs(np.fft.rfft(chunk))
         freqs = np.fft.rfftfreq(len(chunk), d=1.0 / rate)
         centroid = float(np.sum(freqs * spec) / (np.sum(spec) + 1e-9))
@@ -183,7 +234,6 @@ def transcribe_audio(
     asr_config: AsrConfig | None = None,
 ) -> list[WordTiming]:
     """Run faster-whisper with Silero VAD and confidence filtering, then free VRAM."""
-    import torch
     from faster_whisper import WhisperModel
 
     if asr_config is not None:
@@ -201,30 +251,42 @@ def transcribe_audio(
     audio_np, _ = _load_wav_float32(wav_path)
     words: list[WordTiming] = []
     model = None
+
+    def _run_transcribe(active_model: Any) -> list[Any]:
+        kwargs: dict[str, Any] = {
+            "word_timestamps": True,
+            "vad_filter": vad_filter,
+            "no_speech_threshold": no_speech_threshold,
+            "condition_on_previous_text": False,
+        }
+        try:
+            from faster_whisper import BatchedInferencePipeline
+
+            batched = BatchedInferencePipeline(model=active_model)
+            segments_iter, _ = batched.transcribe(audio_np, batch_size=8, **kwargs)
+            return list(segments_iter)
+        except (ImportError, TypeError):
+            segments_iter, _ = active_model.transcribe(audio_np, **kwargs)
+            return list(segments_iter)
+
     try:
         try:
             model = WhisperModel(model_size, device=device, compute_type=compute_type)
-            segments_iter, _ = model.transcribe(
-                audio_np,
-                word_timestamps=True,
-                vad_filter=vad_filter,
-                no_speech_threshold=no_speech_threshold,
-            )
-            segments = list(segments_iter)
+            segments = _run_transcribe(model)
         except RuntimeError as exc:
             if device == "cuda" and ("libcublas" in str(exc) or "cublas" in str(exc).lower() or "cuda" in str(exc).lower()):
+                if model is not None:
+                    del model
+                    model = None
+                gc.collect()
                 model = WhisperModel(model_size, device="cpu", compute_type="int8")
-                segments_iter, _ = model.transcribe(
-                    audio_np,
-                    word_timestamps=True,
-                    vad_filter=vad_filter,
-                    no_speech_threshold=no_speech_threshold,
-                )
-                segments = list(segments_iter)
+                segments = _run_transcribe(model)
             else:
                 raise
         for seg in segments:
-            if seg.avg_logprob < avg_logprob_min:
+            if getattr(seg, "no_speech_prob", 0.0) > no_speech_threshold:
+                continue
+            if getattr(seg, "avg_logprob", 0.0) < avg_logprob_min:
                 continue
             for w in seg.words or []:
                 raw_text = w.word
@@ -257,8 +319,6 @@ def transcribe_audio(
         if model is not None:
             del model
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
     return merge_subwords(words)
 
 
@@ -270,9 +330,15 @@ def load_yt_heatmap(info_json_path: Path, lag_shift_sec: float = 4.0) -> list[di
     raw = data.get("heatmap") or []
     shifted: list[dict[str, float]] = []
     for item in raw:
-        t_mid = (float(item["start_time"]) + float(item["end_time"]) ) * 0.5 - lag_shift_sec
+        raw_start = float(item["start_time"])
+        raw_end = float(item["end_time"])
+        start_time = max(0.0, round(raw_start - lag_shift_sec, 2))
+        end_time = max(start_time, round(raw_end - lag_shift_sec, 2))
+        t_mid = max(0.0, round((raw_start + raw_end) * 0.5 - lag_shift_sec, 2))
         shifted.append({
-            "t": max(0.0, round(t_mid, 2)),
+            "t": t_mid,
+            "start": start_time,
+            "end": end_time,
             "value": float(item.get("value", 0.0)),
         })
     return shifted
@@ -331,6 +397,7 @@ def _extract_yt_live_chat_message(obj: dict[str, Any]) -> dict[str, Any] | None:
 
     text = ""
     author = ""
+    matched = False
     for sub in action.get("actions") or []:
         if not isinstance(sub, dict):
             continue
@@ -343,6 +410,7 @@ def _extract_yt_live_chat_message(obj: dict[str, Any]) -> dict[str, Any] | None:
         renderer = item.get("liveChatTextMessageRenderer") or item.get("liveChatPaidMessageRenderer")
         if not isinstance(renderer, dict):
             continue
+        matched = True
         msg_obj = renderer.get("message")
         if isinstance(msg_obj, dict):
             parts: list[str] = []
@@ -366,6 +434,8 @@ def _extract_yt_live_chat_message(obj: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(author_obj, dict) and author_obj.get("simpleText"):
             author = str(author_obj["simpleText"])
         break
+    if not matched:
+        return None
     return {"t": t, "text": text, "author": author}
 
 
@@ -558,6 +628,19 @@ def compute_chat_bins(
     return bins
 
 
+def _is_16k_mono_pcm16_wav(wav_path: Path) -> bool:
+    """Return True iff wav_path is a readable 16kHz mono 16-bit PCM WAV file."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            return (
+                wf.getnchannels() == 1
+                and wf.getsampwidth() == 2
+                and wf.getframerate() == 16000
+            )
+    except (OSError, wave.Error):
+        return False
+
+
 def load_or_extract_signals(
     source: Path,
     work_dir: Path,
@@ -571,6 +654,10 @@ def load_or_extract_signals(
     stat = source.stat()
     effective_no_asr = no_asr or (asr_config is not None and not asr_config.enabled)
     effective_model = asr_config.model if asr_config is not None else whisper_model
+    eff_vad_filter = asr_config.vad_filter if asr_config is not None else AsrConfig.vad_filter
+    eff_no_speech = asr_config.no_speech_threshold if asr_config is not None else AsrConfig.no_speech_threshold
+    eff_avg_logprob = asr_config.avg_logprob_min if asr_config is not None else AsrConfig.avg_logprob_min
+    eff_compute_type = asr_config.compute_type if asr_config is not None else AsrConfig.compute_type
     min_scene_len = detection_config.min_scene_len if detection_config is not None else 30
     scene_threshold = detection_config.scene_threshold if detection_config is not None else 3.0
     asr_tag = "noasr" if effective_no_asr else effective_model.replace("/", "_")
@@ -580,6 +667,10 @@ def load_or_extract_signals(
         "source": fp,
         "no_asr": effective_no_asr,
         "model": effective_model,
+        "vad_filter": eff_vad_filter,
+        "no_speech_threshold": eff_no_speech,
+        "avg_logprob_min": eff_avg_logprob,
+        "compute_type": eff_compute_type,
         "min_scene_len": min_scene_len,
         "scene_threshold": scene_threshold,
     })
@@ -605,17 +696,29 @@ def load_or_extract_signals(
             sys.stderr.write(f"[warn] ignoring unreadable signal cache {cache_path}: {exc}\n")
 
     meta = probe_video(source)
+    wav_path: Path | None = None
     if source.suffix.lower() == ".wav":
-        wav_path = source
-    else:
+        if _is_16k_mono_pcm16_wav(source):
+            wav_path = source
+        else:
+            target_wav = work_dir / f"{source.stem}.wav"
+            if target_wav.resolve() == source.resolve():
+                target_wav = work_dir / f"{source.stem}_16k.wav"
+            wav_path = extract_audio_wav(source, target_wav)
+    elif has_audio_stream(source):
         wav_path = extract_audio_wav(source, work_dir / f"{source.stem}.wav")
+
     scenes = (
         detect_scenes(source, min_scene_len=min_scene_len, threshold=scene_threshold)
         if meta.width > 0 and meta.height > 0
         else []
     )
-    audio_bins = compute_audio_bins(wav_path)
-    words = ([] if effective_no_asr else transcribe_audio(wav_path, model_size=effective_model, asr_config=asr_config))
+    if wav_path is not None:
+        audio_bins = compute_audio_bins(wav_path)
+        words = [] if effective_no_asr else transcribe_audio(wav_path, model_size=effective_model, asr_config=asr_config)
+    else:
+        audio_bins = []
+        words = []
 
     payload = {
         "source_size": stat.st_size,
@@ -625,7 +728,10 @@ def load_or_extract_signals(
         "audio_bins": audio_bins,
         "words": [{"start": w.start, "end": w.end, "word": w.word, "prob": w.prob} for w in words],
     }
-    cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp_path, cache_path)
     record_stage(work_dir, source.stem, "signals", sig_digest, artifact=cache_path, fingerprint=fp)
     return meta, scenes, audio_bins, words
 
@@ -636,8 +742,10 @@ def ingest_audio_and_chat(url: str, work_dir: Path) -> dict[str, Any]:
     out_tmpl = str(work_dir / "%(title).80B [%(id)s].%(ext)s")
     cmd = [
         "yt-dlp",
+        "--no-playlist",
         "-x",
         "--audio-format", "wav",
+        "--postprocessor-args", "ExtractAudio:-ac 1 -ar 16000",
         "--write-info-json",
         "--write-subs", "--sub-langs", "live_chat",
         "--print", "after_move:filepath",
@@ -690,6 +798,7 @@ def download_video_section(
     out_tmpl = str(out_dir / f"{stem}.%(ext)s")
     cmd = [
         "yt-dlp",
+        "--no-playlist",
         "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
         "--merge-output-format", "mp4",
         "--download-sections", section_arg,

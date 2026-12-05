@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import threading
@@ -24,6 +25,40 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _is_pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _artifact_stem(name: str) -> str:
+    lower = name.lower()
+    for suffix in (
+        ".meta.json",
+        ".cover.jpg",
+        ".post.txt",
+        ".kit.zip",
+        ".fcpxml",
+        ".edl",
+        ".mp4",
+        ".json",
+        ".jpg",
+        ".zip",
+        ".txt",
+    ):
+        if lower.endswith(suffix):
+            return name[: -len(suffix)]
+    return Path(name).stem
+
+
 class JobQueue:
     """SQLite job queue with bounded worker pool."""
 
@@ -31,11 +66,14 @@ class JobQueue:
         self,
         config: Config,
         processor: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        *,
+        recover_orphans: bool = True,
     ) -> None:
         self.config = config
         self.db_path: Path = config.resolve_path(config.queue.db_path)
         self._max_workers = max(1, min(2, int(config.queue.max_workers)))
         self._processor = processor or self._default_processor
+        self._recover_orphans = bool(recover_orphans)
         self._executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="dz-worker")
         self._lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
@@ -48,12 +86,14 @@ class JobQueue:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
         return conn
 
     def _init_db(self) -> None:
         conn = self._connect()
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -64,6 +104,8 @@ class JobQueue:
                     stage TEXT NOT NULL DEFAULT 'queued',
                     progress REAL NOT NULL DEFAULT 0.0,
                     eta_sec REAL,
+                    params_json TEXT,
+                    owner_pid INTEGER,
                     result_json TEXT,
                     error TEXT,
                     created_at TEXT NOT NULL,
@@ -71,27 +113,44 @@ class JobQueue:
                 )
                 """
             )
-            # Safe schema migration for existing DBs created before stage/eta_sec existed.
+            # Safe schema migration for existing DBs created before newer columns existed.
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             self._has_legacy_tier_col = "tier" in cols
             if "stage" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'queued'")
             if "eta_sec" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN eta_sec REAL")
+            if "params_json" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN params_json TEXT")
+            if "owner_pid" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN owner_pid INTEGER")
 
-            # Recover orphaned in-flight rows from a previous crashed/restarted server process.
-            conn.execute(
-                """
-                UPDATE jobs
-                SET status = 'interrupted',
-                    stage = 'interrupted',
-                    error = COALESCE(error, 'Interrupted by server restart'),
-                    eta_sec = NULL,
-                    updated_at = ?
-                WHERE status IN ('queued', 'running')
-                """,
-                (_utc_now(),),
-            )
+            # Recover orphaned in-flight rows from dead/crashed server processes when enabled.
+            if self._recover_orphans:
+                rows = conn.execute(
+                    "SELECT job_id, owner_pid FROM jobs WHERE status IN ('queued', 'running')"
+                ).fetchall()
+                stale_ids = [
+                    r["job_id"]
+                    for r in rows
+                    if r["owner_pid"] is None or not _is_pid_alive(int(r["owner_pid"]))
+                ]
+                if stale_ids:
+                    now = _utc_now()
+                    placeholders = ",".join("?" for _ in stale_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE jobs
+                        SET status = 'interrupted',
+                            stage = 'interrupted',
+                            error = COALESCE(error, 'Interrupted by server restart'),
+                            eta_sec = NULL,
+                            updated_at = ?
+                        WHERE job_id IN ({placeholders})
+                          AND status IN ('queued', 'running')
+                        """,
+                        (now, *stale_ids),
+                    )
             conn.commit()
         finally:
             conn.close()
@@ -128,6 +187,10 @@ class JobQueue:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
         except OSError:
             pass
 
@@ -209,24 +272,34 @@ class JobQueue:
 
         job_id = uuid.uuid4().hex[:12]
         now = _utc_now()
+        owner_pid = os.getpid()
+        params_json = json.dumps(
+            {
+                "mode": mode,
+                "max_clips": max_clips,
+                "overrides": overrides,
+                "export_kits": export_kits,
+                "fresh": fresh,
+            }
+        )
 
         conn = self._connect()
         try:
             if self._has_legacy_tier_col:
                 conn.execute(
                     """
-                    INSERT INTO jobs (job_id, user_id, tier, source, status, stage, progress, eta_sec, result_json, error, created_at, updated_at)
-                    VALUES (?, ?, '', ?, 'queued', 'queued', 0.0, NULL, NULL, NULL, ?, ?)
+                    INSERT INTO jobs (job_id, user_id, tier, source, status, stage, progress, eta_sec, params_json, owner_pid, result_json, error, created_at, updated_at)
+                    VALUES (?, ?, '', ?, 'queued', 'queued', 0.0, NULL, ?, ?, NULL, NULL, ?, ?)
                     """,
-                    (job_id, user_id, source, now, now),
+                    (job_id, user_id, source, params_json, owner_pid, now, now),
                 )
             else:
                 conn.execute(
                     """
-                    INSERT INTO jobs (job_id, user_id, source, status, stage, progress, eta_sec, result_json, error, created_at, updated_at)
-                    VALUES (?, ?, ?, 'queued', 'queued', 0.0, NULL, NULL, NULL, ?, ?)
+                    INSERT INTO jobs (job_id, user_id, source, status, stage, progress, eta_sec, params_json, owner_pid, result_json, error, created_at, updated_at)
+                    VALUES (?, ?, ?, 'queued', 'queued', 0.0, NULL, ?, ?, NULL, NULL, ?, ?)
                     """,
-                    (job_id, user_id, source, now, now),
+                    (job_id, user_id, source, params_json, owner_pid, now, now),
                 )
             conn.commit()
         finally:
@@ -267,19 +340,69 @@ class JobQueue:
         stage: str | None = None,
         eta_sec: float | None = None,
     ) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = ?, stage = ?, progress = ?, eta_sec = ?, result_json = ?, error = ?, updated_at = ?
+                    WHERE job_id = ?
+                      AND status NOT IN ('cancelled', 'completed', 'failed', 'partial', 'interrupted')
+                    """,
+                    (status, stage or status, progress, eta_sec, result_json, error, _utc_now(), job_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def update_result_json(self, job_id: str, result: dict[str, Any]) -> None:
+        """Persist enriched result_json (e.g. on-demand Publish Kits) without altering job status."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE jobs SET result_json = ?, updated_at = ? WHERE job_id = ?",
+                    (json.dumps(result), _utc_now(), job_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def find_artifact_owners(self, filename: str) -> set[str]:
+        """Return user_ids whose jobs produced filename or a sibling artifact with the same clip stem."""
+        target_name = Path(filename).name
+        target_stem = _artifact_stem(target_name)
+        owners: set[str] = set()
         conn = self._connect()
         try:
-            conn.execute(
-                """
-                UPDATE jobs
-                SET status = ?, stage = ?, progress = ?, eta_sec = ?, result_json = ?, error = ?, updated_at = ?
-                WHERE job_id = ?
-                """,
-                (status, stage or status, progress, eta_sec, result_json, error, _utc_now(), job_id),
-            )
-            conn.commit()
+            rows = conn.execute(
+                "SELECT user_id, result_json FROM jobs WHERE result_json IS NOT NULL"
+            ).fetchall()
         finally:
             conn.close()
+        artifact_keys = ("clip", "mp4", "meta", "cover", "kit_path", "edl", "edl_path", "fcpxml", "fcpxml_path", "post_file")
+        for row in rows:
+            try:
+                res = json.loads(row["result_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(res, dict):
+                continue
+            clips = res.get("clips")
+            items: list[dict[str, Any]] = [res]
+            if isinstance(clips, list):
+                items.extend(c for c in clips if isinstance(c, dict))
+            for item in items:
+                for key in artifact_keys:
+                    val = item.get(key)
+                    if not isinstance(val, str) or not val:
+                        continue
+                    art_name = Path(val).name
+                    if art_name == target_name or _artifact_stem(art_name) == target_stem:
+                        owners.add(str(row["user_id"]))
+                        break
+        return owners
 
     def _run_job(self, job_id: str, payload: dict[str, Any]) -> None:
         if self.is_cancelled(job_id):
@@ -441,4 +564,17 @@ class JobQueue:
         }
 
     def shutdown(self, wait: bool = True) -> None:
-        self._executor.shutdown(wait=wait)
+        if not wait:
+            with self._lock:
+                for ev in self._cancel_events.values():
+                    ev.set()
+                procs = [p for ps in self._active_procs.values() for p in ps]
+            for proc in procs:
+                self._terminate_proc(proc)
+            self._executor.shutdown(wait=False)
+            return
+        self._executor.shutdown(wait=True)
+        with self._lock:
+            procs = [p for ps in self._active_procs.values() for p in ps]
+        for proc in procs:
+            self._terminate_proc(proc)

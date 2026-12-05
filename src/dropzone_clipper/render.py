@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import random
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -17,7 +19,7 @@ from .config import (
     RenderConfig,
     resolve_bg_music_config,
 )
-from .hw import detect_best_encoder
+from .hw import detect_best_encoder, detect_encoder_chain, find_vaapi_device
 from .paths import resolve_catalog_path, resolve_fonts_dir, resolve_hyperframes_bin
 from .signals import WordTiming, has_audio_stream, merge_subwords, probe_video
 
@@ -182,9 +184,24 @@ def resolve_caption_config(
 ) -> CaptionsConfig:
     """Apply caption style preset and optional platform safe-zone margins onto CaptionsConfig."""
     base = captions or CaptionsConfig()
-    raw_preset = preset if preset is not None else getattr(base, "preset", "wordpop")
+    base_preset = str(getattr(base, "preset", "wordpop") or "wordpop").strip().lower()
+    raw_preset = preset if preset is not None else base_preset
     key = str(raw_preset or "wordpop").strip().lower()
-    cfg = base if (key == "wordpop" or key not in CAPTION_PRESETS) else replace(base, **CAPTION_PRESETS[key])
+
+    if key in CAPTION_PRESETS:
+        spec = CAPTION_PRESETS[key]
+        if key != base_preset:
+            cfg = replace(base, preset=key, **spec)
+        else:
+            # Preserve explicit non-default field overrides on base while applying preset defaults
+            updates = {
+                k: v
+                for k, v in spec.items()
+                if getattr(base, k, None) == getattr(CaptionsConfig, k, None)
+            }
+            cfg = replace(base, preset=key, **updates) if updates else base
+    else:
+        cfg = base
 
     eff_sz = str(
         (safe_zone if safe_zone is not None else getattr(base, "safe_zone", "none")) or "none"
@@ -201,16 +218,11 @@ def resolve_caption_config(
     return cfg
 
 
-def build_ass_header(
-    captions: CaptionsConfig | None = None,
-    render: RenderConfig | None = None,
+def _build_ass_header_from_resolved(
+    c: CaptionsConfig,
+    r: RenderConfig,
     mode: str | None = None,
-    preset: str | None = None,
-    safe_zone: str | None = None,
 ) -> str:
-    """Build ASS script header from CaptionsConfig, RenderConfig, and layout mode."""
-    c = resolve_caption_config(captions, preset=preset, safe_zone=safe_zone)
-    r = render or RenderConfig()
     if mode in ("split", "dual"):
         hook_align = 5
         hook_margin_v = 0
@@ -233,27 +245,55 @@ def build_ass_header(
     )
 
 
+def build_ass_header(
+    captions: CaptionsConfig | None = None,
+    render: RenderConfig | None = None,
+    mode: str | None = None,
+    preset: str | None = None,
+    safe_zone: str | None = None,
+) -> str:
+    """Build ASS script header from CaptionsConfig, RenderConfig, and layout mode."""
+    c = resolve_caption_config(captions, preset=preset, safe_zone=safe_zone)
+    r = render or RenderConfig()
+    return _build_ass_header_from_resolved(c, r, mode=mode)
+
+
 def _fmt_ass_time(sec: float) -> str:
-    sec = max(0.0, sec)
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = sec % 60
-    return f"{h}:{m:02d}:{s:05.2f}"
+    total_cs = max(0, round(float(sec) * 100.0))
+    total_sec, cs = divmod(total_cs, 100)
+    total_min, s = divmod(total_sec, 60)
+    h, m = divmod(total_min, 60)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _sanitize_ass_text(text: str) -> str:
+    """Strip ASS control characters (\\, {, }, CR, LF) and normalize whitespace."""
+    cleaned = text.replace("\r", " ").replace("\n", " ")
+    cleaned = cleaned.replace("\\", "").replace("{", "").replace("}", "")
+    return " ".join(cleaned.split())
 
 
 def _group_caption_chunks(
     words: list[WordTiming],
     max_words: int = 3,
     max_gap: float = 0.6,
+    max_chars: int = 20,
 ) -> list[list[WordTiming]]:
-    """Group words into <=max_words chunks, breaking early on speech pauses or sentence punctuation."""
+    """Group words into <=max_words chunks within char-width budget, breaking early on pauses or punctuation."""
     chunks: list[list[WordTiming]] = []
     cur: list[WordTiming] = []
     for w in words:
         if cur:
             gap = w.start - cur[-1].end
             prev_punct = cur[-1].word.rstrip("\"')").endswith((".", "?", "!", ";", ":"))
-            if len(cur) >= max_words or gap > max_gap or prev_punct:
+            cur_len = sum(len(x.word) for x in cur) + max(0, len(cur) - 1)
+            cand_len = cur_len + 1 + len(w.word)
+            if (
+                len(cur) >= max_words
+                or gap > max_gap
+                or prev_punct
+                or (max_chars > 0 and cand_len > max_chars)
+            ):
                 chunks.append(cur)
                 cur = []
         cur.append(w)
@@ -262,37 +302,41 @@ def _group_caption_chunks(
     return chunks
 
 
-def _ass_rounded_rect_path(w: float, h: float, r: float) -> str:
-    """Generate an ASS \\p1 cubic-Bezier rounded rectangle path of size w x h with corner radius r."""
+def _ass_rounded_rect_path(w: float, h: float, r: float, ox: float = 0.0, oy: float = 0.0) -> str:
+    """Generate an ASS \\p1 cubic-Bezier rounded rectangle path of size w x h with corner radius r offset by (ox, oy)."""
     wi = max(1, round(w))
     hi = max(1, round(h))
     ri = max(0, min(round(r), wi // 2, hi // 2))
+    x0 = round(ox)
+    y0 = round(oy)
+    x1 = x0 + wi
+    y1 = y0 + hi
     if ri == 0:
-        return f"m 0 0 l {wi} 0 l {wi} {hi} l 0 {hi}"
+        return f"m {x0} {y0} l {x1} {y0} l {x1} {y1} l {x0} {y1}"
     c = round(ri * 0.55228475)
     return (
-        f"m {ri} 0 "
-        f"l {wi - ri} 0 "
-        f"b {wi - ri + c} 0 {wi} {ri - c} {wi} {ri} "
-        f"l {wi} {hi - ri} "
-        f"b {wi} {hi - ri + c} {wi - ri + c} {hi} {wi - ri} {hi} "
-        f"l {ri} {hi} "
-        f"b {ri - c} {hi} 0 {hi - ri + c} 0 {hi - ri} "
-        f"l 0 {ri} "
-        f"b 0 {ri - c} {ri - c} 0 {ri} 0"
+        f"m {x0 + ri} {y0} "
+        f"l {x1 - ri} {y0} "
+        f"b {x1 - ri + c} {y0} {x1} {y0 + ri - c} {x1} {y0 + ri} "
+        f"l {x1} {y1 - ri} "
+        f"b {x1} {y1 - ri + c} {x1 - ri + c} {y1} {x1 - ri} {y1} "
+        f"l {x0 + ri} {y1} "
+        f"b {x0 + ri - c} {y1} {x0} {y1 - ri + c} {x0} {y1 - ri} "
+        f"l {x0} {y0 + ri} "
+        f"b {x0} {y0 + ri - c} {x0 + ri - c} {y0} {x0 + ri} {y0}"
     )
 
 
-def _ass_accent_bar_path(height: float, width: float = 6.0) -> str:
-    """Generate an ASS \\p1 rounded vertical accent bar path."""
+def _ass_accent_bar_path(height: float, width: float = 6.0, ox: float = 0.0, oy: float = 0.0) -> str:
+    """Generate an ASS \\p1 rounded vertical accent bar path offset by (ox, oy)."""
     bar_w = max(2.0, float(width))
     bar_h = max(bar_w, float(height))
-    return _ass_rounded_rect_path(bar_w, bar_h, bar_w / 2.0)
+    return _ass_rounded_rect_path(bar_w, bar_h, bar_w / 2.0, ox=ox, oy=oy)
 
 
 def _wrap_hook_text(text: str, max_line_chars: int = 18) -> str:
     """Wrap long hook banners onto 2 balanced lines using ASS \\N break."""
-    cleaned = text.replace("{", "").replace("}", "").strip()
+    cleaned = _sanitize_ass_text(text)
     if len(cleaned) <= max_line_chars or " " not in cleaned:
         return cleaned
     words = cleaned.split()
@@ -330,30 +374,42 @@ def write_ass_captions(
 
     if hook_text.strip():
         wrapped_hook = _wrap_hook_text(hook_text.strip(), max_line_chars=18)
-        if wrapped_hook:
+        hook_end_sec = min(c.hook_duration_sec, clip_dur)
+        if wrapped_hook and round(hook_end_sec * 100.0) > 0:
             lines = wrapped_hook.split("\\N")
             max_chars = max(len(line) for line in lines)
             pill_w = min(int(r.width * 0.86), max(280, int(max_chars * c.hook_font_size * 0.58) + 88))
             line_h = int(c.hook_font_size * 1.18)
             pill_h = line_h * len(lines) + 40
             cx = r.width // 2
-            cy = r.height // 2 if mode in ("split", "dual") else c.hook_margin_v + pill_h // 2
+            if mode == "split":
+                cy = round(r.height * 0.35)
+            elif mode == "dual":
+                cy = r.height // 2
+            else:
+                cy = c.hook_margin_v + pill_h // 2
 
             pop_fx = r"\fad(100,220)\fscx86\fscy86\t(0,110,\fscx104\fscy104)\t(110,190,\fscx100\fscy100)"
             hook_start = _fmt_ass_time(0.0)
-            hook_end = _fmt_ass_time(min(c.hook_duration_sec, clip_dur))
+            hook_end = _fmt_ass_time(hook_end_sec)
 
+            # Anchor both pill and accent bar at (cx, cy) via \an7 so \fscx/\fscy pop animation stays locked
             pill_r = min(24, pill_h // 4)
-            pill_path = _ass_rounded_rect_path(pill_w, pill_h, pill_r)
+            pill_path = _ass_rounded_rect_path(pill_w, pill_h, pill_r, ox=-pill_w / 2.0, oy=-pill_h / 2.0)
             events.append(
-                f"Dialogue: 1,{hook_start},{hook_end},HookBg,,0,0,0,,{{\\an5\\pos({cx},{cy}){pop_fx}\\p1}}{pill_path}{{\\p0}}"
+                f"Dialogue: 1,{hook_start},{hook_end},HookBg,,0,0,0,,{{\\an7\\pos({cx},{cy}){pop_fx}\\p1}}{pill_path}{{\\p0}}"
             )
 
+            bar_w = 6.0
             bar_h = max(24, pill_h - 36)
-            bar_x = cx - pill_w // 2 + 20
-            bar_path = _ass_accent_bar_path(bar_h, width=6.0)
+            bar_path = _ass_accent_bar_path(
+                bar_h,
+                width=bar_w,
+                ox=-pill_w / 2.0 + 20.0 - bar_w / 2.0,
+                oy=-bar_h / 2.0,
+            )
             events.append(
-                f"Dialogue: 2,{hook_start},{hook_end},HookBg,,0,0,0,,{{\\an5\\pos({bar_x},{cy})\\1c&H003300FF&\\bord0\\shad0\\1a&H00&{pop_fx}\\p1}}{bar_path}{{\\p0}}"
+                f"Dialogue: 2,{hook_start},{hook_end},HookBg,,0,0,0,,{{\\an7\\pos({cx},{cy})\\1c&H003300FF&\\bord0\\shad0\\1a&H00&{pop_fx}\\p1}}{bar_path}{{\\p0}}"
             )
 
             if len(lines) >= 2:
@@ -365,24 +421,37 @@ def write_ass_captions(
             )
 
     kinetic = bool(getattr(c, "kinetic_bounce", True))
+    usable_w = max(320, r.width - c.margin_l - c.margin_r)
+    char_budget = max(12, min(26, int(usable_w / max(1.0, c.font_size * 0.56 * (1.12 if kinetic else 1.0)))))
     in_window = [w for w in merge_subwords(words) if w.end > clip_start and w.start < clip_end]
-    for chunk in _group_caption_chunks(in_window, max_words=c.max_words, max_gap=c.max_gap_sec):
+    for chunk in _group_caption_chunks(
+        in_window,
+        max_words=c.max_words,
+        max_gap=c.max_gap_sec,
+        max_chars=char_budget,
+    ):
         c_start = max(0.0, chunk[0].start - clip_start)
         c_end = min(clip_dur, chunk[-1].end - clip_start)
         if c_end <= c_start:
             continue
         chunk_tokens: list[tuple[str, str]] = []
+        valid_words: list[WordTiming] = []
         for w in chunk:
-            clean = w.word.replace("{", "").replace("}", "")
+            clean = _sanitize_ass_text(w.word)
+            if not clean:
+                continue
             txt = clean.upper() if c.uppercase else clean
             chunk_tokens.append((clean, txt))
+            valid_words.append(w)
+        if not valid_words:
+            continue
 
-        n_words = len(chunk)
+        n_words = len(valid_words)
         step_cursor = c_start
-        for idx, _w in enumerate(chunk):
+        for idx, _w in enumerate(valid_words):
             step_start = step_cursor
             if idx + 1 < n_words:
-                next_start = max(step_start, min(c_end, chunk[idx + 1].start - clip_start))
+                next_start = max(step_start, min(c_end, valid_words[idx + 1].start - clip_start))
                 if next_start <= step_start:
                     remaining = c_end - step_start
                     step_end = min(c_end, step_start + remaining / float(n_words - idx))
@@ -393,6 +462,10 @@ def write_ass_captions(
             if step_end <= step_start:
                 continue
             step_cursor = step_end
+            start_cs = max(0, round(step_start * 100.0))
+            end_cs = max(0, round(step_end * 100.0))
+            if start_cs >= end_cs:
+                continue
 
             parts: list[str] = []
             for j, (raw_tok, disp_tok) in enumerate(chunk_tokens):
@@ -413,7 +486,7 @@ def write_ass_captions(
             )
 
     ass_path.parent.mkdir(parents=True, exist_ok=True)
-    header = build_ass_header(c, render_config, mode=mode, preset=preset, safe_zone=safe_zone)
+    header = _build_ass_header_from_resolved(c, r, mode=mode)
     ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return ass_path
 
@@ -425,6 +498,7 @@ def render_hyperframes_overlay(
     handle: str = "@dropzoneclips",
     fps: int = 60,
     quality: str = "looks",
+    timeout: float = 120.0,
 ) -> Path:
     """Render a transparent VP9 WebM motion overlay via HyperFrames."""
     hf_bin, resolved_dir = resolve_hyperframes_bin(project_dir.parent)
@@ -446,14 +520,25 @@ def render_hyperframes_overlay(
         "--variables", variables,
         "--output", str(output_webm),
     ]
-    subprocess.run(cmd, check=True, cwd=str(eff_dir), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    subprocess.run(
+        cmd,
+        check=True,
+        cwd=str(eff_dir),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
     return output_webm
 
 
 def _escape_filter_path(path: Path) -> str:
-    """Escape a filesystem path for FFmpeg libavfilter option values."""
+    """Two-level escape a filesystem path for FFmpeg libavfilter option values (ass, sendcmd)."""
     s = path.as_posix()
-    for ch in ("\\", ":", "'", ",", ";", "[", "]", "="):
+    # Level 1 (filter option value): escape \, ', :
+    s = s.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+    # Level 2 (filtergraph description): escape \, ', [, ], ,, ;, =
+    for ch in ("\\", "'", "[", "]", ",", ";", "="):
         s = s.replace(ch, f"\\{ch}")
     return s
 
@@ -559,9 +644,9 @@ def write_clip_metadata(
     return meta_path
 
 
-def _encoder_args(encoder: str, cq: int, render_cfg: RenderConfig | None = None) -> list[str]:
+def _encoder_args(encoder: str, cq: int | None, render_cfg: RenderConfig | None = None) -> list[str]:
     r = render_cfg or RenderConfig()
-    eff_cq = cq if render_cfg is None else r.cq
+    eff_cq = int(cq) if cq is not None else r.cq
     if encoder == "h264_nvenc":
         return [
             "-c:v", "h264_nvenc", "-preset", r.nvenc_preset, "-tune", r.nvenc_tune,
@@ -607,6 +692,78 @@ def _encoder_args(encoder: str, cq: int, render_cfg: RenderConfig | None = None)
     ]
 
 
+_HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+_HDR_TONEMAP_CHAIN = (
+    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+    "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+)
+_LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+
+
+def _is_hdr_video(video_path: Path) -> bool:
+    """Return True if the video stream uses PQ (smpte2084) or HLG (arib-std-b67) HDR transfer."""
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=color_transfer", "-of", "csv=p=0",
+                str(video_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0:
+            trc = res.stdout.strip().lower()
+            return trc in _HDR_TRANSFERS
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def _measure_loudnorm_stats(
+    video_path: Path,
+    start: float,
+    duration: float,
+    ren_cfg: RenderConfig,
+) -> dict[str, float] | None:
+    """Run a fast audio-only pass to measure EBU R128 stats for 2-pass linear loudnorm."""
+    cmd = [
+        "ffmpeg", "-hide_banner",
+        "-ss", f"{start:.3f}",
+        "-t", f"{duration:.3f}",
+        "-i", str(video_path),
+        "-vn",
+        "-af", (
+            f"asetpts=PTS-STARTPTS,"
+            f"aformat=sample_rates={ren_cfg.audio_sample_rate}:channel_layouts=stereo,"
+            f"loudnorm=I={ren_cfg.loudnorm_i}:TP={ren_cfg.loudnorm_tp}:LRA={ren_cfg.loudnorm_lra}:print_format=json"
+        ),
+        "-f", "null", "-",
+    ]
+    try:
+        res = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=60)
+        if res.returncode != 0 or not res.stderr:
+            return None
+        match = _LOUDNORM_JSON_RE.search(res.stderr)
+        if not match:
+            return None
+        data = json.loads(match.group(0))
+        keys = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        stats: dict[str, float] = {}
+        for k in keys:
+            val = float(data[k])
+            if not math.isfinite(val):
+                return None
+            stats[k] = val
+        if stats["input_i"] <= -70.0:
+            return None
+        return stats
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return None
+
+
 def render_clip_nvenc(
     video_path: Path,
     start: float,
@@ -614,8 +771,8 @@ def render_clip_nvenc(
     layout_filter: str,
     ass_path: Path | None,
     output_path: Path,
-    fps: int = 60,
-    cq: int = 25,
+    fps: int | None = None,
+    cq: int | None = None,
     overlay_path: Path | None = None,
     cutout_path: Path | None = None,
     cutout_xy: tuple[str, str] = ("0", "H-h"),
@@ -625,11 +782,17 @@ def render_clip_nvenc(
     captions_enabled: bool = True,
     on_process_start: Callable[[subprocess.Popen[str]], None] | None = None,
     on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
+    pip_assets: dict[str, Any] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
-    """Single-pass FFmpeg render with NVENC/libx264 fallback, optional cutout/overlay/ASS, loudnorm, limiter, and auto-ducked BG music or ambient fallback."""
+    """Single-pass FFmpeg render with encoder-chain fallback, static PNG PiP or legacy cutout, HDR->SDR tonemap, 2-pass loudnorm, limiter, and auto-ducked BG music."""
+    if cancel_check is not None and cancel_check():
+        raise RuntimeError("Render cancelled")
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ren_cfg = render_config or RenderConfig()
-    eff_fps = fps if render_config is None else (fps or ren_cfg.fps)
+    eff_fps = int(fps) if fps is not None else (ren_cfg.fps if render_config is not None else 60)
+    eff_cq = int(cq) if cq is not None else (ren_cfg.cq if render_config is not None else 19)
 
     ass_filter = ""
     if captions_enabled and ass_path is not None and ass_path.exists():
@@ -642,8 +805,15 @@ def render_clip_nvenc(
             ass_filter = f",ass={escaped}"
 
     has_cutout = cutout_path is not None and cutout_path.exists()
+    has_pip = (
+        not has_cutout
+        and pip_assets is not None
+        and Path(pip_assets["alpha_png"]).exists()
+        and Path(pip_assets["bezel_png"]).exists()
+    )
     has_overlay = overlay_path is not None and overlay_path.exists()
     src_has_audio = has_audio_stream(video_path)
+    is_hdr = _is_hdr_video(video_path)
 
     bg_cfg = resolve_bg_music_config(bg_music_config) if bg_music_config is not None else None
     active_bg: Path | None = bg_music_path
@@ -675,25 +845,75 @@ def render_clip_nvenc(
             sys.stderr.write(f"[warn] failed to probe bg track duration for {active_bg}: {exc}\n")
             bg_start_ss = 0.0
 
-    loudnorm_f = (
-        f"loudnorm=I={ren_cfg.loudnorm_i}:TP={ren_cfg.loudnorm_tp}:LRA={ren_cfg.loudnorm_lra}"
-        if ren_cfg.loudnorm_enabled
-        else "anull"
-    )
+    loudnorm_f = "anull"
+    if src_has_audio and ren_cfg.loudnorm_enabled:
+        ln_stats = _measure_loudnorm_stats(video_path, start, duration, ren_cfg)
+        if ln_stats is not None:
+            loudnorm_f = (
+                f"loudnorm=I={ren_cfg.loudnorm_i}:TP={ren_cfg.loudnorm_tp}:LRA={ren_cfg.loudnorm_lra}"
+                f":measured_I={ln_stats['input_i']:.2f}:measured_TP={ln_stats['input_tp']:.2f}"
+                f":measured_LRA={ln_stats['input_lra']:.2f}:measured_thresh={ln_stats['input_thresh']:.2f}"
+                f":offset={ln_stats['target_offset']:.2f}:linear=true"
+            )
+        else:
+            loudnorm_f = f"loudnorm=I={ren_cfg.loudnorm_i}:TP={ren_cfg.loudnorm_tp}:LRA={ren_cfg.loudnorm_lra}"
+
+    aformat_f = f"aformat=sample_rates={ren_cfg.audio_sample_rate}:channel_layouts=stereo"
+    limiter_f = f"alimiter=limit={ren_cfg.limiter_limit:.3f}" if ren_cfg.limiter_enabled else ""
+    pre_v = f"setpts=PTS-STARTPTS,fps={eff_fps}"
+    if is_hdr:
+        pre_v = f"{pre_v},{_HDR_TONEMAP_CHAIN}"
 
     def _run_with_encoder(encoder: str) -> None:
         cmd = ["ffmpeg", "-y"]
         if encoder == "h264_vaapi":
-            cmd.extend(["-vaapi_device", "/dev/dri/renderD128"])
+            cmd.extend(["-vaapi_device", find_vaapi_device() or "/dev/dri/renderD128"])
         cmd.extend([
             "-ss", f"{start:.3f}",
             "-i", str(video_path),
         ])
-        use_fc = has_cutout or has_overlay or has_bg
+        use_fc = has_cutout or has_pip or has_overlay or has_bg
         if use_fc:
-            chains = [f"[0:v]{layout_filter},fps={eff_fps}[base]"]
-            cur_label = "[base]"
+            chains: list[str] = []
             next_input_idx = 1
+            if has_pip and pip_assets is not None:
+                chains.append(f"[0:v]{pre_v},split=2[vmain][vcam]")
+                chains.append(f"[vmain]{layout_filter}[base]")
+                alpha_idx = next_input_idx
+                bezel_idx = next_input_idx + 1
+                next_input_idx += 2
+                cmd.extend([
+                    "-loop", "1", "-i", str(pip_assets["alpha_png"]),
+                    "-loop", "1", "-i", str(pip_assets["bezel_png"]),
+                ])
+                cx_p = int(pip_assets["cx"])
+                cy_p = int(pip_assets["cy"])
+                cw_p = int(pip_assets["cw"])
+                ch_p = int(pip_assets["ch"])
+                out_w_p = int(pip_assets["out_w"])
+                out_h_p = int(pip_assets["out_h"])
+                canvas_w_p = int(pip_assets["canvas_w"])
+                canvas_h_p = int(pip_assets["canvas_h"])
+                pad_l_p = int(pip_assets["pad_left"])
+                pad_t_p = int(pip_assets["pad_top"])
+                chains.append(
+                    f"[vcam]crop={cw_p}:{ch_p}:{cx_p}:{cy_p},hqdn3d=1.2:0.9:2.5:2.0,"
+                    f"scale={out_w_p}:{out_h_p}:flags=lanczos,cas=0.22,"
+                    f"pad={canvas_w_p}:{canvas_h_p}:{pad_l_p}:{pad_t_p}:color=black,format=rgba[cam_pad]"
+                )
+                chains.append(f"[{alpha_idx}:v]format=gray[pip_alpha]")
+                chains.append(f"[{bezel_idx}:v]format=rgba[pip_bezel]")
+                chains.append("[cam_pad][pip_alpha]alphamerge=shortest=1[cam_alpha]")
+                chains.append("[cam_alpha][pip_bezel]overlay=0:0:shortest=1:format=auto[pip_layer]")
+                cx_expr, cy_expr = cutout_xy
+                out_lbl = "[with_cut]" if has_overlay else ("[pre_ass]" if ass_filter else "[outv]")
+                chains.append(
+                    f"[base][pip_layer]overlay=x={cx_expr}:y={cy_expr}:shortest=1:format=auto{out_lbl}"
+                )
+                cur_label = out_lbl
+            else:
+                chains.append(f"[0:v]{pre_v},{layout_filter}[base]")
+                cur_label = "[base]"
 
             if has_cutout:
                 cmd.extend(["-i", str(cutout_path)])
@@ -730,7 +950,11 @@ def render_clip_nvenc(
                     if bg_start_ss > 0.0:
                         cmd.extend(["-ss", f"{bg_start_ss:.3f}"])
                     cmd.extend(["-stream_loop", "-1", "-i", str(active_bg)])
-                    bg_steps = [f"[{bg_idx}:a]atrim=0:{duration:.3f}", "asetpts=PTS-STARTPTS"]
+                    bg_steps = [
+                        f"[{bg_idx}:a]asetpts=PTS-STARTPTS",
+                        f"atrim=0:{duration:.3f}",
+                        aformat_f,
+                    ]
                     if bg_cfg.eq.enabled:
                         bg_steps.append(f"highpass=f={bg_cfg.eq.highpass_hz}")
                         bg_steps.append(f"lowpass=f={bg_cfg.eq.lowpass_hz}")
@@ -743,14 +967,21 @@ def render_clip_nvenc(
                         "-f", "lavfi", "-i",
                         f"anoisesrc=color={amb.type}:sample_rate={ren_cfg.audio_sample_rate}:amplitude={amb.volume:.4f}:duration={duration:.3f}",
                     ])
-                    bg_steps = [f"[{bg_idx}:a]lowpass=f={amb.lowpass_hz}"]
+                    bg_steps = [
+                        f"[{bg_idx}:a]asetpts=PTS-STARTPTS",
+                        aformat_f,
+                        f"lowpass=f={amb.lowpass_hz}",
+                    ]
                 bg_steps.extend([
                     f"afade=t=in:st=0:d={bg_cfg.fade_in_sec:.3f}",
                     f"afade=t=out:st={fade_out_start:.3f}:d={bg_cfg.fade_out_sec:.3f}[bg_prep]",
                 ])
                 chains.append(",".join(bg_steps))
                 if src_has_audio:
-                    chains.append(f"[0:a]{loudnorm_f}[main_a]")
+                    voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
+                    if ren_cfg.loudnorm_enabled:
+                        voice_steps.append(loudnorm_f)
+                    chains.append(f"[0:a]{','.join(voice_steps)}[main_a]")
                     if bg_cfg.ducking.enabled:
                         chains.append("[main_a]asplit=2[main_sc][main_mix]")
                         chains.append(
@@ -759,15 +990,24 @@ def render_clip_nvenc(
                         chains.append("[main_mix][bg_ducked]amix=inputs=2:duration=first:normalize=0[mixed_a]")
                     else:
                         chains.append("[main_a][bg_prep]amix=inputs=2:duration=first:normalize=0[mixed_a]")
-                    if ren_cfg.limiter_enabled:
-                        chains.append(f"[mixed_a]alimiter=limit={ren_cfg.limiter_limit:.3f}[outa]")
+                    if limiter_f:
+                        chains.append(f"[mixed_a]{limiter_f}[outa]")
                     else:
                         chains.append("[mixed_a]anull[outa]")
                     audio_map = ["-map", "[outa]"]
                 else:
-                    audio_map = ["-map", "[bg_prep]"]
+                    if limiter_f:
+                        chains.append(f"[bg_prep]{limiter_f}[outa]")
+                        audio_map = ["-map", "[outa]"]
+                    else:
+                        audio_map = ["-map", "[bg_prep]"]
             elif src_has_audio:
-                chains.append(f"[0:a]{loudnorm_f}[outa]")
+                voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
+                if ren_cfg.loudnorm_enabled:
+                    voice_steps.append(loudnorm_f)
+                if limiter_f:
+                    voice_steps.append(limiter_f)
+                chains.append(f"[0:a]{','.join(voice_steps)}[outa]")
                 audio_map = ["-map", "[outa]"]
 
             fc = ";".join(chains)
@@ -778,17 +1018,30 @@ def render_clip_nvenc(
                 *audio_map,
             ])
         else:
-            vf = f"{layout_filter},fps={eff_fps}{ass_filter}"
+            vf = f"{pre_v},{layout_filter}{ass_filter}"
             if encoder == "h264_vaapi":
                 vf += ",format=nv12,hwupload"
             cmd.extend([
                 "-t", f"{duration:.3f}",
                 "-vf", vf,
             ])
-            if src_has_audio and ren_cfg.loudnorm_enabled:
-                cmd.extend(["-af", loudnorm_f])
+            if src_has_audio:
+                af_steps = ["asetpts=PTS-STARTPTS", aformat_f]
+                if ren_cfg.loudnorm_enabled:
+                    af_steps.append(loudnorm_f)
+                if limiter_f:
+                    af_steps.append(limiter_f)
+                cmd.extend(["-af", ",".join(af_steps)])
 
-        cmd.extend(_encoder_args(encoder, cq, ren_cfg))
+        cmd.extend(_encoder_args(encoder, eff_cq, ren_cfg))
+        cmd.extend([
+            "-g", str(eff_fps * 2),
+            "-profile:v", "high",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-color_range", "tv",
+        ])
         if src_has_audio or has_bg:
             cmd.extend(["-c:a", "aac", "-ar", str(ren_cfg.audio_sample_rate), "-b:a", ren_cfg.audio_bitrate])
         cmd.extend([
@@ -807,18 +1060,28 @@ def render_clip_nvenc(
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, cmd, output="", stderr=stderr_out)
 
-    preferred = (
-        detect_best_encoder(ren_cfg.encoder, ren_cfg.fallback_encoder)
-        if ren_cfg.encoder == "auto"
-        else ren_cfg.encoder
-    )
-    fallback = ren_cfg.fallback_encoder
-    try:
-        _run_with_encoder(preferred)
-    except subprocess.CalledProcessError as exc:
-        if preferred != fallback and fallback:
-            sys.stderr.write(f"[warn] encoder {preferred} failed, falling back to {fallback}: {exc.stderr[-300:] if exc.stderr else exc}\n")
-            _run_with_encoder(fallback)
-        else:
+    if ren_cfg.encoder == "auto":
+        encoder_chain = detect_encoder_chain("auto", ren_cfg.fallback_encoder)
+    else:
+        encoder_chain = [ren_cfg.encoder]
+        if ren_cfg.fallback_encoder and ren_cfg.fallback_encoder != ren_cfg.encoder:
+            encoder_chain.append(ren_cfg.fallback_encoder)
+
+    for idx, enc in enumerate(encoder_chain):
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("Render cancelled")
+        try:
+            _run_with_encoder(enc)
+            return output_path
+        except subprocess.CalledProcessError as exc:
+            if cancel_check is not None and cancel_check():
+                raise
+            if idx + 1 < len(encoder_chain):
+                nxt = encoder_chain[idx + 1]
+                sys.stderr.write(
+                    f"[warn] encoder {enc} failed, falling back to {nxt}: "
+                    f"{exc.stderr[-300:] if exc.stderr else exc}\n"
+                )
+                continue
             raise
     return output_path

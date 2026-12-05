@@ -29,7 +29,7 @@ from dropzone_clipper.render import CAPTION_PRESETS, _encoder_args, build_ass_he
 from dropzone_clipper.selector import llm_configured, select_highlights_with_llm
 from dropzone_clipper.signals import WordTiming
 from dropzone_clipper.ui_server import create_ui_server, shutdown_ui_server
-from dropzone_clipper.watcher import STATE_FILENAME, watch_folder
+from dropzone_clipper.watcher import watch_folder, watcher_state_path
 
 
 def _call_mcp_tool(server: Any, name: str, args: dict[str, Any]) -> Any:
@@ -414,7 +414,7 @@ def test_watch_folder_processes_once_and_persists_state(tmp_path: Path, monkeypa
     assert calls[0]["mode"] == "greenscreen"
     assert calls[0]["preset"] == "neon"
 
-    state_file = work_dir / STATE_FILENAME
+    state_file = watcher_state_path(work_dir, replays_dir)
     assert state_file.is_file()
     saved_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert "replay_001.mp4" in saved_state
