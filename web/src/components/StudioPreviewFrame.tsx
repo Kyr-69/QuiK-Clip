@@ -10,6 +10,10 @@ interface StudioPreviewFrameProps {
 export function StudioPreviewFrame({ mode }: StudioPreviewFrameProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [isMuted, setIsMuted] = useState(true);
+  const isLocalPreview =
+    import.meta.env.DEV ||
+    (typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'));
 
   useEffect(() => {
     const video = videoRef.current;
@@ -54,6 +58,7 @@ export function StudioPreviewFrame({ mode }: StudioPreviewFrameProps) {
         aria-label={`${mode.displayName} 9:16 preview clip`}
         className="absolute inset-0 h-full w-full object-cover"
       >
+        {isLocalPreview && <source src={mode.localVideoSrc} type="video/mp4" />}
         <source src={mode.videoSrc} type="video/mp4" />
       </video>
 

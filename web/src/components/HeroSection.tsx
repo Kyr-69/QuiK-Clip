@@ -128,7 +128,7 @@ export function HeroSection() {
               />
             </span>
             <span>YOLOv11 + faster-whisper</span>
-            <span>11-tool FastMCP server</span>
+            <span>12-tool FastMCP server</span>
           </div>
         </div>
 
@@ -136,7 +136,7 @@ export function HeroSection() {
           <div className="rounded-2xl border border-border-hairline bg-bg-surface/95 p-2 backdrop-blur-sm">
             <StudioPreviewFrame mode={activeMode} />
             <div
-              className="mt-2 grid grid-cols-5 gap-1"
+              className="mt-2 grid grid-cols-4 gap-1"
               role="tablist"
               aria-label="Preview clip layout mode"
             >

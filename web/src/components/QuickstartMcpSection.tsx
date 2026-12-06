@@ -99,7 +99,7 @@ export function QuickstartMcpSection() {
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="text-base font-medium text-text-primary">Exposed MCP surface</h3>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums text-text-muted">
-              <span>11 tools</span>
+              <span>12 tools</span>
               <span>4 resources</span>
               <span>3 prompts</span>
             </div>

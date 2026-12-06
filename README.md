@@ -67,9 +67,8 @@
 | **Auto-Follow** | `--mode track` | 60 Hz YOLOv11n + ByteTrack PCHIP smooth virtual camera with deadzone, challenger hysteresis, and hard-cut resets | IRL VODs, vlogs, tutorials, or when the facecam/person is the main entertainment (stunts, walking, reactions) |
 | **Smart Split** | `--mode split` *(legacy alias `--mode dual`)* | Middle ground between `track` and `pip` — auto-selects corner facecam top + tracked gameplay bottom, or falls back cleanly to a 50/50 side-by-side dual-cam vertical stack when no corner cam is found (use `dual` to force 50/50 dual-cam) | Reaction gaming VODs, horror games, podcasts, interviews, co-op streams |
 | **Cinema Blur** | `--mode blur` | Full 16:9 frame centered sharp over a darkened blurred 9:16 backdrop (zero crop) | IRL / wide full-HUD moments, esports plays, slides, cinematic clips where cropping loses context |
-| **Dynamic Cut** *(experimental)* | `--mode dynamic` | Starts in rounded facecam PiP, cuts to fullscreen facecam on reaction/stunt spikes (or manual `--layout-cuts`), and cuts back to PiP | Reaction spikes, backflips, chair jumps, mid-clip IRL stunts |
 
-> **Mid-clip style switching (`--mode dynamic`):** single-pass PiP &harr; fullscreen facecam switching driven by automatic reaction/stunt spike detection or explicit timestamps (`--layout-cuts '0:pip,11.5:fullscreen,16.5:pip'`), with resolved cut windows recorded under `layout_segments` in `{stem}.meta.json`.
+> **Experimental mid-clip style switching (`--mode dynamic` — Dynamic Cut):** starts in rounded facecam PiP, cuts to fullscreen facecam on automatic reaction/stunt spikes or explicit timestamps (`--layout-cuts '0:pip,11.5:fullscreen,16.5:pip'`), and cuts back to PiP (best for reaction spikes, backflips, chair jumps, and mid-clip IRL stunts; resolved windows are persisted under `layout_segments` in `{stem}.meta.json`).
 
 ---
 
@@ -96,8 +95,8 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
 | [Dockerfile](Dockerfile) | Slim self-hosted container running `quik-clip-mcp` over Streamable HTTP with `/health` |
 | [config.example.json](config.example.json) | 9-section config template (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `server`) |
 | [assets/music/CATALOG.json](assets/music/CATALOG.json) | DMCA-safe music pack attribution catalog (also bundled in wheel `data/music/`) |
-| [clip.py](clip.py) | Repo-root CLI wrapper calling `dropzone_clipper:main` (`check`, `ingest`, `detect`, `run`, `outputs`, `clean`, `ui`, `watch`, `mcp`) |
-| [src/dropzone_clipper/__init__.py](src/dropzone_clipper/__init__.py) | `quik-clip` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `clean`, `ui`, `watch`, `mcp`, `--caption-style`, `--json`, `--version`, `--export-kits`, `--fresh`) |
+| [clip.py](clip.py) | Repo-root CLI wrapper calling `dropzone_clipper:main` (`check`, `ingest`, `detect`, `run`, `outputs`, `clean`, `ui`, `watch`, `inspect-audio`, `mcp`) |
+| [src/dropzone_clipper/__init__.py](src/dropzone_clipper/__init__.py) | `quik-clip` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `clean`, `ui`, `watch`, `inspect-audio`, `mcp`, `--caption-style`, `--json`, `--version`, `--export-kits`, `--fresh`) |
 | [src/dropzone_clipper/paths.py](src/dropzone_clipper/paths.py) | Relocatable `QUIK_CLIP_HOME` / XDG data + model cache + `importlib.resources` bundled fonts/catalog resolver |
 | [src/dropzone_clipper/resume.py](src/dropzone_clipper/resume.py) | `pipeline_stamp.json` stage-artifact resume and `--fresh` cache invalidation |
 | [src/dropzone_clipper/publish_kit.py](src/dropzone_clipper/publish_kit.py) | Cover frame (`.cover.jpg`), post copy (`.post.txt`), `.srt` subtitles, FCPXML 1.10 (`.fcpxml`), CMX 3600 EDL (`.edl`), and Publish Kit (`.kit.zip`) generator |
@@ -352,7 +351,7 @@ Connect remote MCP clients to `https://clip.example.com/mcp` with header `Author
 
 ## Static Website (`web/`)
 
-Live interactive 4-style studio showcase: **[https://quik-clip-rho.vercel.app/](https://quik-clip-rho.vercel.app/)** (deployed on Vercel; HQ 1080x1920@60fps showcase clips stream from the [`showcase-clips`](https://github.com/Kyr-69/QuiK-Clip/releases/tag/showcase-clips) GitHub Release so `git clone` stays lightweight).
+Live interactive 4-style studio showcase: **[https://quik-clip-rho.vercel.app/](https://quik-clip-rho.vercel.app/)** (deployed on Vercel; HQ 1080x1920@30fps showcase clips stream from the [`showcase-clips`](https://github.com/Kyr-69/QuiK-Clip/releases/tag/showcase-clips) GitHub Release so `git clone` stays lightweight).
 
 The React 19 + Vite + Tailwind CSS v4 + TypeScript source lives in [`web/`](web/):
 

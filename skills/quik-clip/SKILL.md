@@ -22,7 +22,7 @@ Use **QuiK-Clip v3.2.0** (`uvx quik-clip-mcp` / `uv tool install quik-clip-mcp` 
 6. Optionally run `inspect_audio(source, start?, duration?, transcribe?, low_conf_threshold?)` (local `stdio` only) to verify rendered clip loudness (`lufs`, `true_peak_db`), Silero VAD speech coverage, and `low_confidence_words` before delivery.
 7. Deliver each clip's `clip`, `cover`, `kit_path` (bundles `.cover.jpg`, `.post.txt`, `.srt`, probed `.fcpxml`, clip-relative `.edl`, and `.kit.zip`, or authenticated `/downloads/` URLs including `.srt`/`.fcpxml`/`.post.txt` on remote HTTP), plus one combined description + hashtags block (3–4 hashtags max).
 
-## Clip Styles & When to Use Each
+## 4 Clip Styles & When to Use Each
 
 | Style | Mode Flag / ID | Layout | Best For |
 | --- | --- | --- | --- |
@@ -30,7 +30,8 @@ Use **QuiK-Clip v3.2.0** (`uvx quik-clip-mcp` / `uv tool install quik-clip-mcp` 
 | **Auto-Follow** | `--mode track` | 60 Hz YOLOv11n + ByteTrack PCHIP smooth virtual camera with deadzone, challenger hysteresis, and hard-cut resets | IRL VODs, vlogs, tutorials, or when the facecam/person is the main entertainment (stunts, walking, reactions) |
 | **Smart Split** | `--mode split` *(legacy alias `--mode dual`)* | Middle ground between `track` and `pip` — auto-selects corner facecam top + tracked gameplay bottom, or falls back cleanly to a 50/50 side-by-side dual-cam vertical stack when no corner cam is found (use `dual` to force 50/50 dual-cam) | Reaction gaming VODs, horror games, podcasts, interviews, co-op streams |
 | **Cinema Blur** | `--mode blur` | Full 16:9 frame centered sharp over a darkened blurred 9:16 backdrop (zero crop) | IRL / wide full-HUD moments, esports plays, slides, cinematic clips where cropping loses context |
-| **Dynamic Cut** *(experimental)* | `--mode dynamic` | Starts in rounded facecam PiP, cuts to fullscreen facecam on reaction/stunt spikes (or manual `--layout-cuts`), and cuts back to PiP | Reaction spikes, backflips, chair jumps, mid-clip IRL stunts |
+
+> **Experimental (`--mode dynamic` — Dynamic Cut):** starts in rounded facecam PiP, cuts to fullscreen facecam on reaction/stunt spikes (or manual `--layout-cuts '0:pip,11.5:fullscreen,16.5:pip'`), and cuts back to PiP (`layout_segments` persisted in `.meta.json`).
 
 ## CLI Quick Reference
 

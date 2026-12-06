@@ -9,6 +9,7 @@ export interface ReframeModeSpec {
   bestFor: string;
   cliFlag: string;
   timecode: string;
+  localVideoSrc: string;
   videoSrc: string;
   posterSrc: string;
 }
@@ -53,7 +54,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Detects the corner webcam automatically, frames the speaker cleanly in a rounded dual-bezel PiP bottom-left, and tracks vertical gameplay at 60 Hz behind it.',
     bestFor: 'Gaming streams, live reactions, commentary',
     cliFlag: '--mode pip',
-    timecode: '00:13:35 -> 00:14:05',
+    timecode: '02:00:50 -> 02:01:24',
+    localVideoSrc: './clips/greenscreen.mp4',
     videoSrc: `${SHOWCASE_CDN}/greenscreen.mp4`,
     posterSrc: './clips/greenscreen.jpg'
   },
@@ -66,7 +68,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Spring-damped virtual camera follows the active subject across 16:9 footage with challenger hysteresis and instant snap on scene cuts.',
     bestFor: 'IRL streams, vlogs, tutorials, solo commentary',
     cliFlag: '--mode track',
-    timecode: '00:08:12 -> 00:08:42',
+    timecode: '00:34:38 -> 00:35:08',
+    localVideoSrc: './clips/track.mp4',
     videoSrc: `${SHOWCASE_CDN}/track.mp4`,
     posterSrc: './clips/track.jpg'
   },
@@ -79,7 +82,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Stacks the corner facecam above tracked vertical gameplay automatically, or switches to a clean 50/50 two-person vertical stack when no corner cam is present.',
     bestFor: 'Twitch VODs, horror games, reactions, podcasts, interviews, co-op streams',
     cliFlag: '--mode split',
-    timecode: '00:41:10 -> 00:41:40',
+    timecode: '08:25:46 -> 08:26:16',
+    localVideoSrc: './clips/split.mp4',
     videoSrc: `${SHOWCASE_CDN}/split.mp4`,
     posterSrc: './clips/split.jpg'
   },
@@ -92,7 +96,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
       'Keeps the complete 16:9 frame sharp in the center over a darkened blurred vertical backdrop so minimaps and HUD stay intact.',
     bestFor: 'HUD-heavy esports, slides, cinematic plays',
     cliFlag: '--mode blur',
-    timecode: '01:02:18 -> 01:02:48',
+    timecode: '08:40:17 -> 08:40:35',
+    localVideoSrc: './clips/blur.mp4',
     videoSrc: `${SHOWCASE_CDN}/blur.mp4`,
     posterSrc: './clips/blur.jpg'
   }
