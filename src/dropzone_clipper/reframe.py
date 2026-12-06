@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import gc
 import math
+import re
 import subprocess
 from bisect import bisect_right
+from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -16,7 +18,9 @@ from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
 
 from .hw import detect_torch_device
+from .paths import get_data_root, resolve_model_path
 from .render import _escape_filter_path
+from .signals import probe_video
 
 
 def _finalize_popen(
@@ -672,6 +676,233 @@ def build_punch_zoom_keyframes(
     return [(round(t_val, 4), round(_eval_zoom(t_val), 5)) for t_val in dedup_ts]
 
 
+def detect_static_logo_box(
+    video_path: Path,
+    start: float,
+    duration: float,
+    exclude_boxes: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Detect a temporally static high-contrast streamer logo/watermark in top/bottom edge bands.
+
+    Samples ~7 frames evenly across [start, start + duration], extracts temporally static edge
+    and saturated graphic pixels in the top/bottom 14% bands (masking out exclude_boxes), closes
+    horizontally to merge icon + wordmark into one box, and returns (x, y, w, h) with a 4px margin.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    frames: list[np.ndarray] = []
+    try:
+        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if src_w < 64 or src_h < 64:
+            return None
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        n_samples = 7
+
+        if fps > 0.0 and total_frames > 0:
+            vid_dur = total_frames / fps
+            s_t = max(0.0, min(float(start), max(0.0, vid_dur - 0.05)))
+            e_t = min(vid_dur, s_t + max(0.2, float(duration)))
+            if e_t <= s_t:
+                e_t = vid_dur
+            span = max(0.0, e_t - s_t)
+            ts = np.linspace(s_t + span * 0.06, e_t - span * 0.06, n_samples) if span > 0.0 else np.zeros(n_samples)
+            frame_idxs = sorted({max(0, min(total_frames - 1, int(round(t * fps)))) for t in ts})
+            for fidx in frame_idxs:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+                ok, fr = cap.read()
+                if ok and fr is not None and fr.shape[0] == src_h and fr.shape[1] == src_w:
+                    frames.append(fr)
+        else:
+            s_t = max(0.0, float(start))
+            span = max(0.2, float(duration))
+            for t in np.linspace(s_t + span * 0.06, s_t + span * 0.94, n_samples):
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000.0)
+                ok, fr = cap.read()
+                if ok and fr is not None and fr.shape[0] == src_h and fr.shape[1] == src_w:
+                    frames.append(fr)
+    finally:
+        cap.release()
+
+    if len(frames) < 3:
+        return None
+
+    stack = np.stack(frames, axis=0).astype(np.float32)
+    excluded = exclude_boxes or []
+    kw = max(9, int(round(src_w * 0.025))) | 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, 7))
+
+    min_w = src_w * 0.06
+    max_w = src_w * 0.34
+    min_h = src_h * 0.022
+    max_h = src_h * 0.11
+
+    bands = (
+        ("bottom", int(src_h * 0.86), src_h),
+        ("top", 0, max(1, int(src_h * 0.14))),
+    )
+
+    best_score = -1.0
+    best_box: tuple[int, int, int, int] | None = None
+
+    for band_name, y0, y1 in bands:
+        if y1 <= y0 + 4:
+            continue
+        band = stack[:, y0:y1, :, :]
+        std_px = band.std(axis=0).mean(axis=2)
+        med = np.median(band, axis=0).astype(np.uint8)
+
+        gray = cv2.cvtColor(med, cv2.COLOR_BGR2GRAY)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        mag = np.hypot(gx, gy)
+
+        hsv = cv2.cvtColor(med, cv2.COLOR_BGR2HSV)
+        sat = hsv[:, :, 1]
+        val = hsv[:, :, 2]
+
+        static_mask = (std_px < 12.0) & (
+            (mag > 45.0)
+            | ((sat > 120) & ((val > 130) | (val < 60) | (mag > 25.0)))
+        )
+
+        # Mask out excluded regions (e.g., facecams)
+        band_h = y1 - y0
+        for ex, ey, ew, eh in excluded:
+            pad_ex = 4
+            bx0 = max(0, int(ex) - pad_ex)
+            bx1 = min(src_w, int(ex + ew) + pad_ex)
+            by0 = max(0, int(ey) - pad_ex - y0)
+            by1 = min(band_h, int(ey + eh) + pad_ex - y0)
+            if bx1 > bx0 and by1 > by0:
+                static_mask[by0:by1, bx0:bx1] = False
+
+        if not np.any(static_mask):
+            continue
+
+        closed = cv2.morphologyEx(static_mask.astype(np.uint8) * 255, cv2.MORPH_CLOSE, kernel)
+        num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(closed, connectivity=8)
+
+        for idx in range(1, num_labels):
+            cx = int(stats[idx, cv2.CC_STAT_LEFT])
+            cy = int(stats[idx, cv2.CC_STAT_TOP])
+            cw = int(stats[idx, cv2.CC_STAT_WIDTH])
+            ch = int(stats[idx, cv2.CC_STAT_HEIGHT])
+
+            if not (min_w <= cw <= max_w and min_h <= ch <= max_h):
+                continue
+            aspect = cw / float(max(1, ch))
+            if not (1.4 <= aspect <= 12.0):
+                continue
+
+            roi_std = std_px[cy : cy + ch, cx : cx + cw]
+            roi_mask = static_mask[cy : cy + ch, cx : cx + cw]
+            raw_frac = float(roi_mask.mean())
+            if raw_frac < 0.18 or not np.any(roi_mask):
+                continue
+
+            mask_std = float(roi_std[roi_mask].mean())
+            std_mean = float(roi_std.mean())
+            if mask_std >= 9.0:
+                continue
+
+            edge_mean = float(mag[cy : cy + ch, cx : cx + cw].mean())
+            sat_p90 = float(np.percentile(sat[cy : cy + ch, cx : cx + cw], 90))
+            if edge_mean < 45.0 and sat_p90 < 120.0:
+                continue
+
+            abs_cx = cx + 0.5 * cw
+            abs_cy = y0 + cy + 0.5 * ch
+            if any(ex <= abs_cx <= ex + ew and ey <= abs_cy <= ey + eh for ex, ey, ew, eh in excluded):
+                continue
+
+            edge_score = max(0.35, edge_mean / 100.0)
+            stability = 1.0 / (1.0 + mask_std * 0.40 + std_mean * 0.08)
+            distinctiveness = 1.0 + (sat_p90 / 255.0) * 0.5 + raw_frac
+            cx_norm = abs_cx / float(src_w)
+            is_center = 0.32 <= cx_norm <= 0.68
+            is_corner = cx_norm <= 0.28 or cx_norm >= 0.72
+            pos_weight = (1.35 if is_center else (1.15 if is_corner else 0.90)) * (
+                1.20 if band_name == "bottom" else 1.0
+            )
+            score = edge_score * stability * distinctiveness * pos_weight
+            if score > best_score:
+                best_score = score
+                margin = 4
+                lx = max(0, cx - margin)
+                ly = max(0, y0 + cy - margin)
+                lx2 = min(src_w, cx + cw + margin)
+                ly2 = min(src_h, y0 + cy + ch + margin)
+                best_box = (lx, ly, max(1, lx2 - lx), max(1, ly2 - ly))
+
+    return best_box
+
+
+def apply_logo_safe_crop_x(
+    crop_x: float,
+    subject_x: float,
+    target_w: int,
+    src_w: int,
+    logo_box: tuple[int, int, int, int] | None,
+    pad: int = 18,
+) -> float:
+    """Adjust horizontal crop_x so a static logo is either 100% inside or 100% outside the frame.
+
+    Goal 1: If the crop slices the logo and shifting crop_x to include the entire padded logo keeps
+    subject_x comfortably visible inside the frame, return that inclusive crop_x.
+    Goal 2: Otherwise, shift crop_x cleanly outside the padded logo so it is never half-sliced.
+    """
+    max_x = float(max(0, src_w - target_w))
+    cx_clamped = float(np.clip(crop_x, 0.0, max_x))
+    if logo_box is None or target_w <= 0 or src_w <= target_w:
+        return cx_clamped
+
+    lx, _ly, lw, lh = logo_box
+    if lw <= 0 or lh <= 0:
+        return cx_clamped
+
+    pad_eff = max(0, int(pad))
+    logo_left = float(max(0, lx - pad_eff))
+    logo_right = float(min(src_w, lx + lw + pad_eff))
+    logo_span = logo_right - logo_left
+    tw = float(target_w)
+
+    crop_left = cx_clamped
+    crop_right = cx_clamped + tw
+
+    # Already cleanly outside or already cleanly containing the entire padded logo
+    if crop_right <= logo_left or crop_left >= logo_right:
+        return cx_clamped
+    if crop_left <= logo_left and crop_right >= logo_right:
+        return cx_clamped
+
+    # Goal 1: Keep ENTIRE logo inside frame when subject stays comfortably visible
+    if logo_span <= tw:
+        inc_lo = max(0.0, logo_right - tw)
+        inc_hi = min(max_x, logo_left)
+        if inc_lo <= inc_hi:
+            include_x = float(np.clip(cx_clamped, inc_lo, inc_hi))
+            logo_cx_norm = (lx + 0.5 * lw) / float(max(1, src_w))
+            is_center_watermark = 0.30 <= logo_cx_norm <= 0.70
+            margin_frac = 0.06 if is_center_watermark else 0.08
+            margin_px = tw * margin_frac
+            if (include_x + margin_px) <= subject_x <= (include_x + tw - margin_px):
+                return include_x
+
+    # Goal 2: Never leave a half-sliced logo — move cleanly outside on the subject's side
+    if subject_x >= logo_right:
+        return float(np.clip(logo_right, 0.0, max_x))
+    if subject_x <= logo_left:
+        return float(np.clip(logo_left - tw, 0.0, max_x))
+
+    # Fallback when subject_x is inside an oversized logo span: pick closer valid side
+    cand_right = float(np.clip(logo_right, 0.0, max_x))
+    cand_left = float(np.clip(logo_left - tw, 0.0, max_x))
+    return cand_right if abs(cand_right - cx_clamped) <= abs(cand_left - cx_clamped) else cand_left
+
+
 def plan_track_sendcmd(
     video_path: Path,
     start: float,
@@ -695,6 +926,8 @@ def plan_track_sendcmd(
     audio_bins: list[dict[str, float]] | None = None,
     punch_zoom: bool = False,
     punch_zoom_factor: float = 1.14,
+    logo_box: tuple[int, int, int, int] | None = None,
+    logo_protect: bool = True,
 ) -> str:
     """Track central gameplay subject + motion salience, masking out corner cams, and emit 60fps sendcmd."""
     import torch
@@ -711,6 +944,15 @@ def plan_track_sendcmd(
             primary_cam_box = detected_cam
     # Reset predictor after facecam detection (and before tracking) so ByteTrack starts cleanly
     model.predictor = None
+
+    effective_logo_box = logo_box
+    if effective_logo_box is None and logo_protect:
+        effective_logo_box = detect_static_logo_box(
+            video_path,
+            start,
+            duration,
+            exclude_boxes=exclude_boxes,
+        )
 
     target_w = crop_w_override or round(src_h * out_w / out_h)
     target_w = min(src_w & ~1, target_w - (target_w % 2))
@@ -735,6 +977,20 @@ def plan_track_sendcmd(
     if clean_max_x <= clean_min_x + 60:
         clean_min_x, clean_max_x = 0.0, float(max_x)
     clean_center_x = float(np.clip(center_x, clean_min_x, clean_max_x))
+    if effective_logo_box is not None:
+        clean_center_x = float(
+            np.clip(
+                apply_logo_safe_crop_x(
+                    clean_center_x,
+                    clean_center_x + target_w * 0.5,
+                    target_w,
+                    src_w,
+                    effective_logo_box,
+                ),
+                clean_min_x,
+                clean_max_x,
+            )
+        )
 
     pipe_w = 640
     pipe_h = round(src_h * (pipe_w / src_w))
@@ -853,6 +1109,20 @@ def plan_track_sendcmd(
 
                     cx_src = 0.5 * (v_boxes[best_local, 0] + v_boxes[best_local, 2]) * scale_x
                     chosen_x = float(np.clip(cx_src - target_w * 0.5, clean_min_x, clean_max_x))
+                    if effective_logo_box is not None:
+                        chosen_x = float(
+                            np.clip(
+                                apply_logo_safe_crop_x(
+                                    chosen_x,
+                                    cx_src,
+                                    target_w,
+                                    src_w,
+                                    effective_logo_box,
+                                ),
+                                clean_min_x,
+                                clean_max_x,
+                            )
+                        )
 
             # Hold steady when no central YOLO target is detected instead of drifting on optical flow
             if chosen_x is None:
@@ -939,7 +1209,10 @@ def plan_track_sendcmd(
             zh = max(64, min(max_even_h, int(round(target_h / z)) & ~1))
             cx = x_val + target_w * 0.5
             cy = target_h * 0.5
-            zx = round(float(np.clip(cx - zw * 0.5, 0.0, float(max(0, src_w - zw)))), 2)
+            zx_raw = float(np.clip(cx - zw * 0.5, 0.0, float(max(0, src_w - zw))))
+            if effective_logo_box is not None:
+                zx_raw = apply_logo_safe_crop_x(zx_raw, cx, zw, src_w, effective_logo_box)
+            zx = round(float(np.clip(zx_raw, 0.0, float(max(0, src_w - zw)))), 2)
             zy = round(float(np.clip(cy - zh * 0.5, 0.0, float(max(0, src_h - zh)))), 2)
             lines.append(f"{t_sec:.4f} crop@reframe w {zw};")
             lines.append(f"{t_sec:.4f} crop@reframe h {zh};")
@@ -1205,3 +1478,492 @@ def render_greenscreen_cutout(
 
 
 render_pip_overlay = render_greenscreen_cutout
+
+
+@dataclass
+class LayoutSegment:
+    """Contiguous layout segment within a clip timeline [0, duration]."""
+
+    start: float
+    end: float
+    mode: str
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start": round(float(self.start), 3),
+            "end": round(float(self.end), 3),
+            "mode": str(self.mode),
+            "reason": str(self.reason),
+        }
+
+
+def _normalize_dynamic_mode(raw: str) -> str | None:
+    key = raw.strip().lower()
+    if key in ("fullscreen", "cam", "track"):
+        return "fullscreen"
+    if key in ("pip", "greenscreen"):
+        return "pip"
+    return None
+
+
+def _parse_cut_timestamp(raw: str) -> float | None:
+    s = raw.strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    try:
+        if len(parts) == 1:
+            val = float(parts[0])
+        elif len(parts) == 2:
+            val = float(parts[0]) * 60.0 + float(parts[1])
+        elif len(parts) == 3:
+            val = float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2])
+        else:
+            return None
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def parse_layout_cuts(
+    spec: str,
+    duration: float,
+    default_mode: str = "pip",
+) -> list[LayoutSegment]:
+    """Parse manual layout cuts like '0:pip,11.5:fullscreen,16.5:pip' into contiguous LayoutSegments."""
+    dur = max(0.0, float(duration))
+    if dur <= 0.0:
+        return []
+    base_mode = _normalize_dynamic_mode(default_mode) or "pip"
+
+    parsed_by_ts: dict[float, str] = {}
+    for token in re.split(r"[,;]", spec or ""):
+        part = token.strip()
+        if not part or ":" not in part:
+            continue
+        ts_raw, mode_raw = part.rsplit(":", 1)
+        ts = _parse_cut_timestamp(ts_raw)
+        mode = _normalize_dynamic_mode(mode_raw)
+        if ts is None or mode is None:
+            continue
+        clamped = max(0.0, min(dur, ts))
+        if clamped >= dur - 1e-4:
+            continue
+        parsed_by_ts[round(clamped, 4)] = mode
+
+    if not parsed_by_ts:
+        return [LayoutSegment(0.0, round(dur, 3), base_mode, "manual")]
+
+    cuts = sorted(parsed_by_ts.items(), key=lambda item: item[0])
+    if cuts[0][0] > 1e-4:
+        cuts.insert(0, (0.0, base_mode))
+
+    segments: list[LayoutSegment] = []
+    for idx, (t0, mode) in enumerate(cuts):
+        t1 = cuts[idx + 1][0] if idx + 1 < len(cuts) else dur
+        if t1 <= t0 + 1e-4:
+            continue
+        if segments and segments[-1].mode == mode:
+            segments[-1] = LayoutSegment(segments[-1].start, round(t1, 3), mode, "manual")
+        else:
+            segments.append(LayoutSegment(round(t0, 3), round(t1, 3), mode, "manual"))
+
+    if not segments:
+        return [LayoutSegment(0.0, round(dur, 3), base_mode, "manual")]
+    return segments
+
+
+def compute_facecam_motion_bins(
+    video_path: Path,
+    start: float,
+    duration: float,
+    cam_box: tuple[int, int, int, int],
+    sample_fps: float = 4.0,
+) -> list[dict[str, float]]:
+    """Sample facecam ROI via OpenCV and compute normalized mean absolute frame-diff per 0.5s bin."""
+    dur = max(0.0, float(duration))
+    if dur <= 0.0:
+        return []
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return []
+
+    bin_sec = 0.5
+    n_bins = max(1, int(math.ceil(dur / bin_sec)))
+    bin_diffs: list[list[float]] = [[] for _ in range(n_bins)]
+
+    try:
+        src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if src_w < 2 or src_h < 2:
+            return []
+
+        cx, cy, cw, ch = (int(v) for v in cam_box)
+        x1 = max(0, min(src_w - 1, cx))
+        y1 = max(0, min(src_h - 1, cy))
+        x2 = max(x1 + 1, min(src_w, cx + max(1, cw)))
+        y2 = max(y1 + 1, min(src_h, cy + max(1, ch)))
+
+        vid_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        eff_sample_fps = max(0.5, float(sample_fps))
+        prev_gray: np.ndarray | None = None
+
+        if vid_fps > 0.0:
+            start_frame = max(0, int(round(max(0.0, float(start)) * vid_fps)))
+            if start_frame > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+            step = max(1, int(round(vid_fps / eff_sample_fps)))
+            max_frames = max(1, int(math.ceil(dur * vid_fps)))
+            for f_idx in range(max_frames):
+                if f_idx % step == 0:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
+                    roi = frame[y1:y2, x1:x2]
+                    if roi.size == 0:
+                        continue
+                    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                    t_rel = f_idx / vid_fps
+                    if prev_gray is not None and prev_gray.shape == gray.shape:
+                        diff = float(np.mean(np.abs(gray - prev_gray))) / 255.0
+                        b_idx = min(n_bins - 1, max(0, int(t_rel / bin_sec)))
+                        bin_diffs[b_idx].append(diff)
+                    prev_gray = gray
+                else:
+                    if not cap.grab():
+                        break
+        else:
+            dt = 1.0 / eff_sample_fps
+            t_rel = 0.0
+            while t_rel < dur:
+                cap.set(cv2.CAP_PROP_POS_MSEC, (max(0.0, float(start)) + t_rel) * 1000.0)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                roi = frame[y1:y2, x1:x2]
+                if roi.size > 0:
+                    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                    if prev_gray is not None and prev_gray.shape == gray.shape:
+                        diff = float(np.mean(np.abs(gray - prev_gray))) / 255.0
+                        b_idx = min(n_bins - 1, max(0, int(t_rel / bin_sec)))
+                        bin_diffs[b_idx].append(diff)
+                    prev_gray = gray
+                t_rel += dt
+    finally:
+        cap.release()
+
+    return [
+        {
+            "t": round(b_idx * bin_sec, 3),
+            "motion": round(float(np.mean(diffs)) if diffs else 0.0, 6),
+        }
+        for b_idx, diffs in enumerate(bin_diffs)
+    ]
+
+
+def _robust_zscores(values: np.ndarray, floor: float) -> np.ndarray:
+    """Compute spike-preserving robust z-scores resistant to baseline skew from active windows."""
+    if values.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    med = float(np.median(values))
+    mad = float(np.median(np.abs(values - med))) * 1.4826
+    std = float(np.std(values))
+    scale = max(mad, std * 0.5, float(floor))
+    return (values - med) / scale
+
+
+def _extract_word_gaps(words: list[Any] | None, clip_start: float, duration: float) -> list[float]:
+    """Return sorted clip-relative word boundary/gap timestamps for clean cut snapping."""
+    if not words:
+        return []
+    raw_spans: list[tuple[float, float]] = []
+    for w in words:
+        if isinstance(w, dict):
+            ws = w.get("start")
+            we = w.get("end")
+        else:
+            ws = getattr(w, "start", None)
+            we = getattr(w, "end", None)
+        if ws is None or we is None:
+            continue
+        try:
+            s_f, e_f = float(ws), float(we)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(s_f) and math.isfinite(e_f) and e_f >= s_f:
+            raw_spans.append((s_f, e_f))
+    if not raw_spans:
+        return []
+
+    abs_spans = [
+        (s - clip_start, e - clip_start)
+        for s, e in raw_spans
+        if e > clip_start and s < clip_start + duration
+    ]
+    if abs_spans:
+        spans = abs_spans
+    elif clip_start > 0.0:
+        spans = [(s, e) for s, e in raw_spans if e > 0.0 and s < duration]
+    else:
+        spans = []
+
+    if not spans:
+        return []
+    spans.sort(key=lambda item: item[0])
+    gaps: list[float] = [max(0.0, spans[0][0])]
+    for (_, prev_end), (next_start, _) in pairwise(spans):
+        mid = 0.5 * (prev_end + next_start)
+        if 0.0 <= mid <= duration:
+            gaps.append(mid)
+    if 0.0 <= spans[-1][1] <= duration:
+        gaps.append(spans[-1][1])
+    return sorted(gaps)
+
+
+def _snap_to_word_gap(t_val: float, gaps: list[float], max_delta: float = 0.35) -> float:
+    if not gaps:
+        return t_val
+    best = min(gaps, key=lambda g: abs(g - t_val))
+    return best if abs(best - t_val) <= max_delta else t_val
+
+
+def plan_dynamic_layout_segments(
+    video_path: Path,
+    start: float,
+    duration: float,
+    *,
+    cam_box: tuple[int, int, int, int] | None,
+    audio_bins: list[dict[str, Any]] | None = None,
+    words: list[Any] | None = None,
+    min_segment_sec: float = 2.5,
+    max_switches: int = 2,
+    manual_cuts: str | None = None,
+) -> list[LayoutSegment]:
+    """Plan mid-clip pip <-> fullscreen reaction switches with hysteresis and optional word-gap snapping."""
+    dur = max(0.0, float(duration))
+    if dur <= 0.0:
+        return []
+    if manual_cuts and manual_cuts.strip():
+        return parse_layout_cuts(manual_cuts, dur)
+
+    min_seg = max(0.5, float(min_segment_sec))
+    if cam_box is None or dur < min_seg * 2.0 or max_switches <= 0:
+        return [LayoutSegment(0.0, round(dur, 3), "pip", "base")]
+
+    motion_bins = compute_facecam_motion_bins(video_path, start, dur, cam_box, sample_fps=4.0)
+    if len(motion_bins) < 2:
+        return [LayoutSegment(0.0, round(dur, 3), "pip", "base")]
+
+    bin_sec = max(0.25, round(motion_bins[1]["t"] - motion_bins[0]["t"], 3))
+    m_ts = np.array([float(b["t"]) for b in motion_bins], dtype=np.float64)
+    m_vals = np.array([float(b["motion"]) for b in motion_bins], dtype=np.float64)
+    motion_z = _robust_zscores(m_vals, floor=0.008)
+
+    voice_z = np.zeros_like(motion_z)
+    has_audio_signal = False
+    if audio_bins:
+        clip_audio: list[tuple[float, float, float]] = []
+        for b in audio_bins:
+            if "t" not in b or "db" not in b:
+                continue
+            try:
+                t_a = float(b["t"])
+                db_a = float(b["db"])
+                vr_a = float(b.get("voice_ratio", 1.0))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(t_a) and math.isfinite(db_a) and math.isfinite(vr_a)):
+                continue
+            if start - 0.5 <= t_a <= start + dur + 0.5:
+                clip_audio.append((t_a - start, db_a, vr_a))
+        if not clip_audio and start > 0.0:
+            for b in audio_bins:
+                if "t" not in b or "db" not in b:
+                    continue
+                try:
+                    t_a = float(b["t"])
+                    db_a = float(b["db"])
+                    vr_a = float(b.get("voice_ratio", 1.0))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(t_a) and math.isfinite(db_a) and -0.5 <= t_a <= dur + 0.5:
+                    clip_audio.append((t_a, db_a, vr_a))
+
+        if len(clip_audio) >= 2:
+            has_audio_signal = True
+            a_ts = np.array([item[0] for item in clip_audio], dtype=np.float64)
+            a_dbs = np.array([item[1] for item in clip_audio], dtype=np.float64)
+            a_vrs = np.array([item[2] for item in clip_audio], dtype=np.float64)
+            db_z = _robust_zscores(a_dbs, floor=1.5)
+            for idx, t_m in enumerate(m_ts):
+                nearest = int(np.argmin(np.abs(a_ts - t_m)))
+                if abs(a_ts[nearest] - t_m) <= 1.0 and a_vrs[nearest] >= 0.4:
+                    voice_z[idx] = max(0.0, float(db_z[nearest])) * float(a_vrs[nearest])
+
+    reaction_score = (0.65 * motion_z + 0.35 * voice_z) if has_audio_signal else motion_z
+
+    active = reaction_score >= 1.6
+    if not np.any(active):
+        return [LayoutSegment(0.0, round(dur, 3), "pip", "base")]
+
+    # Bridge single-bin dips so one continuous reaction doesn't fracture
+    bridged = active.copy()
+    for i in range(1, len(bridged) - 1):
+        if not bridged[i] and bridged[i - 1] and bridged[i + 1]:
+            bridged[i] = True
+
+    raw_runs: list[tuple[int, int]] = []
+    run_start_idx: int | None = None
+    for i, flag in enumerate(bridged):
+        if flag and run_start_idx is None:
+            run_start_idx = i
+        elif not flag and run_start_idx is not None:
+            raw_runs.append((run_start_idx, i - 1))
+            run_start_idx = None
+    if run_start_idx is not None:
+        raw_runs.append((run_start_idx, len(bridged) - 1))
+
+    word_gaps = _extract_word_gaps(words, start, dur)
+    candidates: list[tuple[float, float, float, str]] = []
+    for i0, i1 in raw_runs:
+        raw_s = float(m_ts[i0])
+        raw_e = min(dur, float(m_ts[i1]) + bin_sec)
+        peak = float(np.max(reaction_score[i0 : i1 + 1]))
+
+        ws = max(0.0, raw_s - 0.4)
+        we = min(dur, raw_e + 0.7)
+
+        if we - ws < min_seg:
+            mid = 0.5 * (ws + we)
+            ws = max(0.0, mid - 0.5 * min_seg)
+            we = min(dur, ws + min_seg)
+            if we - ws < min_seg:
+                ws = max(0.0, we - min_seg)
+
+        ws = _snap_to_word_gap(ws, word_gaps, max_delta=0.35)
+        we = _snap_to_word_gap(we, word_gaps, max_delta=0.35)
+        ws = max(0.0, min(dur, ws))
+        we = max(0.0, min(dur, we))
+
+        # Keep clip opening in pip for context unless the spike itself begins right at t=0
+        if raw_s > 0.0 and ws < 0.5:
+            ws = min(raw_s, 0.5)
+        if dur - we < 0.4:
+            we = dur
+
+        if we - ws < min_seg - 1e-3:
+            continue
+        reason = "reaction_av_peak" if (has_audio_signal and float(np.max(voice_z[i0 : i1 + 1])) > 0.5) else "reaction_motion_peak"
+        candidates.append((peak, ws, we, reason))
+
+    if not candidates:
+        return [LayoutSegment(0.0, round(dur, 3), "pip", "base")]
+
+    # Rank strongest peaks first while enforcing max_switches and >= 3.0s gap between switches
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    min_gap_sec = 3.0
+    selected: list[tuple[float, float, str]] = []
+    for _peak, ws, we, reason in candidates:
+        if len(selected) >= max_switches:
+            break
+        if all(we + min_gap_sec <= sel_s or ws >= sel_e + min_gap_sec for sel_s, sel_e, _ in selected):
+            selected.append((ws, we, reason))
+
+    if not selected:
+        return [LayoutSegment(0.0, round(dur, 3), "pip", "base")]
+
+    selected.sort(key=lambda item: item[0])
+    segments: list[LayoutSegment] = []
+    cursor = 0.0
+    for ws, we, reason in selected:
+        if ws > cursor + 1e-3:
+            segments.append(LayoutSegment(round(cursor, 3), round(ws, 3), "pip", "base"))
+        segments.append(LayoutSegment(round(ws, 3), round(we, 3), "fullscreen", reason))
+        cursor = we
+    if cursor < dur - 1e-3:
+        segments.append(LayoutSegment(round(cursor, 3), round(dur, 3), "pip", "base"))
+
+    return segments
+
+
+def build_fullscreen_cam_filter(
+    cam_box: tuple[int, int, int, int],
+    width: int = 1080,
+    height: int = 1920,
+) -> str:
+    """Crop streamer facecam box and scale/center-crop cleanly to full vertical canvas."""
+    cx, cy, cw, ch = (int(v) for v in cam_box)
+    cw = max(2, cw & ~1)
+    ch = max(2, ch & ~1)
+    cx = max(0, cx)
+    cy = max(0, cy)
+    return (
+        f"crop={cw}:{ch}:{cx}:{cy},"
+        "hqdn3d=1.2:0.9:2.5:2.0,"
+        f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={width}:{height},"
+        "cas=0.20,setsar=1"
+    )
+
+
+def build_smart_split_filter(
+    video_path: Path,
+    start: float,
+    duration: float,
+    *,
+    cam_box: tuple[int, int, int, int] | None = None,
+    game_track_filter: str | None = None,
+    width: int = 1080,
+    height: int = 1920,
+    det_model: Any = None,
+    prefer_dual: bool = False,
+) -> tuple[str, str, tuple[int, int, int, int] | None]:
+    """Build smart split filter: corner facecam split-stack when available, else side-by-side dual fallback."""
+    if not prefer_dual and cam_box is not None and cam_box[2] > 0 and cam_box[3] > 0:
+        flt = build_split_stack_filter(
+            cam_box,
+            game_track_filter=game_track_filter,
+            width=width,
+            height=height,
+        )
+        return flt, "split_cam", cam_box
+
+    meta = probe_video(video_path)
+    src_w = meta.width if meta.width > 0 else 1920
+    src_h = meta.height if meta.height > 0 else 1080
+
+    if not prefer_dual:
+        detected_cam: tuple[int, int, int, int] | None = None
+        try:
+            if isinstance(det_model, (str, Path)):
+                model_path = Path(det_model)
+                model_obj = None
+            else:
+                model_path = resolve_model_path("./models/yolo11n.pt", get_data_root())
+                model_obj = det_model
+            detected_cam, _all_cams = detect_facecam_regions(
+                video_path,
+                start,
+                duration,
+                src_w,
+                src_h,
+                model_path,
+                model=model_obj,
+            )
+        except (OSError, RuntimeError, ImportError):
+            detected_cam = None
+
+        if detected_cam is not None:
+            flt = build_split_stack_filter(
+                detected_cam,
+                game_track_filter=game_track_filter,
+                width=width,
+                height=height,
+            )
+            return flt, "split_cam", detected_cam
+
+    top_box, bot_box = detect_dual_cam_regions(video_path, start, duration, src_w, src_h)
+    flt = build_dual_cam_filter(top_box, bot_box, width=width, height=height)
+    return flt, "dual_fallback", None

@@ -14,7 +14,7 @@ body:
       label: Component
       options:
         - CLI / Pipeline (clip.py)
-        - Reframe / Clip Styles (greenscreen, track, split, blur, dual)
+        - Reframe / Clip Styles (pip/greenscreen, track, split, blur, dynamic)
         - Captions / Audio / NVENC Render
         - MCP Server (stdio / streamable-http / sse)
         - Static Website (web/)

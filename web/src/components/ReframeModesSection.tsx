@@ -1,5 +1,5 @@
 import { useRef, useState, type KeyboardEvent } from 'react';
-import { Columns2, Crosshair, Layers, Maximize2, PictureInPicture2 } from 'lucide-react';
+import { Crosshair, Layers, Maximize2, PictureInPicture2 } from 'lucide-react';
 import { StudioPreviewFrame } from '@/components/StudioPreviewFrame';
 import { REFRAME_MODES, type ReframeModeId } from '@/data/quikClipData';
 
@@ -7,8 +7,7 @@ const MODE_ICONS: Record<ReframeModeId, typeof PictureInPicture2> = {
   greenscreen: PictureInPicture2,
   track: Crosshair,
   split: Layers,
-  blur: Maximize2,
-  dual: Columns2
+  blur: Maximize2
 };
 
 export function ReframeModesSection() {
@@ -43,7 +42,7 @@ export function ReframeModesSection() {
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
           <div className="min-w-0">
             <h2 className="min-w-0 break-words text-3xl font-semibold tracking-[-0.02em] text-text-primary">
-              Five vertical layouts built for streams and VODs
+              Four vertical layouts built for streams and VODs
             </h2>
           </div>
           <p className="max-w-sm text-sm leading-relaxed text-text-secondary">

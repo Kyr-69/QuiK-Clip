@@ -28,7 +28,9 @@ class WeightsConfig:
 
 @dataclass(frozen=True)
 class DetectionConfig:
-    max_clips: int = 8
+    max_clips: int = 0
+    min_virality_score: float = 45.0
+    highlight_top_k: int = 5
     min_duration_sec: float = 18.0
     max_duration_sec: float = 55.0
     clip_len_sec: float = 30.0
@@ -69,6 +71,9 @@ class AsrConfig:
     vad_filter: bool = True
     no_speech_threshold: float = 0.6
     avg_logprob_min: float = -0.8
+    hotwords: tuple[str, ...] = ()
+    ocr_vocab: bool = True
+    preprocess_speech: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,6 +99,8 @@ class CaptionsConfig:
     hook_duration_sec: float = 3.5
     safe_zone: str = "none"
     kinetic_bounce: bool = True
+    export_srt: bool = True
+    llm_proofread: bool = False
 
 
 @dataclass(frozen=True)
@@ -113,6 +120,7 @@ class ReframeConfig:
     seg_model: str = "./models/yolo11n-seg.pt"
     punch_zoom: bool = False
     punch_zoom_factor: float = 1.14
+    logo_protect: bool = True
 
 
 @dataclass(frozen=True)
@@ -299,6 +307,11 @@ class RenderConfig:
     limiter_enabled: bool = True
     limiter_limit: float = 0.95
     default_hashtags: tuple[str, ...] = ("#shorts", "#gaming", "#clips")
+    render_workers: int = 1
+    trim_silence: bool = False
+    min_silence_sec: float = 0.7
+    sfx_enabled: bool = False
+    sfx_preset: str = "subtle"
 
 
 @dataclass(frozen=True)
@@ -383,7 +396,9 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         else DEFAULT_FILLER_WORDS
     )
     detection = DetectionConfig(
-        max_clips=int(det_d.get("max_clips", 8)),
+        max_clips=int(det_d.get("max_clips", 0)),
+        min_virality_score=float(det_d.get("min_virality_score", 45.0)),
+        highlight_top_k=int(det_d.get("highlight_top_k", 5)),
         min_duration_sec=float(det_d.get("min_duration_sec", 18.0)),
         max_duration_sec=float(det_d.get("max_duration_sec", 55.0)),
         clip_len_sec=float(det_d.get("clip_len_sec", 30.0)),
@@ -410,6 +425,13 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
     )
 
     asr_d = data.get("asr") or {}
+    raw_hw = asr_d.get("hotwords")
+    if isinstance(raw_hw, str):
+        hotwords = tuple(w.strip() for w in raw_hw.split(",") if w.strip())
+    elif raw_hw is not None:
+        hotwords = tuple(str(x).strip() for x in raw_hw if str(x).strip())
+    else:
+        hotwords = AsrConfig.hotwords
     asr = AsrConfig(
         enabled=bool(asr_d.get("enabled", True)),
         model=str(asr_d.get("model", "large-v3-turbo")),
@@ -418,6 +440,9 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         vad_filter=bool(asr_d.get("vad_filter", True)),
         no_speech_threshold=float(asr_d.get("no_speech_threshold", 0.6)),
         avg_logprob_min=float(asr_d.get("avg_logprob_min", -0.8)),
+        hotwords=hotwords,
+        ocr_vocab=bool(asr_d.get("ocr_vocab", True)),
+        preprocess_speech=bool(asr_d.get("preprocess_speech", False)),
     )
 
     cap_d = data.get("captions") or {}
@@ -443,6 +468,8 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         hook_duration_sec=float(cap_d.get("hook_duration_sec", 3.5)),
         safe_zone=str(cap_d.get("safe_zone", "none")),
         kinetic_bounce=bool(cap_d.get("kinetic_bounce", True)),
+        export_srt=bool(cap_d.get("export_srt", True)),
+        llm_proofread=bool(cap_d.get("llm_proofread", False)),
     )
 
     ref_d = data.get("reframe") or {}
@@ -468,6 +495,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         seg_model=str(ref_d.get("seg_model", "./models/yolo11n-seg.pt")),
         punch_zoom=bool(ref_d.get("punch_zoom", False)),
         punch_zoom_factor=float(ref_d.get("punch_zoom_factor", 1.14)),
+        logo_protect=bool(ref_d.get("logo_protect", True)),
     )
 
     bg_d = data.get("bg_music") or {}
@@ -533,6 +561,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         if raw_tags is not None
         else RenderConfig.default_hashtags
     )
+    render_workers = max(1, min(4, int(ren_d.get("render_workers", 1))))
     render = RenderConfig(
         width=int(ren_d.get("width", 1080)),
         height=int(ren_d.get("height", 1920)),
@@ -554,6 +583,11 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         limiter_enabled=bool(ren_d.get("limiter_enabled", True)),
         limiter_limit=float(ren_d.get("limiter_limit", 0.95)),
         default_hashtags=default_hashtags,
+        render_workers=render_workers,
+        trim_silence=bool(ren_d.get("trim_silence", False)),
+        min_silence_sec=float(ren_d.get("min_silence_sec", 0.7)),
+        sfx_enabled=bool(ren_d.get("sfx_enabled", False)),
+        sfx_preset=str(ren_d.get("sfx_preset", "subtle")),
     )
 
     q_d = data.get("queue") or {}
@@ -626,6 +660,8 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
     return {
         "detection": {
             "max_clips": cfg.detection.max_clips,
+            "min_virality_score": cfg.detection.min_virality_score,
+            "highlight_top_k": cfg.detection.highlight_top_k,
             "min_duration_sec": cfg.detection.min_duration_sec,
             "max_duration_sec": cfg.detection.max_duration_sec,
             "clip_len_sec": cfg.detection.clip_len_sec,
@@ -662,6 +698,9 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "vad_filter": cfg.asr.vad_filter,
             "no_speech_threshold": cfg.asr.no_speech_threshold,
             "avg_logprob_min": cfg.asr.avg_logprob_min,
+            "hotwords": list(cfg.asr.hotwords),
+            "ocr_vocab": cfg.asr.ocr_vocab,
+            "preprocess_speech": cfg.asr.preprocess_speech,
         },
         "captions": {
             "enabled": cfg.captions.enabled,
@@ -685,6 +724,8 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "hook_duration_sec": cfg.captions.hook_duration_sec,
             "safe_zone": cfg.captions.safe_zone,
             "kinetic_bounce": cfg.captions.kinetic_bounce,
+            "export_srt": cfg.captions.export_srt,
+            "llm_proofread": cfg.captions.llm_proofread,
         },
         "reframe": {
             "default_mode": cfg.reframe.default_mode,
@@ -702,6 +743,7 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "seg_model": cfg.reframe.seg_model,
             "punch_zoom": cfg.reframe.punch_zoom,
             "punch_zoom_factor": cfg.reframe.punch_zoom_factor,
+            "logo_protect": cfg.reframe.logo_protect,
         },
         "bg_music": {
             "enabled": cfg.bg_music.enabled,
@@ -768,6 +810,11 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "limiter_enabled": cfg.render.limiter_enabled,
             "limiter_limit": cfg.render.limiter_limit,
             "default_hashtags": list(cfg.render.default_hashtags),
+            "render_workers": cfg.render.render_workers,
+            "trim_silence": cfg.render.trim_silence,
+            "min_silence_sec": cfg.render.min_silence_sec,
+            "sfx_enabled": cfg.render.sfx_enabled,
+            "sfx_preset": cfg.render.sfx_preset,
         },
         "queue": {
             "db_path": cfg.queue.db_path,

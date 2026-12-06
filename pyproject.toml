@@ -1,6 +1,6 @@
 [project]
 name = "quik-clip-mcp"
-version = "3.0.0"
+version = "3.2.0"
 description = "QuiK-Clip — Packaged local-first & remote MCP server and CLI for automated 16:9 to 9:16 stream clipping with YOLOv11 tracking, karaoke captions, Publish Kits, and NVENC"
 readme = "README.md"
 license = "MIT"

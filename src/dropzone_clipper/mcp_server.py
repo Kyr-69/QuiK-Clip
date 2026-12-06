@@ -24,6 +24,7 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 
+from .audio_decode import inspect_audio as decode_inspect_audio
 from .config import Config, apply_overrides, config_to_dict, load_config
 from .paths import PACKAGE_DIST_NAME, get_cache_root, get_install_mode, get_version
 from .pipeline import (
@@ -43,7 +44,7 @@ from .render import CAPTION_PRESETS, SAFE_ZONE_PROFILES
 from .signals import find_chat_file
 
 FastMCP = MCPServer
-_VALID_MODES = {"blur", "track", "split", "greenscreen", "pip", "dual"}
+_VALID_MODES = {"blur", "track", "split", "greenscreen", "pip", "dual", "dynamic"}
 _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
 _DOWNLOAD_MEDIA_TYPES = {
     ".mp4": "video/mp4",
@@ -53,43 +54,50 @@ _DOWNLOAD_MEDIA_TYPES = {
     ".edl": "text/plain",
     ".fcpxml": "application/xml",
     ".txt": "text/plain; charset=utf-8",
+    ".srt": "text/plain; charset=utf-8",
 }
 _RENDER_SEGMENT_LOCK = threading.Lock()
 _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".flv", ".ts", ".m4v"}
 _REMOTE_URL_ERROR = "Remote authenticated callers must provide an http(s) URL"
 _REMOTE_LOCAL_SCAN_ERROR = "list_recordings is disabled for remote authenticated callers"
+_REMOTE_INSPECT_AUDIO_ERROR = "inspect_audio is only available for local files in local mode"
 
 _LAYOUT_MODE_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "id": "greenscreen",
         "aliases": ["pip"],
-        "label": "Facecam PiP / Cutout",
-        "description": "Rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay; falls back to track if no stationary facecam found.",
-        "best_for": "Gaming streams, live reactions, commentary",
+        "label": "Facecam PiP — Gameplay + Facecam",
+        "description": "Default for gaming/reaction streams: rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay; falls back to track if no stationary facecam found.",
+        "best_for": "Gameplay + corner facecam streams, live reactions, commentary",
     },
     {
         "id": "track",
-        "label": "Auto-Follow",
+        "label": "Auto-Follow — IRL / Facecam Focus",
         "description": "20 Hz YOLOv11n + ByteTrack fluid-head virtual camera with deadband, challenger hysteresis, and hard-cut resets.",
-        "best_for": "IRL streams, vlogs, tutorials, solo commentary",
+        "best_for": "IRL VODs or when the facecam/person is the main entertainment (stunts, walking, reactions)",
     },
     {
         "id": "split",
-        "label": "Cam + Game Split",
-        "description": "Auto-detected corner facecam stacked above tracked gameplay in a classic 9:16 split.",
-        "best_for": "Twitch VODs, horror games, reaction moments",
+        "aliases": ["dual"],
+        "label": "Smart Split — Middle Ground (Auto Dual Fallback)",
+        "description": "Middle ground between track and pip: auto-selects corner facecam top + tracked gameplay bottom, or falls back cleanly to a 50/50 side-by-side dual-cam stack when no corner cam is found (use alias 'dual' to force 50/50 dual-cam).",
+        "best_for": "Reaction gaming VODs, horror games, podcasts/co-op (auto dual fallback)",
     },
     {
         "id": "blur",
-        "label": "Cinema Blur",
+        "label": "Cinema Blur — IRL Full 16:9",
         "description": "Full 16:9 frame centered sharp over a darkened blurred 9:16 backdrop (zero crop).",
-        "best_for": "HUD-heavy games, esports plays, slides, cinematic clips",
+        "best_for": "IRL / wide full-HUD moments, esports plays, slides where cropping loses context",
     },
+)
+
+_EXPERIMENTAL_MODE_CATALOG: tuple[dict[str, Any], ...] = (
     {
-        "id": "dual",
-        "label": "Two-Person Split",
-        "description": "Auto-detected two-speaker 50/50 top-and-bottom vertical stack.",
-        "best_for": "Podcasts, interviews, co-op streams, debates",
+        "id": "dynamic",
+        "label": "Dynamic Cut — Experimental Mid-Clip Cut",
+        "experimental": True,
+        "description": "Experimental: starts in rounded facecam PiP, cuts to fullscreen facecam on reaction/stunt spikes (or manual layout_cuts), and cuts back to PiP.",
+        "best_for": "Reaction spikes, backflips, chair jumps, mid-clip IRL stunts",
     },
 )
 
@@ -103,7 +111,7 @@ _SERVER_INSTRUCTIONS = (
     "async multi-clip rendering, then poll get_job_status(job_id) every poll_after_sec until terminal "
     "('completed', 'partial', 'failed', 'cancelled', 'interrupted'). Call cancel_job(job_id) to abort an active job. "
     "For a single known window, call render_segment directly. Pass export_kits=true to emit cover.jpg, post.txt, and .kit.zip.\n"
-    "Layout modes: greenscreen (default), track, split, blur, dual.\n"
+    "Layout modes: greenscreen (default, alias pip), track, split (alias dual; auto corner-cam + tracked gameplay or 50/50 dual-cam fallback), blur, dynamic (experimental mid-clip cut).\n"
     "DMCA-safe BG audio presets (auto-fallback to FFmpeg anoisesrc when assets/music/ is empty): "
     "chill_ukulele (default), cozy_lofi, ambient_brown, ambient_rain, comedy_gaming, dreamy_ambient.\n"
     "Source & auth rules: local stdio callers may pass http(s) URLs or existing absolute local paths; "
@@ -267,13 +275,14 @@ def _build_operator_guide(config: Config) -> str:
         "then poll `get_job_status(job_id, export_kits?)` every `poll_after_sec` until `status` is terminal "
         "(`completed`, `partial`, `failed`, `cancelled`, `interrupted`). Use `cancel_job(job_id)` to stop an active job safely.\n"
         "6. `render_segment(source, start, end, ..., caption_style?, export_kits?)` — synchronously render one exact `[start, end]` clip.\n"
-        "7. `list_jobs(user_id?, limit?)` — inspect recent clip jobs.\n\n"
+        "7. `inspect_audio(source, start?, duration?, transcribe?, low_conf_threshold?)` — decode local clip stream metadata, LUFS/true-peak loudness, Silero VAD speech map, and low-confidence ASR words for QA (local stdio only).\n"
+        "8. `list_jobs(user_id?, limit?)` — inspect recent clip jobs.\n\n"
         "## Layout Modes (`mode`)\n"
         "- `greenscreen` (default, alias `pip`): rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay (falls back to `track` if no stationary facecam found).\n"
-        "- `track`: YOLOv11 + ByteTrack pan/crop following the primary subject.\n"
-        "- `split`: facecam top + tracked gameplay bottom vertical split.\n"
-        "- `blur`: centered 16:9 frame over a blurred 9:16 background.\n"
-        "- `dual`: two-speaker top/bottom vertical split.\n\n"
+        "- `track`: YOLOv11 + ByteTrack pan/crop for IRL VODs or when the facecam/person is the main entertainment.\n"
+        "- `split` (alias `dual`): middle ground between `track` and `pip`; auto-selects corner facecam top + tracked gameplay bottom, or falls back cleanly to a 50/50 side-by-side dual-cam stack (pass `dual` to force 50/50 dual-cam).\n"
+        "- `blur`: centered full 16:9 frame over a blurred 9:16 background (zero crop for IRL/full-HUD moments).\n"
+        "- `dynamic` *(experimental)*: starts in `pip`, cuts to fullscreen facecam on reaction/stunt spikes (or manual `layout_cuts`), cuts back to `pip`.\n\n"
         "## Caption Style Presets (`caption_style` / `captions.preset`)\n"
         f"Available presets: {caption_list} (default: `{config.captions.preset}`).\n\n"
         "## DMCA-Safe BG Audio Presets (`bg_music.preset`)\n"
@@ -285,8 +294,10 @@ def _build_operator_guide(config: Config) -> str:
         "## Per-Call `overrides` Examples\n"
         "`overrides` deep-merges into the active `config.json` for a single call:\n"
         "```json\n"
-        "{\"bg_music\": {\"preset\": \"cozy_lofi\"}, \"captions\": {\"preset\": \"hormozi\"}, \"detection\": {\"max_clips\": 3}, \"render\": {\"fps\": 60}}\n"
+        "{\"bg_music\": {\"preset\": \"cozy_lofi\"}, \"captions\": {\"preset\": \"hormozi\", \"export_srt\": true, \"llm_proofread\": false}, "
+        "\"detection\": {\"max_clips\": 3}, \"render\": {\"fps\": 60, \"render_workers\": 2, \"trim_silence\": true, \"sfx_enabled\": true, \"sfx_preset\": \"subtle\"}}\n"
         "```\n"
+        "v3.2 overrides: `render.trim_silence`, `render.sfx_enabled`, `render.sfx_preset` (`subtle`/`punchy`/`none`), `render.render_workers` (`1..4`), `captions.export_srt`, `captions.llm_proofread`.\n"
         "Disable background music/ambient fallback for a call: `{\"bg_music\": {\"enabled\": false}}`.\n\n"
         "## Environment Variables (`QUIK_CLIP_*`)\n"
         "- Server/config: `QUIK_CLIP_CONFIG`, `QUIK_CLIP_TRANSPORT`, `QUIK_CLIP_HOST`, `QUIK_CLIP_PORT`, `QUIK_CLIP_MCP_PATH`, `QUIK_CLIP_PUBLIC_BASE_URL`, `QUIK_CLIP_API_KEYS_JSON`.\n"
@@ -295,8 +306,12 @@ def _build_operator_guide(config: Config) -> str:
         "- **Local (`stdio`)**: `source` may be an `http(s)` URL or an existing absolute local file path.\n"
         "- **Remote (Bearer token over HTTP)**: `source` MUST be an `http(s)` URL (local host paths and `list_recordings` are rejected). "
         "`user_id`, `list_jobs`, `get_job_status`, and `cancel_job` are strictly scoped to the caller's Bearer token.\n"
-        "- **Outputs**: clip objects include `clip`, `download_url`, `meta`, `music_credit`, `start`, `end`, `hook`, `mode`, "
-        "and when `export_kits=true`: `cover`, `cover_download_url`, `post_text`, `edl`, `fcpxml`, `kit_path`, `kit_download_url`.\n\n"
+        "- **Outputs**: clip objects include `clip`, `download_url`, `meta`, `srt`, `srt_download_url`, `music_credit`, `start`, `end`, `hook`, `mode`, "
+        "`highlighted`, `virality_rank`, `badge` (plus `layout_segments` in `.meta.json` when using `mode=\"dynamic\"`), "
+        "and when `export_kits=true`: `cover`, `cover_download_url`, `post_text`, `edl`, `fcpxml`, `kit_path`, `kit_download_url`.\n"
+        "- **Unlimited Viral Detection & Top-5 Highlighting**: defaults to `max_clips=0` (unlimited non-overlapping viral clips per VOD "
+        "meeting `min_virality_score=45.0`; set `max_clips > 0` to cap) and ranks/highlights the Top 5 clips by 0–100 Virality Score "
+        "(`highlight_top_k=5`) via `highlighted=true`, `virality_rank`, `badge`, and the top-level `highlighted_clips` list.\n\n"
         "## Error Contract\n"
         "All tools return structured dicts and never raise raw errors to the caller: failures return `{\"error\": \"...\"}`.\n"
     )
@@ -326,13 +341,19 @@ def _attach_download_urls(payload: dict[str, Any], public_base_url: str) -> dict
         post_path = item.get("post_file")
         if isinstance(post_path, str) and post_path:
             item["post_text_download_url"] = f"{base}/downloads/{Path(post_path).name}"
+        srt_path = item.get("srt")
+        if isinstance(srt_path, str) and srt_path:
+            item["srt_download_url"] = f"{base}/downloads/{Path(srt_path).name}"
 
     _enrich_clip(payload)
     res = payload.get("result")
-    if isinstance(res, dict) and isinstance(res.get("clips"), list):
-        for clip_item in res["clips"]:
-            if isinstance(clip_item, dict):
-                _enrich_clip(clip_item)
+    if isinstance(res, dict):
+        for list_key in ("clips", "highlighted_clips"):
+            items = res.get(list_key)
+            if isinstance(items, list):
+                for clip_item in items:
+                    if isinstance(clip_item, dict):
+                        _enrich_clip(clip_item)
     return payload
 
 
@@ -426,7 +447,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     def _record_segment_owner(user_id: str, result: dict[str, Any]) -> None:
         if not user_id or not isinstance(result, dict):
             return
-        keys = ("clip", "mp4", "meta", "cover", "kit_path", "edl", "edl_path", "fcpxml", "fcpxml_path", "post_file")
+        keys = ("clip", "mp4", "meta", "srt", "cover", "kit_path", "edl", "edl_path", "fcpxml", "fcpxml_path", "post_file")
         with segment_owners_lock:
             for k in keys:
                 val = result.get(k)
@@ -487,7 +508,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         "quikclip://guide",
         name="quikclip_operator_guide",
         title="QuiK-Clip Operator Guide",
-        description="Cold-start guide covering QuiK-Clip workflow, 5 layout modes, 6 DMCA-safe BG presets, Publish Kits, and error contract.",
+        description="Cold-start guide covering QuiK-Clip workflow, 4 layout modes (+ experimental dynamic), 6 DMCA-safe BG presets, Publish Kits, and error contract.",
         mime_type="text/markdown",
     )
     def resource_quikclip_guide() -> str:
@@ -611,7 +632,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
 
     @server.tool(annotations=_READ_ONLY_LOCAL)
     async def list_styles() -> dict[str, Any]:
-        """List all 5 vertical 9:16 layout modes, 5 caption style presets, and 6 DMCA-safe background audio presets with active defaults."""
+        """List the 4 vertical 9:16 layout modes (with aliases pip/dual, plus experimental dynamic mode), 5 caption style presets, and 6 DMCA-safe background audio presets with active defaults."""
         try:
             presets = [
                 {
@@ -628,6 +649,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 ({**m, "aliases": list(m["aliases"])} if "aliases" in m else dict(m))
                 for m in _LAYOUT_MODE_CATALOG
             ]
+            experimental_modes = [dict(m) for m in _EXPERIMENTAL_MODE_CATALOG]
             caption_presets = [
                 {
                     "id": name,
@@ -644,6 +666,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 "ok": True,
                 "default_mode": config.reframe.default_mode,
                 "modes": modes,
+                "experimental_modes": experimental_modes,
                 "default_caption_preset": config.captions.preset,
                 "caption_presets": caption_presets,
                 "default_safe_zone": config.captions.safe_zone,
@@ -702,13 +725,19 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             Field(
                 description=(
                     "9:16 layout mode: 'greenscreen' (default; alias 'pip'; dual-bezel facecam PiP over tracked gameplay), "
-                    "'track', 'split', 'blur', or 'dual'. Omit to use config.reframe.default_mode."
+                    "'track', 'split' (alias 'dual'; auto corner-cam + tracked gameplay or 50/50 dual-cam fallback), 'blur', "
+                    "or 'dynamic' (experimental mid-clip cut). Omit to use config.reframe.default_mode."
                 )
             ),
         ] = None,
         max_clips: Annotated[
             int | None,
-            Field(description="Maximum number of non-overlapping highlight clips to render. Defaults to config.detection.max_clips."),
+            Field(
+                description=(
+                    "Maximum number of non-overlapping highlight clips to render "
+                    "(0 = unlimited viral moments; defaults to config.detection.max_clips)."
+                )
+            ),
         ] = None,
         caption_style: Annotated[
             str,
@@ -733,7 +762,9 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             Field(
                 description=(
                     "Optional nested dict deep-merged into config.json for this job, e.g. "
-                    "{'bg_music': {'preset': 'cozy_lofi'}, 'render': {'fps': 60}}."
+                    "{'bg_music': {'preset': 'cozy_lofi'}, 'render': {'fps': 60, 'render_workers': 2, "
+                    "'trim_silence': true, 'sfx_enabled': true, 'sfx_preset': 'subtle'}, "
+                    "'captions': {'export_srt': true, 'llm_proofread': false}}."
                 )
             ),
         ] = None,
@@ -746,7 +777,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             Field(description="When true, bypass cached pipeline_stamp/signal artifacts and re-analyze from scratch."),
         ] = False,
     ) -> dict[str, Any]:
-        """Enqueue an async multi-clip vertical render job. Poll get_job_status(job_id) every poll_after_sec."""
+        """Enqueue an async multi-clip vertical render job (supports v3.2 overrides like render.trim_silence, render.sfx_enabled, render.sfx_preset, render.render_workers, captions.export_srt, captions.llm_proofread; clip outputs include srt and srt_download_url). Poll get_job_status(job_id) every poll_after_sec."""
         try:
             tok = get_access_token()
             if tok is not None:
@@ -756,6 +787,8 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             else:
                 eff_user_id = user_id
 
+            if max_clips is not None and int(max_clips) < 0:
+                return {"error": "max_clips must be >= 0 (0 = unlimited)"}
             eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
             if mode_err is not None or eff_mode is None:
                 return {"error": mode_err or "Invalid mode"}
@@ -882,25 +915,37 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 )
             ),
         ],
+        max_clips: Annotated[
+            int | None,
+            Field(
+                description=(
+                    "Maximum highlight candidates to return "
+                    "(0 = unlimited viral moments; defaults to config.detection.max_clips)."
+                )
+            ),
+        ] = None,
         overrides: Annotated[
             dict[str, Any] | None,
             Field(
                 description=(
                     "Optional nested dict deep-merged into config.json for analysis, e.g. "
-                    "{'detection': {'max_clips': 5}, 'asr': {'model': 'small'}}."
+                    "{'detection': {'max_clips': 0}, 'asr': {'model': 'small'}}."
                 )
             ),
         ] = None,
     ) -> dict[str, Any]:
-        """Analyze a video/VOD and return ranked highlight [start, end] candidates without rendering MP4s."""
+        """Analyze a video/VOD and return virality-ranked highlight [start, end] candidates without rendering MP4s."""
         try:
             if get_access_token() is not None and not _is_http_url(source):
                 return {"error": _REMOTE_URL_ERROR}
+            if max_clips is not None and int(max_clips) < 0:
+                return {"error": "max_clips must be >= 0 (0 = unlimited)"}
             cfg = apply_overrides(config, overrides)
             return await asyncio.to_thread(
                 pipeline_detect_highlights,
                 source,
                 cfg,
+                max_clips=max_clips,
                 require_absolute_local=True,
             )
         except Exception as exc:  # noqa: BLE001
@@ -929,7 +974,9 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             str | None,
             Field(
                 description=(
-                    "9:16 layout mode: 'greenscreen' (alias 'pip'), 'track', 'split', 'blur', or 'dual'. "
+                    "9:16 layout mode: 'greenscreen' (alias 'pip'), 'track', "
+                    "'split' (alias 'dual'; auto corner-cam + tracked gameplay or 50/50 dual-cam fallback), 'blur', "
+                    "or 'dynamic' (experimental mid-clip cut). "
                     "Defaults to config.reframe.default_mode ('greenscreen')."
                 )
             ),
@@ -965,7 +1012,8 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             Field(
                 description=(
                     "Optional nested dict deep-merged into config.json for this render, e.g. "
-                    "{'bg_music': {'preset': 'cozy_lofi'}, 'captions': {'enabled': true}}."
+                    "{'bg_music': {'preset': 'cozy_lofi'}, 'captions': {'enabled': true, 'export_srt': true, 'llm_proofread': false}, "
+                    "'render': {'trim_silence': true, 'sfx_enabled': true, 'sfx_preset': 'subtle', 'render_workers': 1}}."
                 )
             ),
         ] = None,
@@ -973,8 +1021,14 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             bool,
             Field(description="When true, generate cover.jpg, post.txt, and .kit.zip Publish Kit alongside the MP4."),
         ] = False,
+        layout_cuts: Annotated[
+            str,
+            Field(
+                description="Optional experimental mid-clip cuts for mode='dynamic', e.g. '0:pip,11.5:fullscreen,16.5:pip'."
+            ),
+        ] = "",
     ) -> dict[str, Any]:
-        """Synchronously render one [start, end] 9:16 vertical clip. Returns {ok, clip, download_url?, meta, music_credit, start, end, hook, mode, kit_path?} or {error}."""
+        """Synchronously render one [start, end] 9:16 vertical clip (supports v3.2 overrides render.trim_silence, render.sfx_enabled, render.sfx_preset, render.render_workers, captions.export_srt, captions.llm_proofread). Returns {ok, clip, download_url?, srt?, srt_download_url?, meta, music_credit, start, end, hook, mode, kit_path?} or {error}."""
         try:
             tok = get_access_token()
             if tok is not None and not _is_http_url(source):
@@ -1004,12 +1058,68 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                         require_absolute_local=True,
                         overrides=eff_overrides,
                         export_kits=bool(export_kits),
+                        layout_cuts=layout_cuts or None,
                     )
 
             res = await asyncio.to_thread(_locked_render)
             if tok is not None and isinstance(res, dict) and res.get("ok"):
                 _record_segment_owner(_token_user_id(tok) or "default", res)
             return _attach_download_urls(res, config.server.public_base_url)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
+    @server.tool(annotations=_READ_ONLY_LOCAL)
+    async def inspect_audio(
+        source: Annotated[
+            str,
+            Field(
+                description=(
+                    "Existing absolute local audio/video file path to inspect "
+                    "(local stdio mode only; disabled for remote authenticated callers)."
+                )
+            ),
+        ],
+        start: Annotated[
+            float,
+            Field(description="Optional start offset in seconds (>= 0.0, default 0.0)."),
+        ] = 0.0,
+        duration: Annotated[
+            float | None,
+            Field(description="Optional window duration in seconds (> 0.0). Omit to inspect the full audio track."),
+        ] = None,
+        transcribe: Annotated[
+            bool,
+            Field(description="When true, run faster-whisper ASR and flag low-confidence words below low_conf_threshold."),
+        ] = True,
+        low_conf_threshold: Annotated[
+            float,
+            Field(description="Word probability threshold (0.0..1.0, default 0.75) below which words are flagged for QA."),
+        ] = 0.75,
+    ) -> dict[str, Any]:
+        """Decode stream specs, EBU R128 loudness/dynamics, Silero VAD voice map, and optional low-confidence ASR word flags for a local file."""
+        try:
+            if get_access_token() is not None:
+                return {"error": _REMOTE_INSPECT_AUDIO_ERROR}
+            clean_src = (source or "").strip()
+            if not clean_src:
+                return {"error": "source cannot be empty"}
+            if is_url(clean_src):
+                return {"error": "inspect_audio requires an existing absolute local file path"}
+            target = Path(clean_src).expanduser()
+            if not target.is_absolute():
+                return {"error": f"Local path must be absolute: {clean_src}"}
+            resolved = target.resolve()
+            if not resolved.is_file():
+                return {"error": f"Audio source file not found: {resolved}"}
+            return await asyncio.to_thread(
+                decode_inspect_audio,
+                resolved,
+                config=config,
+                start=float(start),
+                duration=duration,
+                transcribe=bool(transcribe),
+                low_conf_threshold=float(low_conf_threshold),
+            )
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 

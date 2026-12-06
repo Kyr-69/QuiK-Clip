@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,11 @@ ROOT_DIR = DEFAULT_ROOT_DIR
 
 def cmd_ingest(url: str, input_dir: Path, section: str = "") -> Path:
     input_dir.mkdir(parents=True, exist_ok=True)
-    out_tmpl = str(input_dir / "%(title).80B [%(id)s].%(ext)s")
+    safe_sec = re.sub(r"[^0-9A-Za-z._-]+", "_", section.lstrip("*")).strip("_") if section else ""
+    if safe_sec:
+        out_tmpl = str(input_dir / f"%(title).80B [%(id)s]_sec_{safe_sec}.%(ext)s")
+    else:
+        out_tmpl = str(input_dir / "%(title).80B [%(id)s].%(ext)s")
     cmd = [
         "yt-dlp",
         "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b",
@@ -87,6 +92,11 @@ def build_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("bg_music", {})["enabled"] = False
     if getattr(args, "whisper", None) is not None:
         overrides.setdefault("asr", {})["model"] = args.whisper
+    if getattr(args, "hotwords", None) is not None:
+        terms = [w.strip() for w in str(args.hotwords).split(",") if w.strip()]
+        overrides.setdefault("asr", {})["hotwords"] = terms
+    if getattr(args, "no_ocr_vocab", False):
+        overrides.setdefault("asr", {})["ocr_vocab"] = False
     if getattr(args, "fps", None) is not None:
         overrides.setdefault("render", {})["fps"] = int(args.fps)
     if getattr(args, "caption_style", None) is not None:
@@ -97,6 +107,23 @@ def build_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("reframe", {})["punch_zoom"] = False
     elif getattr(args, "punch_zoom", False):
         overrides.setdefault("reframe", {})["punch_zoom"] = True
+    if getattr(args, "no_logo_protect", False):
+        overrides.setdefault("reframe", {})["logo_protect"] = False
+    if getattr(args, "trim_silence", False):
+        overrides.setdefault("render", {})["trim_silence"] = True
+    sfx_preset = getattr(args, "sfx_preset", None)
+    if sfx_preset is not None:
+        overrides.setdefault("render", {})["sfx_preset"] = sfx_preset
+        overrides.setdefault("render", {})["sfx_enabled"] = sfx_preset != "none"
+    elif getattr(args, "sfx", False):
+        overrides.setdefault("render", {})["sfx_enabled"] = True
+    if getattr(args, "proofread_captions", False):
+        overrides.setdefault("captions", {})["llm_proofread"] = True
+    if getattr(args, "no_srt", False):
+        overrides.setdefault("captions", {})["export_srt"] = False
+    workers = getattr(args, "workers", None)
+    if workers is not None:
+        overrides.setdefault("render", {})["render_workers"] = max(1, min(4, int(workers)))
     return overrides
 
 
@@ -125,7 +152,13 @@ def cmd_detect(args: argparse.Namespace) -> None:
         print(f"error: {res['error']}", file=sys.stderr)
         raise SystemExit(1)
     for idx, cand in enumerate(res.get("candidates", []), start=1):
-        print(f"[{idx}] {cand['start']:.2f}s -> {cand['end']:.2f}s (score={cand['score']}, hook={cand.get('hook', '')})")
+        rank = cand.get("virality_rank", idx)
+        vir = cand.get("virality", (cand.get("score_breakdown") or {}).get("virality", 0.0))
+        badge_txt = f"[★ {cand['badge']}] " if cand.get("highlighted") and cand.get("badge") else ""
+        print(
+            f"[{idx}] {badge_txt}{cand['start']:.2f}s -> {cand['end']:.2f}s "
+            f"(virality={float(vir):.1f} (#{rank}), score={cand['score']}, hook={cand.get('hook', '')})"
+        )
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -144,6 +177,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         max_clips=args.top,
         section=args.section,
         cam_box=args.cam_box,
+        logo_box=getattr(args, "logo_box", ""),
         clip_len=args.len,
         fps=args.fps,
         whisper_model=args.whisper,
@@ -160,6 +194,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         output_dir=output_dir,
         export_kits=bool(getattr(args, "export_kits", False)),
         fresh=bool(getattr(args, "fresh", False)),
+        layout_cuts=getattr(args, "layout_cuts", None),
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))
@@ -169,11 +204,14 @@ def cmd_run(args: argparse.Namespace) -> None:
     if "error" in res and not res.get("ok"):
         print(f"error: {res['error']}", file=sys.stderr)
         raise SystemExit(1)
-    for item in res.get("clips", []):
+    for idx, item in enumerate(res.get("clips", []), start=1):
+        rank = item.get("virality_rank", idx)
+        vir = item.get("virality", (item.get("score_breakdown") or {}).get("virality", 0.0))
+        badge_txt = f"[★ {item['badge']}] " if item.get("highlighted") and item.get("badge") else ""
         kit_note = f", kit={item['kit_path']}" if item.get("kit_path") else ""
         print(
-            f"[ok] {item['clip']} ({item['start']:.2f}s -> {item['end']:.2f}s, "
-            f"score={item['score']}, cam={item['cam_box']}{kit_note})"
+            f"[ok] {badge_txt}{item['clip']} ({item['start']:.2f}s -> {item['end']:.2f}s, "
+            f"virality={float(vir):.1f} (#{rank}), score={item['score']}, cam={item['cam_box']}{kit_note})"
         )
 
 
@@ -302,6 +340,59 @@ def cmd_ui(args: argparse.Namespace) -> None:
     serve_ui(cfg, host=args.host, port=args.port, open_browser=bool(args.open))
 
 
+def cmd_inspect_audio(args: argparse.Namespace) -> None:
+    from .audio_decode import inspect_audio
+
+    try:
+        cfg = load_config(getattr(args, "config", None))
+        res = inspect_audio(
+            args.source,
+            config=cfg,
+            start=float(args.start),
+            duration=args.duration,
+            transcribe=not bool(args.no_transcribe),
+            low_conf_threshold=float(args.low_conf),
+            extract_listen_mp3=args.extract_mp3,
+        )
+    except Exception as exc:  # noqa: BLE001
+        res = {"ok": False, "error": str(exc)}
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        if "error" in res:
+            raise SystemExit(1)
+        return
+    if "error" in res:
+        print(f"error: {res['error']}", file=sys.stderr)
+        raise SystemExit(1)
+
+    st = res.get("stream") or {}
+    ld = res.get("loudness") or {}
+    vd = res.get("vad") or {}
+    asr = res.get("asr") or {}
+    print(
+        f"stream={st.get('codec', '')} {st.get('sample_rate', 0)}Hz "
+        f"{st.get('channels', 0)}ch ({st.get('duration', 0.0):.2f}s)"
+    )
+    print(
+        f"loudness=lufs:{ld.get('lufs')} tp:{ld.get('true_peak_db')}dBTP "
+        f"lra:{ld.get('lra')} peak:{ld.get('peak_level_db')}dB rms:{ld.get('rms_level_db')}dB"
+    )
+    print(
+        f"vad={vd.get('backend', '')} speech_ratio={vd.get('speech_ratio', 0.0)} "
+        f"silence_pct={vd.get('silence_pct', 0.0)}% segments={len(vd.get('speech_segments') or [])}"
+    )
+    if asr.get("enabled"):
+        print(
+            f"asr=words:{asr.get('word_count', 0)} avg_prob:{asr.get('avg_word_prob', 0.0)} "
+            f"low_conf:{len(asr.get('low_confidence_words') or [])}"
+        )
+    if res.get("listen_audio_path"):
+        print(f"listen_mp3={res['listen_audio_path']}")
+    for warn in res.get("warnings") or []:
+        print(f"[warn] {warn}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="quik-clip", description="QuiK-Clip automated vertical clipping pipeline & MCP server")
     parser.add_argument("-V", "--version", action="version", version=f"{PACKAGE_DIST_NAME} {get_version()}")
@@ -321,8 +412,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("source", help="Local video path or URL")
     p_det.add_argument("--config", default=None, help="Optional path to config.json")
     p_det.add_argument("--len", type=float, default=None, help="Target clip length in seconds")
-    p_det.add_argument("--top", type=int, default=None, help="Max candidate windows")
+    p_det.add_argument("--top", type=int, default=None, help="Max clips to generate (0 = unlimited viral moments; default from config)")
     p_det.add_argument("--whisper", default=None, help="faster-whisper model size")
+    p_det.add_argument("--hotwords", default=None, help="Comma-separated ASR glossary terms (e.g. 'IShowFlip,IShowSpeed')")
+    p_det.add_argument("--no-ocr-vocab", action="store_true", help="Disable on-screen OCR vocabulary harvesting for ASR")
     p_det.add_argument("--no-asr", action="store_true", help="Skip Whisper transcription")
     p_det.add_argument("--chat", default="", help="Path to chat JSON")
     p_det.add_argument("--chat-only", action="store_true", help="Select from chat spikes only")
@@ -333,7 +426,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("source", help="Local video path or URL")
     p_run.add_argument("--config", default=None, help="Optional path to config.json")
     p_run.add_argument("--section", default="", help="Optional yt-dlp --download-sections range (e.g. '*815-850')")
-    p_run.add_argument("--mode", choices=["blur", "track", "split", "greenscreen", "pip", "dual"], default=None)
+    p_run.add_argument(
+        "--mode",
+        choices=["pip", "greenscreen", "track", "split", "blur", "dual", "dynamic"],
+        default=None,
+        help="9:16 layout mode ('pip' aliases 'greenscreen'; 'dual' aliases 'split' 50/50 dual-cam)",
+    )
+    p_run.add_argument(
+        "--layout-cuts",
+        default=None,
+        help="Experimental mid-clip cuts for --mode dynamic, e.g. '0:pip,11.5:fullscreen,16.5:pip'",
+    )
     p_run.add_argument(
         "--caption-style",
         choices=["wordpop", "hormozi", "mrbeast", "minimal", "neon"],
@@ -357,10 +460,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable dynamic audio-peak punch-in zooms during tracking",
     )
     p_run.add_argument("--cam-box", default="", help="Webcam crop x,y,w,h for split/greenscreen mode")
+    p_run.add_argument("--logo-box", default="", help="Manual static logo box x,y,w,h to protect from crop slicing")
+    p_run.add_argument("--no-logo-protect", action="store_true", help="Disable automatic static logo-safe framing")
     p_run.add_argument("--len", type=float, default=None, help="Target clip length in seconds")
-    p_run.add_argument("--top", type=int, default=None, help="Max clips to render")
+    p_run.add_argument("--top", type=int, default=None, help="Max clips to generate (0 = unlimited viral moments; default from config)")
     p_run.add_argument("--fps", type=int, default=None, help="Output constant frame rate")
     p_run.add_argument("--whisper", default=None, help="faster-whisper model size")
+    p_run.add_argument("--hotwords", default=None, help="Comma-separated ASR glossary terms (e.g. 'IShowFlip,IShowSpeed')")
+    p_run.add_argument("--no-ocr-vocab", action="store_true", help="Disable on-screen OCR vocabulary harvesting for ASR")
     p_run.add_argument("--hook", default="", help="Optional top hook banner text")
     p_run.add_argument("--overlay", choices=["none", "hyperframes"], default=None, help="Motion overlay renderer")
     p_run.add_argument("--handle", default=None, help="Creator handle for HyperFrames overlay")
@@ -372,6 +479,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--pre-roll", type=float, default=None, help="Seconds before chat spike to start clip")
     p_run.add_argument("--bg-preset", default=None, help="Background music / ambient preset name")
     p_run.add_argument("--no-bg-music", action="store_true", help="Disable background music and ambient fallback")
+    p_run.add_argument("--trim-silence", action="store_true", help="Jump-cut dead-air silences inside clips")
+    p_run.add_argument("--sfx", action="store_true", help="Enable procedural DMCA-safe SFX stingers")
+    p_run.add_argument(
+        "--sfx-preset",
+        choices=["subtle", "punchy", "none"],
+        default=None,
+        help="Procedural SFX preset ('subtle', 'punchy', or 'none' to disable)",
+    )
+    p_run.add_argument(
+        "--proofread-captions",
+        action="store_true",
+        help="Proofread low-confidence Whisper words via configured LLM",
+    )
+    p_run.add_argument("--no-srt", action="store_true", help="Skip exporting companion .srt subtitle files")
+    p_run.add_argument("--workers", type=int, default=None, help="Parallel clip render workers (1-4)")
     p_run.add_argument("--export-kits", action="store_true", help="Generate cover.jpg, post.txt, and .kit.zip Publish Kits")
     p_run.add_argument("--fresh", action="store_true", help="Bypass cached signal/stamp files and re-analyze from scratch")
     p_run.add_argument("--work-dir", default=None)
@@ -396,7 +518,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch = sub.add_parser("watch", help="OBS Replay Buffer / folder auto-clipper")
     p_watch.add_argument("folder", help="Local folder to watch for new video captures")
     p_watch.add_argument("--config", default=None, help="Optional path to config.json")
-    p_watch.add_argument("--mode", choices=["blur", "track", "split", "greenscreen", "pip", "dual"], default=None)
+    p_watch.add_argument(
+        "--mode",
+        choices=["pip", "greenscreen", "track", "split", "blur", "dual", "dynamic"],
+        default=None,
+        help="9:16 layout mode ('pip' aliases 'greenscreen'; 'dual' aliases 'split' 50/50 dual-cam)",
+    )
     p_watch.add_argument(
         "--caption-style",
         choices=["wordpop", "hormozi", "mrbeast", "minimal", "neon"],
@@ -424,6 +551,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--len", type=float, default=None, help="Target clip length in seconds")
     p_watch.add_argument("--top", type=int, default=1, help="Max clips to render per capture")
     p_watch.add_argument("--bg-preset", default=None, help="Background music / ambient preset name")
+    p_watch.add_argument("--trim-silence", action="store_true", help="Jump-cut dead-air silences inside clips")
+    p_watch.add_argument("--sfx", action="store_true", help="Enable procedural DMCA-safe SFX stingers")
+    p_watch.add_argument(
+        "--sfx-preset",
+        choices=["subtle", "punchy", "none"],
+        default=None,
+        help="Procedural SFX preset ('subtle', 'punchy', or 'none' to disable)",
+    )
+    p_watch.add_argument(
+        "--proofread-captions",
+        action="store_true",
+        help="Proofread low-confidence Whisper words via configured LLM",
+    )
+    p_watch.add_argument("--no-srt", action="store_true", help="Skip exporting companion .srt subtitle files")
+    p_watch.add_argument("--workers", type=int, default=None, help="Parallel clip render workers (1-4)")
     p_watch.add_argument("--no-kits", action="store_true", help="Skip generating Publish Kits")
     p_watch.add_argument("--poll", type=float, default=2.0, help="Folder polling interval in seconds")
     p_watch.add_argument("--settle", type=float, default=1.5, help="File size settle wait in seconds")
@@ -436,6 +578,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
     p_ui.add_argument("--open", action="store_true", help="Open the Studio UI in the default browser")
+
+    p_ia = sub.add_parser("inspect-audio", help="Decode audio stream specs, EBU R128 loudness, Silero VAD, and ASR confidence")
+    p_ia.add_argument("source", help="Local audio or video file path")
+    p_ia.add_argument("--start", type=float, default=0.0, help="Window start offset in seconds (default 0.0)")
+    p_ia.add_argument("--duration", type=float, default=None, help="Optional window duration in seconds")
+    p_ia.add_argument("--no-transcribe", action="store_true", help="Skip Whisper ASR confidence decoding")
+    p_ia.add_argument("--low-conf", type=float, default=0.75, help="ASR low-confidence word threshold (default 0.75)")
+    p_ia.add_argument("--extract-mp3", default=None, help="Optional output path for 16kHz mono 64k MP3 listen file")
+    p_ia.add_argument("--config", default=None, help="Optional path to config.json")
+    p_ia.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     p_mcp = sub.add_parser("mcp", help="Launch the universal FastMCP server (stdio, streamable-http, sse)")
     p_mcp.add_argument("mcp_args", nargs=argparse.REMAINDER, help="Flags forwarded to quik-clip-mcp")
@@ -481,6 +633,8 @@ def main(argv: list[str] | None = None) -> None:
         cmd_watch(args)
     elif args.command == "ui":
         cmd_ui(args)
+    elif args.command == "inspect-audio":
+        cmd_inspect_audio(args)
 
 
 if __name__ == "__main__":

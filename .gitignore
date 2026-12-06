@@ -16,6 +16,7 @@ node_modules/
 .hyperframes/
 
 # Runtime artifacts, models, and local config
+input/
 Output/
 work/
 models/

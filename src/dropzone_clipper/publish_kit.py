@@ -481,6 +481,17 @@ def build_publish_kit(
     if ass_raw and Path(str(ass_raw)).is_file():
         bundle_files.append(Path(str(ass_raw)))
 
+    srt_path: Path | None = None
+    srt_raw = clip_entry.get("srt")
+    if srt_raw and Path(str(srt_raw)).is_file():
+        srt_path = Path(str(srt_raw))
+    else:
+        sibling_srt = mp4_path.with_suffix(".srt")
+        if sibling_srt.is_file():
+            srt_path = sibling_srt
+    if srt_path is not None:
+        bundle_files.append(srt_path)
+
     _STORED_EXTS = {".mp4", ".jpg", ".jpeg"}
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         seen: set[str] = set()
@@ -491,7 +502,7 @@ def build_publish_kit(
             comp = zipfile.ZIP_STORED if fpath.suffix.lower() in _STORED_EXTS else zipfile.ZIP_DEFLATED
             zf.write(fpath, arcname=fpath.name, compress_type=comp)
 
-    return {
+    kit: dict[str, Any] = {
         "cover": str(cover_path) if cover_path else None,
         "post_file": str(post_path),
         "post_text": post_text.strip(),
@@ -499,3 +510,6 @@ def build_publish_kit(
         "fcpxml": str(fcpxml_path),
         "kit_path": str(zip_path),
     }
+    if srt_path is not None:
+        kit["srt"] = str(srt_path)
+    return kit

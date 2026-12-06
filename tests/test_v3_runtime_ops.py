@@ -325,7 +325,7 @@ def test_config_bg_ambient_lowpass_preserved_missing_file_raises_and_bro_removed
     monkeypatch.setenv("QUIK_CLIP_HOME", str(custom_home))
     assert Config().root_dir == custom_home.resolve()
 
-    assert FALLBACK_VERSION == "3.0.0"
+    assert FALLBACK_VERSION == "3.2.0"
     cache_dir = tmp_path / "clean_cache"
     monkeypatch.setenv("QUIK_CLIP_CACHE", str(cache_dir))
     mpath = resolve_model_path("./models/custom_yolo.pt", custom_home)

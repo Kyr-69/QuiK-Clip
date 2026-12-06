@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Python-3.12%2B-18181B?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
   <img src="https://img.shields.io/badge/FFmpeg-NVENC%20%C2%B7%20VideoToolbox%20%C2%B7%20AMF%20%C2%B7%20QSV%20%C2%B7%20VAAPI-18181B?style=flat-square&logo=ffmpeg&logoColor=007808" alt="FFmpeg" />
   <img src="https://img.shields.io/badge/YOLOv11-ByteTrack%2060Hz-18181B?style=flat-square&logoColor=white" alt="YOLOv11" />
-  <img src="https://img.shields.io/badge/MCP-11%20Tools%20%7C%20FastMCP-9146FF?style=flat-square" alt="MCP Server" />
+  <img src="https://img.shields.io/badge/MCP-12%20Tools%20%7C%20FastMCP-9146FF?style=flat-square" alt="MCP Server" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181B?style=flat-square" alt="License: MIT" /></a>
   <a href="https://github.com/Kyr-69/QuiK-Clip/stargazers"><img src="https://img.shields.io/github/stars/Kyr-69/QuiK-Clip?style=flat-square&logo=github&color=18181B" alt="GitHub Stars" /></a>
 </p>
@@ -18,10 +18,11 @@
 <p align="center">
   <a href="https://quik-clip-rho.vercel.app/"><strong>Live Showcase</strong></a> &nbsp;·&nbsp;
   <a href="#features">Features</a> &nbsp;·&nbsp;
-  <a href="#5-clip-styles">5 Clip Styles</a> &nbsp;·&nbsp;
+  <a href="#4-clip-styles">4 Clip Styles</a> &nbsp;·&nbsp;
   <a href="#quickstart--cli-reference">Quickstart</a> &nbsp;·&nbsp;
   <a href="#mcp-server">MCP Server</a> &nbsp;·&nbsp;
-  <a href="#static-website-web">Website</a>
+  <a href="#static-website-web">Website</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <p align="center">
@@ -29,14 +30,14 @@
     <img src="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo.gif" alt="QuiK-Clip Before & After Demo — 16:9 Raw Stream VOD to 9:16 Vertical Short with 60Hz Tracking, Facecam PiP, and Karaoke Captions" width="100%" />
   </a>
   <br />
-  <sub><em>16:9 raw stream VOD &rarr; 9:16 post-ready Short in one local command (<a href="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">watch HD MP4 with audio</a> &nbsp;·&nbsp; <a href="https://quik-clip-rho.vercel.app/">try all 5 styles live</a>).</em></sub>
+  <sub><em>16:9 raw stream VOD &rarr; 9:16 post-ready Short in one local command (<a href="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">watch HD MP4 with audio</a> &nbsp;·&nbsp; <a href="https://quik-clip-rho.vercel.app/">try all 4 styles live</a>).</em></sub>
 </p>
 
 <p align="center">
   <strong>A 100% free, local, open-source (MIT) alternative to Powder.gg, OpusClip, and Eklipse — zero watermarks, zero limits, zero monthly fees.</strong>
 </p>
 
-**QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI, Local Studio Web UI, OBS replay watcher, and universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, 5 kinetic word-synced `.ass` caption presets, 9:16 platform safe zones, audio-peak punch-in zooms, DMCA-safe ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, FCPXML 1.10 `.fcpxml`, CMX 3600 `.edl`, `.kit.zip`), and cross-platform GPU acceleration (`encoder: "auto"`).
+**QuiK-Clip v3.2.0** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI, Local Studio Web UI, OBS replay watcher, and universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, 5 kinetic word-synced `.ass` caption presets, `.srt` subtitle export, 9:16 platform safe zones, audio-peak punch-in zooms, optional silence jump-cutting and procedural DMCA-safe SFX stingers, ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, `.srt`, FCPXML 1.10 `.fcpxml`, CMX 3600 `.edl`, `.kit.zip`), parallel rendering (`--workers 1..4`), and cross-platform GPU acceleration (`encoder: "auto"`).
 
 > [!TIP]
 > **Live on PyPI — zero clone required:** run `uvx quik-clip-mcp` for the MCP server, or `uv tool install quik-clip-mcp && quik-clip ui` to open the offline dark NLE Studio at `http://127.0.0.1:8765` with interactive drag-to-select facecam preview, live render progress, and 9:16 playback.
@@ -48,25 +49,27 @@
 ## Features
 
 - **Multi-Signal, Voice Bookmarks & Emote-Weighted Chat Detection** — Combines 1s-bin RMS dBFS & spectral centroid peaks, `faster-whisper` transcripts (`large-v3-turbo` default + Silero VAD), `PySceneDetect` cuts, YouTube most-replayed heatmaps, **emote-weighted bot-filtered chat spikes** (weights hype emotes like `KEKW`, `LUL`, `POG`, `CLUTCH`, `💀`, `🔥` 2.5–3× while filtering bot authors such as `Nightbot`/`StreamElements` and `!commands`), and **voice-triggered `"Clip It!"` bookmarks** (saying *"clip that"*, *"clip it"*, or *"save that"* on stream auto-anchors `[t-24s, t+3.5s]` at top priority). Optionally set `QUIK_CLIP_LLM_BASE_URL` + `QUIK_CLIP_LLM_MODEL` (local Ollama, OpenAI, DeepSeek, or Gemini) to pick complete funny/clutch story arcs and hooks automatically.
-- **Clean Cuts, Auto Hooks & Virality Score (0–100)** — Sliding-window scoring (`0.65*mean + 0.35*peak`) snapped to natural sentence boundaries and scene cuts, filler-filtered auto-derived hook headlines, and a transparent **Virality Score (0–100)** breakdown (`energy`, `hook`, `chat`, `voice_bookmark`) surfaced in CLI JSON, MCP responses, and Studio UI cards.
-- **5 Ready-to-Post 9:16 Clip Styles & Audio-Peak Punch-In Zooms** — Automatic facecam detection, single-pass PNG-masked studio rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 60 Hz YOLOv11n + ByteTrack PCHIP panning, cam+game split, cinema blur, two-speaker splits, automatic HDR10/HLG-to-SDR BT.709 tonemapping, and **audio-peak punch-in zooms** (`--punch-zoom` / `--no-punch-zoom`) delivering smooth single-pass cosine `sendcmd` zoom pulses (`1.0x -> 1.14x`) on energy spikes.
+- **Clean Cuts, Unlimited Viral Detection & Top-5 Virality Highlighting (0–100)** — Sliding-window scoring (`0.65*mean + 0.35*peak`) snapped to natural sentence boundaries and scene cuts, filler-filtered auto-derived hook headlines, and **unlimited viral clip detection per VOD** by default (`max_clips=0`, `min_virality_score=45.0`) with no artificial cap unless you pass `--top N`. Every clip gets a transparent **Virality Score (0–100)** breakdown (`energy`, `hook`, `chat`, `voice_bookmark`), and the **Top 5** clips (`highlight_top_k=5`) are automatically highlighted over the rest (`highlighted`, `virality_rank`, `badge`, `highlighted_clips`, and gold-highlighted Studio UI cards).
+- **4 Ready-to-Post 9:16 Clip Styles & Audio-Peak Punch-In Zooms** — Automatic facecam detection, single-pass PNG-masked studio rounded dual-bezel facecam PiP (`--mode pip` / `--mode greenscreen`), 60 Hz YOLOv11n + ByteTrack PCHIP panning, smart split (corner cam + gameplay or 50/50 two-speaker fallback), cinema blur (plus experimental `dynamic`), automatic HDR10/HLG-to-SDR BT.709 tonemapping, and **audio-peak punch-in zooms** (`--punch-zoom` / `--no-punch-zoom`) delivering smooth single-pass cosine `sendcmd` zoom pulses (`1.0x -> 1.14x`) on energy spikes.
 - **Kinetic ASS Captions, Power-Word Emphasis & 9:16 Platform Safe Zones** — 5 pause/punctuation-aware word-synced `.ass` karaoke presets (`--caption-style`: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon`) using bundled `Fira Sans` with **kinetic word bounce** (active-word scale pop) and **power-word emphasis** (contrasting accent color on numbers, exclamations, and power words), **9:16 platform safe zones** (`--safe-zone universal|tiktok|shorts|reels|none`) protecting hooks, captions, and facecam PiP from TikTok/Reels/Shorts UI bars, plus optional HyperFrames GSAP transparent VP9 hook overlays.
-- **Local Studio Web UI (`quik-clip ui`)** — Offline dark NLE workbench on `127.0.0.1:8765` with URL/local picker, interactive drag-to-select facecam box preview, **interactive Safe-Zone dead-zone overlay toggle**, Virality Score breakdown cards, live progress, 9:16 playback, and Publish Kit downloads.
+- **Local Studio Web UI (`quik-clip ui`)** — Offline dark NLE workbench on `127.0.0.1:8765` with URL/local picker, interactive drag-to-select facecam box preview, **interactive Safe-Zone dead-zone overlay toggle**, Virality Score breakdown cards (gold Top-5 highlights), per-clip **Tweak & Re-Render** (`/api/rerender`), inline **Audio QA** (`/api/inspect-audio`), live progress, 9:16 playback, and Publish Kit downloads.
 - **OBS Replay Buffer Auto-Clipper (`quik-clip watch`)** — Watches your replay folder (e.g. `quik-clip watch ~/Videos/Replays`) and auto-renders 9:16 clips + Publish Kits in the background whenever you save a replay.
-- **NLE Publish Kits & DMCA-Safe Mastering** — Publish Kits bundle `.cover.jpg`, `.post.txt`, **FCPXML 1.10** (`.fcpxml`) and clip-relative **CMX 3600 EDL** (`.edl`) timelines for DaVinci Resolve, Final Cut Pro, and Premiere Pro — paired with 6 sidechain-ducked DMCA-safe audio presets (`anoisesrc` ambient fallback, `CATALOG.json` attribution credits in `{stem}.meta.json`, true 2-pass `-14 LUFS` `48 kHz` AAC mastering).
+- **Clip Polish, NLE Publish Kits & DMCA-Safe Mastering** — Optional `--trim-silence` dead-air jump-cutting with synced caption remapping, optional `--proofread-captions` LLM proofreading for low-confidence Whisper words, procedural DMCA-safe `--sfx` hook/punch-zoom stingers (`subtle`/`punchy`), and thread-safe `--workers 1..4` parallel rendering. Publish Kits bundle `.cover.jpg`, `.post.txt`, `.srt` subtitles, **FCPXML 1.10** (`.fcpxml`), and clip-relative **CMX 3600 EDL** (`.edl`) timelines for DaVinci Resolve, Final Cut Pro, and Premiere Pro — paired with 6 sidechain-ducked DMCA-safe audio presets (`anoisesrc` ambient fallback, `CATALOG.json` attribution credits in `{stem}.meta.json`, true 2-pass `-14 LUFS` `48 kHz` AAC mastering).
 - **Cross-Platform HW Acceleration & Universal MCP** — `encoder: "auto"` and `device: "auto"` run live FFmpeg HW encoder probes for NVIDIA NVENC/CUDA, Apple Silicon VideoToolbox/MPS, AMD AMF/VAAPI, Intel QSV, and CPU `libx264`/`int8` fallback, backed by a FastMCP server (`stdio`, `streamable-http`, `sse`), SQLite WAL job queueing, optional Bearer API-key user isolation, and `quik-clip clean` scratch cache pruning.
 
 ---
 
-## 5 Clip Styles
+## 4 Clip Styles
 
 | Style | CLI Flag | Layout | Best For |
 | --- | --- | --- | --- |
-| **Facecam PiP** *(default)* | `--mode pip` / `--mode greenscreen` | Studio rounded dual-bezel facecam PiP over 60 Hz PCHIP-tracked vertical gameplay (auto-falls back to `track` if no facecam) | Gaming streams, live reactions, commentary |
-| **Auto-Follow** | `--mode track` | 60 Hz YOLOv11n + ByteTrack PCHIP smooth panning with deadzone, challenger hysteresis, and hard-cut resets | IRL streams, vlogs, tutorials, solo commentary |
-| **Cam + Game** | `--mode split` | Auto-detected facecam stacked above tracked gameplay in a classic 9:16 split | Twitch VODs, horror games, big reaction moments |
-| **Cinema Blur** | `--mode blur` | Full 16:9 frame centered sharp over a darkened blurred 9:16 backdrop (`zero crop`) | HUD-heavy games, esports plays, slides, cinematic clips |
-| **Two-Person Split** | `--mode dual` | Auto-detected two-speaker 50/50 top-and-bottom vertical stack | Podcasts, interviews, co-op streams, debates |
+| **Facecam PiP** *(default)* | `--mode pip` / `--mode greenscreen` | Rounded dual-bezel facecam PiP over 60 Hz YOLOv11-tracked vertical gameplay (auto-falls back to `track` if no stationary facecam found) | Gameplay + corner facecam streams, live reactions, commentary |
+| **Auto-Follow** | `--mode track` | 60 Hz YOLOv11n + ByteTrack PCHIP smooth virtual camera with deadzone, challenger hysteresis, and hard-cut resets | IRL VODs, vlogs, tutorials, or when the facecam/person is the main entertainment (stunts, walking, reactions) |
+| **Smart Split** | `--mode split` *(legacy alias `--mode dual`)* | Middle ground between `track` and `pip` — auto-selects corner facecam top + tracked gameplay bottom, or falls back cleanly to a 50/50 side-by-side dual-cam vertical stack when no corner cam is found (use `dual` to force 50/50 dual-cam) | Reaction gaming VODs, horror games, podcasts, interviews, co-op streams |
+| **Cinema Blur** | `--mode blur` | Full 16:9 frame centered sharp over a darkened blurred 9:16 backdrop (zero crop) | IRL / wide full-HUD moments, esports plays, slides, cinematic clips where cropping loses context |
+| **Dynamic Cut** *(experimental)* | `--mode dynamic` | Starts in rounded facecam PiP, cuts to fullscreen facecam on reaction/stunt spikes (or manual `--layout-cuts`), and cuts back to PiP | Reaction spikes, backflips, chair jumps, mid-clip IRL stunts |
+
+> **Mid-clip style switching (`--mode dynamic`):** single-pass PiP &harr; fullscreen facecam switching driven by automatic reaction/stunt spike detection or explicit timestamps (`--layout-cuts '0:pip,11.5:fullscreen,16.5:pip'`), with resolved cut windows recorded under `layout_segments` in `{stem}.meta.json`.
 
 ---
 
@@ -77,7 +80,7 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
   └─► 1. Config & Orchestration (config.py / pipeline.py) — 9-section config.json + auto HW/device detection
   └─► 2. Signals (signals.py)          — ffprobe, yt-dlp, faster-whisper, RMS/centroid, PySceneDetect, heatmap, emote-weighted chat
   └─► 3. Selection (selector.py)       — sliding window (0.65*mean + 0.35*peak), voice bookmarks, chat spikes, Virality Score (0–100), optional LLM arcs
-  └─► 4. Reframe (reframe.py)          — 5 layouts, 60Hz YOLOv11-ByteTrack PCHIP, safe-zone clamping, cosine sendcmd punch-in zooms
+  └─► 4. Reframe (reframe.py)          — 4 core layouts (+ experimental dynamic), 60Hz YOLOv11-ByteTrack PCHIP, safe-zone clamping, cosine sendcmd punch-in zooms
   └─► 5. Render (render.py)            — 5 kinetic .ass presets (word bounce + power-word accent), BG ducking/anoisesrc, auto HW encode, .meta.json
 ```
 
@@ -85,6 +88,7 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
 
 | Path | Responsibility |
 | --- | --- |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for QuiK-Clip v3.2.0 and v3.0.0 |
 | [AGENTS.md](AGENTS.md) | Concise cold-start reference for AI coding agents (module map, run/verify commands, hard invariants) |
 | [agents/clippy.md](agents/clippy.md) | Portable Clippy specialist agent (9:16 clipping workflow, framing/audio guardrails, visual/technical QA checklist) |
 | [server.json](server.json) / [.mcp.json](.mcp.json) | Official MCP Registry manifest (`io.github.kyr-69/quik-clip-mcp`) and zero-clone `uvx quik-clip-mcp` config |
@@ -96,15 +100,17 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
 | [src/dropzone_clipper/__init__.py](src/dropzone_clipper/__init__.py) | `quik-clip` CLI (`check`, `ingest`, `detect`, `run`, `outputs`, `clean`, `ui`, `watch`, `mcp`, `--caption-style`, `--json`, `--version`, `--export-kits`, `--fresh`) |
 | [src/dropzone_clipper/paths.py](src/dropzone_clipper/paths.py) | Relocatable `QUIK_CLIP_HOME` / XDG data + model cache + `importlib.resources` bundled fonts/catalog resolver |
 | [src/dropzone_clipper/resume.py](src/dropzone_clipper/resume.py) | `pipeline_stamp.json` stage-artifact resume and `--fresh` cache invalidation |
-| [src/dropzone_clipper/publish_kit.py](src/dropzone_clipper/publish_kit.py) | Cover frame (`.cover.jpg`), post copy (`.post.txt`), FCPXML 1.10 (`.fcpxml`), CMX 3600 EDL (`.edl`), and Publish Kit (`.kit.zip`) generator |
+| [src/dropzone_clipper/publish_kit.py](src/dropzone_clipper/publish_kit.py) | Cover frame (`.cover.jpg`), post copy (`.post.txt`), `.srt` subtitles, FCPXML 1.10 (`.fcpxml`), CMX 3600 EDL (`.edl`), and Publish Kit (`.kit.zip`) generator |
+| [src/dropzone_clipper/clip_polish.py](src/dropzone_clipper/clip_polish.py) | SubRip (`.srt`) sidecar export, optional LLM low-confidence caption proofreading (`--proofread-captions`), and `--trim-silence` jump-cutting with synced word remapping |
+| [src/dropzone_clipper/sfx.py](src/dropzone_clipper/sfx.py) | Procedural DMCA-safe FFmpeg SFX stinger generator (`subtle` / `punchy` / `none`) for hook & punch-zoom impacts |
 | [src/dropzone_clipper/config.py](src/dropzone_clipper/config.py) | Frozen `Config` dataclass, JSON loader, `apply_overrides()`, `encoder: "auto"` / `device: "auto"`, `resolve_bg_music_config()`, `QUIK_CLIP_API_KEYS_JSON` (legacy `DROPZONE_*` supported) |
 | [src/dropzone_clipper/pipeline.py](src/dropzone_clipper/pipeline.py) | Stdout-clean orchestration (`check_environment`, `detect_highlights`, `render_segment`, `run_pipeline`, progress/cancel callbacks) |
 | [src/dropzone_clipper/signals.py](src/dropzone_clipper/signals.py) | `ffprobe`, `yt-dlp` ingest & duration probe, 16 kHz WAV extraction, RMS/centroid bins, PySceneDetect, `faster-whisper` ASR, heatmap & chat parsers |
 | [src/dropzone_clipper/selector.py](src/dropzone_clipper/selector.py) | `score_windows()`, `select_chat_spike_windows()`, optional LLM story-arc selection (`QUIK_CLIP_LLM_*`), cut/speech snapping, filler-filtered `derive_hook_text()` |
-| [src/dropzone_clipper/reframe.py](src/dropzone_clipper/reframe.py) | 5 vertical layouts, 60 Hz YOLOv11n + ByteTrack PCHIP panning, studio rounded dual-bezel facecam PiP, facecam/dual detection |
+| [src/dropzone_clipper/reframe.py](src/dropzone_clipper/reframe.py) | 4 core vertical layouts (+ experimental `dynamic`), 60 Hz YOLOv11n + ByteTrack PCHIP panning, studio rounded dual-bezel facecam PiP, smart split (corner cam + 50/50 dual-cam fallback) |
 | [src/dropzone_clipper/render.py](src/dropzone_clipper/render.py) | 5 `.ass` caption presets, HyperFrames VP9 overlay runner, BG music + `anoisesrc` + EQ/ducking/loudnorm/limiter filtergraph, cross-platform HW encode (`encoder: "auto"`), `.meta.json` |
 | [src/dropzone_clipper/queue.py](src/dropzone_clipper/queue.py) | SQLite WAL `JobQueue`, bounded `ThreadPoolExecutor`, stage/ETA/`poll_after_sec`, `cancel_job` subprocess kill, `partial`/`interrupted` recovery |
-| [src/dropzone_clipper/mcp_server.py](src/dropzone_clipper/mcp_server.py) | Universal FastMCP server (`stdio`, `streamable-http`, `sse`), 11 tools, 4 resources, 3 prompts, Bearer auth, `/health` & `/downloads/{filename}` |
+| [src/dropzone_clipper/mcp_server.py](src/dropzone_clipper/mcp_server.py) | Universal FastMCP server (`stdio`, `streamable-http`, `sse`), 12 tools (including `inspect_audio`), 4 resources, 3 prompts, Bearer auth, `/health` & `/downloads/{filename}` |
 | [hyperframes/compositions/hook-banner.html](hyperframes/compositions/hook-banner.html) | Animated top hook pill (0–4s) + persistent `@handle` watermark driven by GSAP |
 
 ---
@@ -151,11 +157,14 @@ uv run pytest -v
 
 ### 2. Render Vertical Clips
 
-Defaults from `config.json`: **30s**, `1080x1920@30fps`, `mode=pip` (`greenscreen`), `caption_style=wordpop`, `max_clips=8`, `bg_preset=chill_ukulele`, `encoder=auto`, `device=auto`.
+Defaults from `config.json`: **30s**, `1080x1920@30fps`, `mode=pip` (`greenscreen`), `caption_style=wordpop`, `max_clips=0` (unlimited viral clips above `min_virality_score=45.0`, with Top 5 highlighted via `highlight_top_k=5`), `bg_preset=chill_ukulele`, `encoder=auto`, `device=auto`.
 
 ```bash
-# Quick run on a local recording or YouTube/Twitch URL
+# Quick run on a local recording or YouTube/Twitch URL (renders all viral clips above score 45; Top 5 highlighted)
 quik-clip run input.mp4 --mode pip --caption-style hormozi --bg-preset cozy_lofi --export-kits
+
+# Experimental mid-clip style switching (auto spike cuts, or manual timestamps via --layout-cuts)
+quik-clip run input.mp4 --mode dynamic --layout-cuts '0:pip,11.5:fullscreen,16.5:pip' --export-kits
 
 # Full studio options
 quik-clip run input.mp4 \
@@ -182,14 +191,15 @@ quik-clip run input.mp4 --mode pip --export-kits
 | Flag | Default (`config.json`) | Purpose |
 | --- | --- | --- |
 | `--config` | `./config.json` | Optional path to a custom config JSON |
-| `--mode` | `pip` (`greenscreen`) | `pip` / `greenscreen`, `track`, `split`, `blur`, or `dual` |
+| `--mode` | `pip` (`greenscreen`) | `pip` / `greenscreen`, `track`, `split` (auto corner-cam + gameplay or 50/50 dual-cam fallback; legacy alias `dual`), `blur`, or experimental `dynamic` |
+| `--layout-cuts` | `""` | Optional manual mid-clip cuts for experimental `--mode dynamic` (e.g. `0:pip,11.5:fullscreen,16.5:pip`) |
 | `--caption-style` | `wordpop` | `.ass` caption preset with kinetic word bounce & power-word accent: `wordpop`, `hormozi`, `mrbeast`, `minimal`, `neon` |
 | `--safe-zone` | `universal` | 9:16 platform safe zone (`universal`, `tiktok`, `shorts`, `reels`, `none`) keeping hooks, captions, and facecam PiP clear of UI bars |
 | `--punch-zoom` / `--no-punch-zoom` | `true` | Toggle smooth single-pass cosine `sendcmd` punch-in zooms (`1.0x -> 1.14x`) on audio energy spikes |
-| `--cam-box` | `""` | Manual webcam crop `x,y,w,h` for `pip`/`greenscreen`/`split` (auto-detected if omitted) |
+| `--cam-box` | `""` | Manual webcam crop `x,y,w,h` for `pip`/`greenscreen`/`split`/`dynamic` (auto-detected if omitted) |
 | `--section` | `""` | Optional `yt-dlp --download-sections` range (e.g. `*815-850`) |
 | `--len` | `30.0` | Target clip duration in seconds |
-| `--top` | `8` | Maximum non-overlapping clips to render |
+| `--top` | `0` (unlimited) | Max non-overlapping clips to render; `0` = unlimited viral clips above `min_virality_score` (`45.0`), with Top 5 highlighted (`highlight_top_k=5`) |
 | `--fps` | `30` | Output constant frame rate |
 | `--whisper` | `large-v3-turbo` | `faster-whisper` model (`tiny`, `base`, `small`, `medium`, `large-v3-turbo`) |
 | `--hook` | `""` | Top hook banner text (auto-derived from clip speech or LLM if omitted) |
@@ -198,12 +208,17 @@ quik-clip run input.mp4 --mode pip --export-kits
 | `--bg-preset` | `chill_ukulele` | DMCA-safe BG preset (`chill_ukulele`, `cozy_lofi`, `ambient_brown`, `ambient_rain`, `comedy_gaming`, `dreamy_ambient`) |
 | `--no-bg-music` | `false` | Disable background music and `anoisesrc` ambient fallback |
 | `--no-asr` | `false` | Skip Whisper transcription and burned-in captions |
+| `--no-srt` | `false` | Disable SubRip (`.srt`) sidecar subtitle export (`export_srt=true` by default; bundled in Publish Kits) |
+| `--proofread-captions` | `false` | Run optional LLM proofreading on low-confidence Whisper words (requires `QUIK_CLIP_LLM_*`) |
+| `--trim-silence` | `false` | Jump-cut dead-air pauses with synchronized word/caption timestamp remapping |
+| `--sfx` / `--sfx-preset` | `false` / `subtle` | Enable procedural DMCA-safe hook & punch-zoom audio stingers (`subtle`, `punchy`, `none`) |
+| `--workers` | `1` | Parallel clip render workers (`1..4`) |
 | `--trim-idle` | `false` | Strip static idle frames first via `auto-editor` |
 | `--chat` | `""` | Path to TwitchDownloader chat JSON or `yt-dlp` `.live_chat.json` (emote-weighted 2.5–3×, bot & `!command` filtered) |
 | `--chat-only` | `false` | Select clips directly from chat spikes without scanning full VOD |
 | `--chat-bin` | `10.0` | Chat spike bin width in seconds |
 | `--pre-roll` | `20.0` | Seconds before chat spike to start clip |
-| `--export-kits` | `false` | Generate `.cover.jpg`, `.post.txt`, `.fcpxml`, `.edl`, and `.kit.zip` Publish Kits |
+| `--export-kits` | `false` | Generate `.cover.jpg`, `.post.txt`, `.srt`, `.fcpxml`, `.edl`, and `.kit.zip` Publish Kits |
 | `--fresh` | `false` | Bypass cached signal/stamp files and re-analyze from scratch |
 | `--work-dir` | `./work` | Intermediate `.wav`, `.ass`, `.sendcmd`, `.webm`, and signal cache directory |
 | `--output-dir` | `./output` | Destination folder for final MP4s, `.meta.json` sidecars, and Publish Kits |
@@ -232,14 +247,14 @@ uv run python clip.py run work/seg_815.mp4 --overlay hyperframes --top 1 --outpu
 
 `dropzone-clipper-mcp` exposes the full pipeline to AI agents over **stdio** (local desktop/CLI clients) and **Streamable HTTP / SSE** (remote/hosted clients).
 
-### Exposed Tools (11), Resources (4) & Prompts (3)
+### Exposed Tools (12), Resources (4) & Prompts (3)
 
 | Tool | Access | Description |
 | --- | --- | --- |
 | `get_version()` | Read | Returns installed `quik-clip-mcp` version, install mode (`repo`/`package`), and data/cache roots |
 | `check_health()` | Read | Verifies GPU/HW encoders (NVENC, VideoToolbox, AMF, QSV, VAAPI), PyTorch, FFmpeg, `yt-dlp`, `faster-whisper`, model cache, and binary readiness |
 | `get_config()` | Read | Returns the active 9-section config dict with `server.api_keys` redacted |
-| `list_styles()` | Read | Lists all 5 vertical layout modes, 5 caption presets, and 6 DMCA-safe background audio presets |
+| `list_styles()` | Read | Lists all 4 core vertical layout modes (+ experimental `dynamic`), 5 caption presets, and 6 DMCA-safe background audio presets |
 | `list_recordings(directory?, limit?, since_hours?)` | Read | Scans local OBS/recording folder newest-first (local `stdio` only; disabled for remote HTTP callers) |
 | `detect_highlights(source, overrides?)` | Read | Previews ranked `[start, end]` highlight candidates with Virality Score (0–100) breakdown (`energy`, `hook`, `chat`, `voice_bookmark`) without rendering |
 | `submit_clip_job(source, ..., export_kits?, fresh?)` | Write | Enqueues an async multi-clip render job in the SQLite WAL queue with progress & cancellation |
@@ -247,10 +262,11 @@ uv run python clip.py run work/seg_815.mp4 --overlay hyperframes --top 1 --outpu
 | `cancel_job(job_id)` | Write | Safely terminates active FFmpeg/`yt-dlp` subprocesses and keeps already-rendered clips |
 | `list_jobs(user_id?, limit?)` | Read | Lists recent jobs (scoped to caller on remote HTTP) |
 | `render_segment(source, start, end, ..., export_kits?)` | Write | Synchronously renders one exact `[start, end]` clip with optional Publish Kit |
+| `inspect_audio(source, start?, duration?, transcribe?, low_conf_threshold?)` | Read | Decodes stream specs, EBU R128 LUFS/true-peak loudness, Silero VAD speech map, and low-confidence ASR words (local `stdio` only) |
 
 - **Resources**: `quikclip://guide`, `quikclip://config` (plus `dropzone://guide` and `dropzone://config` aliases).
 - **Prompts**: `clip_gaming_vod`, `clip_chat_spikes`, `batch_clip_folder`.
-- **HTTP Routes**: `GET /health` and `GET /downloads/{filename}` (`.mp4`, `.json`, `.jpg`, `.zip` only, Bearer-protected when API keys are configured).
+- **HTTP Routes**: `GET /health` and `GET /downloads/{filename}` (`.mp4`, `.json`, `.jpg`, `.zip`, `.srt`, `.edl`, `.fcpxml`, `.post.txt` only, Bearer-protected when API keys are configured).
 
 ### Zero-Clone Install (`uvx` / PyPI)
 
@@ -336,7 +352,7 @@ Connect remote MCP clients to `https://clip.example.com/mcp` with header `Author
 
 ## Static Website (`web/`)
 
-Live interactive 5-style studio showcase: **[https://quik-clip-rho.vercel.app/](https://quik-clip-rho.vercel.app/)** (deployed on Vercel; HQ 1080x1920@60fps showcase clips stream from the [`showcase-clips`](https://github.com/Kyr-69/QuiK-Clip/releases/tag/showcase-clips) GitHub Release so `git clone` stays lightweight).
+Live interactive 4-style studio showcase: **[https://quik-clip-rho.vercel.app/](https://quik-clip-rho.vercel.app/)** (deployed on Vercel; HQ 1080x1920@60fps showcase clips stream from the [`showcase-clips`](https://github.com/Kyr-69/QuiK-Clip/releases/tag/showcase-clips) GitHub Release so `git clone` stays lightweight).
 
 The React 19 + Vite + Tailwind CSS v4 + TypeScript source lives in [`web/`](web/):
 

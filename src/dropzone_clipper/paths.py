@@ -17,7 +17,7 @@ from pathlib import Path
 
 PACKAGE_DIST_NAME = "quik-clip-mcp"
 LEGACY_DIST_NAME = "dropzone-clipper"
-FALLBACK_VERSION = "3.0.0"
+FALLBACK_VERSION = "3.2.0"
 
 
 def get_version() -> str:

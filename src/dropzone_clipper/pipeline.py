@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import gc
 import hashlib
 import json
+import re
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from . import reframe as _reframe
+from .clip_polish import (
+    plan_speech_keep_segments,
+    proofread_low_confidence_words,
+    remap_words_for_keep_segments,
+    trim_source_segment,
+    write_srt_captions,
+)
 from .config import Config, apply_overrides, resolve_bg_music_config
 from .hw import probe_hardware_summary
 from .paths import (
@@ -28,9 +39,7 @@ from .publish_kit import build_publish_kit
 from .resume import clear_pipeline_cache
 from .reframe import (
     build_blur_stack_filter,
-    build_dual_cam_filter,
-    build_split_stack_filter,
-    detect_dual_cam_regions,
+    build_punch_zoom_keyframes,
     detect_facecam_regions,
     plan_track_sendcmd,
 )
@@ -44,23 +53,30 @@ from .render import (
     write_clip_metadata,
 )
 from .selector import (
+    apply_virality_highlights,
     derive_hook_text,
     llm_configured,
+    rank_and_highlight_candidates,
     score_windows,
     select_chat_spike_windows,
+    select_heatmap_peak_windows,
     select_highlights_with_llm,
 )
 from .signals import (
+    VideoMeta,
     WordTiming,
+    compute_audio_bins,
     compute_chat_bins,
     download_video_section,
     find_chat_file,
+    harvest_asr_glossary,
     has_audio_stream,
     ingest_audio_and_chat,
     load_chat_messages,
     load_or_extract_signals,
     load_yt_heatmap,
     merge_subwords,
+    probe_url_metadata,
     probe_video,
     transcribe_audio,
 )
@@ -80,12 +96,58 @@ def is_url(source: str) -> bool:
     return "://" in source
 
 
+def _should_use_heatmap_fast_path(meta_info: dict[str, Any]) -> bool:
+    """Use zero-OOM YouTube heatmap fast-path for long VODs (>1h w/o live chat, or >2h with heatmap)."""
+    if not meta_info:
+        return False
+    dur = float(meta_info.get("duration") or 0.0)
+    heatmap = meta_info.get("heatmap") or []
+    if not heatmap or dur <= 3600.0:
+        return False
+    has_live_chat = bool(meta_info.get("has_live_chat", False))
+    return (dur > 7200.0) or (not has_live_chat)
+
+
+def _safe_stem(raw: str, fallback: str = "vod") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip()).strip("_")
+    return cleaned[:64] if cleaned else fallback
+
+
+VALID_MODES: frozenset[str] = frozenset(
+    {"greenscreen", "pip", "track", "split", "blur", "dual", "dynamic"}
+)
+
+
 def _normalize_mode(mode: str | None) -> str | None:
     """Normalize layout mode aliases (e.g. 'pip' -> 'greenscreen')."""
     if mode is None:
         return None
     clean = mode.strip().lower()
     return "greenscreen" if clean == "pip" else clean
+
+
+def _parse_box_arg(
+    raw: str | tuple[int, int, int, int] | None,
+    name: str,
+) -> tuple[tuple[int, int, int, int] | None, str | None]:
+    """Parse an optional x,y,w,h box string or 4-int tuple."""
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, (tuple, list)):
+        try:
+            parts = [int(x) for x in raw]
+        except (TypeError, ValueError):
+            return None, f"{name} must be 4 integers: x,y,w,h"
+    elif isinstance(raw, str):
+        try:
+            parts = [int(x.strip()) for x in raw.split(",")]
+        except (TypeError, ValueError):
+            return None, f"{name} must be 4 integers: x,y,w,h"
+    else:
+        return None, f"{name} must be 4 integers: x,y,w,h"
+    if len(parts) != 4 or parts[0] < 0 or parts[1] < 0 or parts[2] <= 0 or parts[3] <= 0:
+        return None, f"{name} must be 4 valid integers: x,y,w,h (x>=0, y>=0, w>0, h>0)"
+    return (parts[0], parts[1], parts[2], parts[3]), None
 
 
 def validate_source(source: str, require_absolute_local: bool = False) -> tuple[bool, str]:
@@ -197,6 +259,42 @@ def _parse_section_start_sec(section: str) -> float:
     return 0.0
 
 
+def _serialize_candidates(candidates: list[Any], highlight_top_k: int) -> list[dict[str, Any]]:
+    raw = [
+        {
+            "start": c.start,
+            "end": c.end,
+            "peak": c.peak,
+            "score": c.score,
+            "score_breakdown": c.score_breakdown,
+            **({"hook": c.hook} if c.hook else {}),
+            **({"reason": c.reason} if c.reason else {}),
+        }
+        for c in candidates
+    ]
+    return apply_virality_highlights(raw, highlight_top_k=highlight_top_k)
+
+
+def _sync_clip_meta_highlights(item: dict[str, Any]) -> None:
+    meta_raw = item.get("meta")
+    if not isinstance(meta_raw, str) or not meta_raw:
+        return
+    meta_p = Path(meta_raw)
+    if not meta_p.is_file():
+        return
+    try:
+        meta_payload = json.loads(meta_p.read_text(encoding="utf-8"))
+        if not isinstance(meta_payload, dict):
+            return
+        meta_payload["virality"] = item.get("virality", 0.0)
+        meta_payload["virality_rank"] = item.get("virality_rank", 0)
+        meta_payload["highlighted"] = bool(item.get("highlighted", False))
+        meta_payload["badge"] = str(item.get("badge", ""))
+        meta_p.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
 def _select_candidates(
     *,
     duration: float,
@@ -211,6 +309,7 @@ def _select_candidates(
     detection: Any,
 ) -> list[Any]:
     """Hybrid selector: use LLM story arcs when configured and backfill remaining slots from score_windows + voice bookmarks."""
+    unlimited = int(top_k) <= 0
     merged_words = merge_subwords(words) if words else []
     llm_cands: list[Any] | None = None
     if llm_configured() and merged_words:
@@ -237,8 +336,8 @@ def _select_candidates(
             top_k=top_k,
             detection=detection,
         )
-    selected = list(llm_cands[:top_k])
-    if len(selected) < top_k:
+    selected = list(llm_cands) if unlimited else list(llm_cands[:top_k])
+    if unlimited or len(selected) < top_k:
         min_gap = float(getattr(detection, "min_gap_sec", 45.0))
         fallback_cands = score_windows(
             duration=duration,
@@ -253,7 +352,7 @@ def _select_candidates(
             detection=detection,
         )
         for cand in fallback_cands:
-            if len(selected) >= top_k:
+            if not unlimited and len(selected) >= top_k:
                 break
             if any(
                 not (cand.end + min_gap <= ex.start or ex.end + min_gap <= cand.start)
@@ -269,6 +368,7 @@ _SCRATCH_PATTERNS: tuple[str, ...] = (
     "*.wav",
     "*_cutout.mkv",
     "*_active.mp4",
+    "*.trimmed.mp4",
     "*.ass",
     "*.sendcmd",
     "*_hf_overlay.webm",
@@ -384,7 +484,7 @@ def detect_highlights(
 
     wdir = (work_dir or config.resolve_path(config.paths.work_dir)).resolve()
     wdir.mkdir(parents=True, exist_ok=True)
-    eff_max_clips = max(1, int(max_clips)) if max_clips is not None else config.detection.max_clips
+    eff_max_clips = max(0, int(max_clips)) if max_clips is not None else max(0, int(config.detection.max_clips))
     eff_chat_bin = config.detection.chat_bin_sec if chat_bin is None else chat_bin
     eff_pre_roll = config.detection.chat_pre_roll_sec if pre_roll is None else pre_roll
     eff_asr = config.asr if whisper_model is None else replace(config.asr, model=whisper_model)
@@ -399,6 +499,33 @@ def detect_highlights(
             return {"error": "chat_only cannot be combined with trim_idle"}
 
         url_mode = is_url(source)
+        if url_mode and not chat_only:
+            probe_meta = probe_url_metadata(source, lag_shift_sec=config.detection.heatmap_lag_shift_sec)
+            if _should_use_heatmap_fast_path(probe_meta):
+                fast_dur = float(probe_meta["duration"])
+                log_err(
+                    f"[pipeline] long VOD ({fast_dur / 3600.0:.2f}h) + YouTube heatmap detected — "
+                    "using zero-OOM heatmap fast-path"
+                )
+                candidates = select_heatmap_peak_windows(
+                    probe_meta["heatmap"],
+                    duration=fast_dur,
+                    top_k=eff_max_clips,
+                    clip_len=target_len,
+                    min_gap_sec=config.detection.min_gap_sec,
+                    min_virality_score=config.detection.min_virality_score,
+                )
+                ranked_cands = _serialize_candidates(candidates, config.detection.highlight_top_k)
+                return {
+                    "ok": True,
+                    "source": source,
+                    "duration": fast_dur,
+                    "is_url": True,
+                    "unlimited": eff_max_clips <= 0,
+                    "highlight_top_k": config.detection.highlight_top_k,
+                    "candidates": ranked_cands,
+                    "highlighted_clips": [c for c in ranked_cands if c.get("highlighted")],
+                }
         if url_mode:
             ingested = ingest_audio_and_chat(source, wdir / "ingest")
             analysis_src = Path(ingested["audio_path"])
@@ -433,6 +560,7 @@ def detect_highlights(
             if trim_idle or info_json is None
             else load_yt_heatmap(Path(info_json), lag_shift_sec=config.detection.heatmap_lag_shift_sec)
         )
+        chat_messages: list[dict[str, Any]] | None = None
         chat_bins: list[dict[str, float]] = []
         meta_probe = None
         if resolved_chat is not None and Path(resolved_chat).exists():
@@ -452,11 +580,13 @@ def detect_highlights(
                 pre_roll=eff_pre_roll,
                 top_k=eff_max_clips,
                 bin_sec=eff_chat_bin,
+                min_virality_score=config.detection.min_virality_score,
             )
             scenes: list[float] = []
             audio_bins: list[dict[str, float]] = []
             words: list[WordTiming] = []
         else:
+            eff_info_json = Path(info_json) if info_json is not None and Path(info_json).exists() else None
             meta, scenes, audio_bins, words = load_or_extract_signals(
                 source=analysis_src,
                 work_dir=wdir,
@@ -464,6 +594,10 @@ def detect_highlights(
                 no_asr=no_asr,
                 asr_config=eff_asr,
                 detection_config=config.detection,
+                extra_hotwords=eff_asr.hotwords,
+                ocr_vocab=eff_asr.ocr_vocab,
+                info_json=eff_info_json,
+                chat_messages=chat_messages,
             )
             candidates = _select_candidates(
                 duration=meta.duration,
@@ -478,29 +612,99 @@ def detect_highlights(
                 detection=config.detection,
             )
 
+        ranked_cands = _serialize_candidates(candidates, config.detection.highlight_top_k)
         return {
             "ok": True,
             "source": source,
             "duration": meta.duration,
             "is_url": url_mode,
-            "candidates": [
-                {
-                    "start": c.start,
-                    "end": c.end,
-                    "peak": c.peak,
-                    "score": c.score,
-                    "score_breakdown": c.score_breakdown,
-                    **({"hook": c.hook} if c.hook else {}),
-                    **({"reason": c.reason} if c.reason else {}),
-                }
-                for c in candidates
-            ],
+            "unlimited": eff_max_clips <= 0,
+            "highlight_top_k": config.detection.highlight_top_k,
+            "candidates": ranked_cands,
+            "highlighted_clips": [c for c in ranked_cands if c.get("highlighted")],
         }
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)}
     finally:
         if config.queue.cleanup_temp:
             _cleanup_paths(temp_files)
+
+
+def _remap_timestamps_for_keep_segments(
+    timestamps: Sequence[float],
+    clip_start: float,
+    keep_segments: Sequence[tuple[float, float]],
+) -> list[float]:
+    valid_segs = sorted((float(s), float(e)) for s, e in keep_segments if float(e) > float(s))
+    if not valid_segs:
+        return []
+    seg_offsets: list[tuple[float, float, float]] = []
+    out_cursor = 0.0
+    for ks, ke in valid_segs:
+        seg_offsets.append((ks, ke, out_cursor))
+        out_cursor += ke - ks
+    remapped: list[float] = []
+    for ts in timestamps:
+        rel = float(ts) - float(clip_start)
+        for ks, ke, out_off in seg_offsets:
+            if ks <= rel <= ke:
+                remapped.append(round(out_off + (rel - ks), 3))
+                break
+    return remapped
+
+
+def _remap_audio_bins_for_keep_segments(
+    audio_bins: Sequence[dict[str, float]],
+    clip_start: float,
+    keep_segments: Sequence[tuple[float, float]],
+) -> list[dict[str, float]]:
+    valid_segs = sorted((float(s), float(e)) for s, e in keep_segments if float(e) > float(s))
+    if not valid_segs:
+        return []
+    seg_offsets: list[tuple[float, float, float]] = []
+    out_cursor = 0.0
+    for ks, ke in valid_segs:
+        seg_offsets.append((ks, ke, out_cursor))
+        out_cursor += ke - ks
+    remapped: list[dict[str, float]] = []
+    for b in audio_bins:
+        if "t" not in b:
+            continue
+        rel = float(b["t"]) - float(clip_start)
+        for ks, ke, out_off in seg_offsets:
+            if ks <= rel <= ke:
+                remapped.append({**b, "t": round(out_off + (rel - ks), 3)})
+                break
+    return remapped
+
+
+def _extract_impact_times(keyframes: Sequence[tuple[float, float]]) -> list[float]:
+    """Extract peak timestamps from (t, zoom) keyframes where zoom > 1.01."""
+    impacts: list[float] = []
+    best_t: float | None = None
+    best_z = 1.01
+    prev_t: float | None = None
+    for t_val, z_val in keyframes:
+        t_f = float(t_val)
+        z_f = float(z_val)
+        if z_f > 1.01:
+            if best_t is not None and prev_t is not None and (t_f - prev_t) > 1.0:
+                impacts.append(round(best_t, 3))
+                best_t = t_f
+                best_z = z_f
+            elif best_t is None or z_f > best_z + 1e-6:
+                best_t = t_f
+                best_z = z_f
+            prev_t = t_f
+        else:
+            if best_t is not None:
+                impacts.append(round(best_t, 3))
+                best_t = None
+                best_z = 1.01
+            prev_t = None
+    if best_t is not None:
+        impacts.append(round(best_t, 3))
+    return impacts
 
 
 def _render_one_clip(
@@ -514,6 +718,7 @@ def _render_one_clip(
     hook: str = "",
     bg_music: bool | None = None,
     cam_box_tuple: tuple[int, int, int, int] | None = None,
+    logo_box_tuple: tuple[int, int, int, int] | None = None,
     words: list[WordTiming] | None = None,
     scenes: list[float] | None = None,
     audio_bins: list[dict[str, float]] | None = None,
@@ -532,6 +737,12 @@ def _render_one_clip(
     on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     score_breakdown: dict[str, float] | None = None,
+    virality: float | None = None,
+    virality_rank: int | None = None,
+    highlighted: bool = False,
+    badge: str = "",
+    layout_cuts: str | None = None,
+    yolo_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
     meta = probe_video(video_path)
     dur = max(0.5, round(clip_end - clip_start, 3))
@@ -554,8 +765,42 @@ def _render_one_clip(
     )
     temp_paths: list[Path | None] = []
     ass_path: Path | None = None
+    srt_path: Path | None = None
     result_item: dict[str, Any] | None = None
+    silence_trimmed_sec: float | None = None
+    lock_ctx = yolo_lock if yolo_lock is not None else contextlib.nullcontext()
     try:
+        if config.render.trim_silence:
+            keep_segs = plan_speech_keep_segments(
+                video_path,
+                clip_start,
+                dur,
+                words=clip_words,
+                min_silence_sec=config.render.min_silence_sec,
+            )
+            kept_dur = sum(max(0.0, e - s) for s, e in keep_segs)
+            if keep_segs and (len(keep_segs) > 1 or (dur - kept_dur) >= 0.3):
+                orig_dur = dur
+                trimmed_path = work_dir / f"{out_mp4.stem}.trimmed.mp4"
+                temp_paths.append(trimmed_path)
+                trimmed_path, new_dur = trim_source_segment(
+                    video_path,
+                    clip_start,
+                    keep_segs,
+                    trimmed_path,
+                    fps=fps,
+                )
+                clip_words = remap_words_for_keep_segments(clip_words, clip_start, keep_segs)
+                if clip_scenes:
+                    clip_scenes = _remap_timestamps_for_keep_segments(clip_scenes, clip_start, keep_segs)
+                if audio_bins:
+                    audio_bins = _remap_audio_bins_for_keep_segments(audio_bins, clip_start, keep_segs)
+                video_path = trimmed_path
+                clip_start = 0.0
+                clip_end = max(0.5, float(new_dur))
+                dur = clip_end
+                silence_trimmed_sec = round(orig_dur - new_dur, 3)
+
         overlay_webm: Path | None = None
         if eff_overlay == "hyperframes":
             hf_bin, hf_dir = resolve_hyperframes_bin(config.root_dir)
@@ -573,65 +818,58 @@ def _render_one_clip(
 
         pip_assets: dict[str, Any] | None = None
         effective_mode = eff_mode
+        split_variant: str | None = None
         active_cam_box: tuple[int, int, int, int] | None = None
         all_cams: list[tuple[int, int, int, int]] = []
+        dynamic_segments: list[dict[str, Any]] | None = None
+        dynamic_cam_box: tuple[int, int, int, int] | None = None
 
-        if eff_mode in ("track", "greenscreen", "split"):
-            detected_primary, all_cams = detect_facecam_regions(
-                video_path=video_path,
-                start=clip_start,
-                duration=dur,
-                src_w=meta.width,
-                src_h=meta.height,
-                model_path=m_path,
-                model=yolo_det,
-            )
+        if eff_mode in ("track", "greenscreen", "split", "dynamic"):
+            with lock_ctx:
+                detected_primary, all_cams = detect_facecam_regions(
+                    video_path=video_path,
+                    start=clip_start,
+                    duration=dur,
+                    src_w=meta.width,
+                    src_h=meta.height,
+                    model_path=m_path,
+                    model=yolo_det,
+                )
             active_cam_box = cam_box_tuple or detected_primary
-            if active_cam_box is None and effective_mode in ("greenscreen", "split"):
+            if active_cam_box is None and effective_mode in ("greenscreen", "dynamic"):
                 log_err(f"[info] {out_mp4.stem}: no stationary facecam detected; falling back to track mode")
                 effective_mode = "track"
             if cam_box_tuple and cam_box_tuple not in all_cams:
                 all_cams = [cam_box_tuple, *all_cams]
 
-        ass_hook = "" if overlay_webm is not None else clip_hook
-        if config.captions.enabled:
-            ass_path = write_ass_captions(
-                words=clip_words,
-                clip_start=clip_start,
-                clip_end=clip_end,
-                ass_path=work_dir / f"{out_mp4.stem}.ass",
-                hook_text=ass_hook,
-                captions_config=config.captions,
-                render_config=config.render,
-                mode=effective_mode,
-            )
-            temp_paths.append(ass_path)
-
-        if effective_mode == "greenscreen" and active_cam_box is not None:
+        if effective_mode in ("greenscreen", "dynamic") and active_cam_box is not None:
             sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"
             temp_paths.append(sendcmd_path)
-            layout_filter = plan_track_sendcmd(
-                video_path=video_path,
-                start=clip_start,
-                duration=dur,
-                src_w=meta.width,
-                src_h=meta.height,
-                scenes=clip_scenes,
-                model_path=m_path,
-                sendcmd_path=sendcmd_path,
-                sample_fps=config.reframe.track_sample_fps,
-                output_fps=fps,
-                exclude_boxes=all_cams,
-                primary_cam_box=active_cam_box,
-                out_w=config.render.width,
-                out_h=config.render.height,
-                shift_thresh=config.reframe.shift_thresh,
-                min_hold_sec=config.reframe.min_hold_sec,
-                model=yolo_det,
-                audio_bins=audio_bins,
-                punch_zoom=config.reframe.punch_zoom,
-                punch_zoom_factor=config.reframe.punch_zoom_factor,
-            )
+            with lock_ctx:
+                layout_filter = plan_track_sendcmd(
+                    video_path=video_path,
+                    start=clip_start,
+                    duration=dur,
+                    src_w=meta.width,
+                    src_h=meta.height,
+                    scenes=clip_scenes,
+                    model_path=m_path,
+                    sendcmd_path=sendcmd_path,
+                    sample_fps=config.reframe.track_sample_fps,
+                    output_fps=fps,
+                    exclude_boxes=all_cams,
+                    primary_cam_box=active_cam_box,
+                    out_w=config.render.width,
+                    out_h=config.render.height,
+                    shift_thresh=config.reframe.shift_thresh,
+                    min_hold_sec=config.reframe.min_hold_sec,
+                    model=yolo_det,
+                    audio_bins=audio_bins,
+                    punch_zoom=config.reframe.punch_zoom,
+                    punch_zoom_factor=config.reframe.punch_zoom_factor,
+                    logo_box=logo_box_tuple,
+                    logo_protect=config.reframe.logo_protect,
+                )
             pip_assets = _reframe.render_pip_overlay_assets(
                 active_cam_box,
                 work_dir,
@@ -643,81 +881,100 @@ def _render_one_clip(
                     asset_path = pip_assets.get(asset_key)
                     if isinstance(asset_path, (str, Path)):
                         temp_paths.append(Path(asset_path))
+            if effective_mode == "dynamic":
+                planned = _reframe.plan_dynamic_layout_segments(
+                    video_path,
+                    clip_start,
+                    dur,
+                    cam_box=active_cam_box,
+                    audio_bins=audio_bins,
+                    words=clip_words,
+                    manual_cuts=layout_cuts,
+                )
+                dynamic_segments = [
+                    seg.to_dict() if hasattr(seg, "to_dict") else dict(seg)
+                    for seg in planned
+                ]
+                dynamic_cam_box = active_cam_box
         elif effective_mode == "track":
             sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"
             temp_paths.append(sendcmd_path)
-            layout_filter = plan_track_sendcmd(
-                video_path=video_path,
-                start=clip_start,
-                duration=dur,
-                src_w=meta.width,
-                src_h=meta.height,
-                scenes=clip_scenes,
-                model_path=m_path,
-                sendcmd_path=sendcmd_path,
-                sample_fps=config.reframe.track_sample_fps,
-                output_fps=fps,
-                exclude_boxes=all_cams,
-                out_w=config.render.width,
-                out_h=config.render.height,
-                shift_thresh=config.reframe.shift_thresh,
-                min_hold_sec=config.reframe.min_hold_sec,
-                model=yolo_det,
-                audio_bins=audio_bins,
-                punch_zoom=config.reframe.punch_zoom,
-                punch_zoom_factor=config.reframe.punch_zoom_factor,
-            )
-        elif effective_mode == "split" and active_cam_box is not None:
-            sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"
-            temp_paths.append(sendcmd_path)
-            split_cam_h = round(config.render.height * 0.35) & ~1
-            split_game_h = config.render.height - split_cam_h
-            crop_w_override = min(
-                meta.width & ~1,
-                round(meta.height * (config.render.width / float(split_game_h))) & ~1,
-            )
-            game_track = plan_track_sendcmd(
-                video_path=video_path,
-                start=clip_start,
-                duration=dur,
-                src_w=meta.width,
-                src_h=meta.height,
-                scenes=clip_scenes,
-                model_path=m_path,
-                sendcmd_path=sendcmd_path,
-                sample_fps=config.reframe.track_sample_fps,
-                output_fps=fps,
-                exclude_boxes=all_cams,
-                crop_w_override=crop_w_override,
-                out_w=config.render.width,
-                out_h=split_game_h,
-                shift_thresh=config.reframe.shift_thresh,
-                min_hold_sec=config.reframe.min_hold_sec,
-                model=yolo_det,
-                audio_bins=audio_bins,
-                punch_zoom=config.reframe.punch_zoom,
-                punch_zoom_factor=config.reframe.punch_zoom_factor,
-            )
-            layout_filter = build_split_stack_filter(
-                active_cam_box,
-                game_track_filter=game_track,
-                width=config.render.width,
-                height=config.render.height,
-            )
-        elif effective_mode == "dual":
-            top_box, bot_box = detect_dual_cam_regions(
-                video_path=video_path,
-                start=clip_start,
-                duration=dur,
-                src_w=meta.width,
-                src_h=meta.height,
-            )
-            layout_filter = build_dual_cam_filter(
-                top_box,
-                bot_box,
-                width=config.render.width,
-                height=config.render.height,
-            )
+            with lock_ctx:
+                layout_filter = plan_track_sendcmd(
+                    video_path=video_path,
+                    start=clip_start,
+                    duration=dur,
+                    src_w=meta.width,
+                    src_h=meta.height,
+                    scenes=clip_scenes,
+                    model_path=m_path,
+                    sendcmd_path=sendcmd_path,
+                    sample_fps=config.reframe.track_sample_fps,
+                    output_fps=fps,
+                    exclude_boxes=all_cams,
+                    out_w=config.render.width,
+                    out_h=config.render.height,
+                    shift_thresh=config.reframe.shift_thresh,
+                    min_hold_sec=config.reframe.min_hold_sec,
+                    model=yolo_det,
+                    audio_bins=audio_bins,
+                    punch_zoom=config.reframe.punch_zoom,
+                    punch_zoom_factor=config.reframe.punch_zoom_factor,
+                    logo_box=logo_box_tuple,
+                    logo_protect=config.reframe.logo_protect,
+                )
+        elif effective_mode in ("split", "dual"):
+            prefer_dual = effective_mode == "dual"
+            game_track: str | None = None
+            if not prefer_dual and active_cam_box is not None:
+                split_cam_h = round(config.render.height * 0.35) & ~1
+                split_game_h = config.render.height - split_cam_h
+                crop_w_override = min(
+                    meta.width & ~1,
+                    round(meta.height * (config.render.width / float(split_game_h))) & ~1,
+                )
+                sendcmd_path = work_dir / f"{out_mp4.stem}.sendcmd"
+                temp_paths.append(sendcmd_path)
+                with lock_ctx:
+                    game_track = plan_track_sendcmd(
+                        video_path=video_path,
+                        start=clip_start,
+                        duration=dur,
+                        src_w=meta.width,
+                        src_h=meta.height,
+                        scenes=clip_scenes,
+                        model_path=m_path,
+                        sendcmd_path=sendcmd_path,
+                        sample_fps=config.reframe.track_sample_fps,
+                        output_fps=fps,
+                        exclude_boxes=all_cams,
+                        crop_w_override=crop_w_override,
+                        out_w=config.render.width,
+                        out_h=split_game_h,
+                        shift_thresh=config.reframe.shift_thresh,
+                        min_hold_sec=config.reframe.min_hold_sec,
+                        model=yolo_det,
+                        audio_bins=audio_bins,
+                        punch_zoom=config.reframe.punch_zoom,
+                        punch_zoom_factor=config.reframe.punch_zoom_factor,
+                        logo_box=logo_box_tuple,
+                        logo_protect=config.reframe.logo_protect,
+                    )
+            with lock_ctx:
+                layout_filter, resolved_mode, used_cam_box = _reframe.build_smart_split_filter(
+                    video_path,
+                    clip_start,
+                    dur,
+                    cam_box=None if prefer_dual else active_cam_box,
+                    game_track_filter=game_track,
+                    width=config.render.width,
+                    height=config.render.height,
+                    det_model=yolo_det,
+                    prefer_dual=prefer_dual,
+                )
+            effective_mode = "split"
+            split_variant = resolved_mode
+            active_cam_box = used_cam_box
         else:
             layout_filter = build_blur_stack_filter(
                 width=config.render.width,
@@ -725,6 +982,26 @@ def _render_one_clip(
                 blur_radius=config.reframe.blur_radius,
                 blur_brightness=config.reframe.blur_brightness,
             )
+
+        if config.captions.enabled and config.captions.llm_proofread and clip_words:
+            clip_words = proofread_low_confidence_words(
+                clip_words,
+                hotwords=config.asr.hotwords,
+            )
+
+        ass_hook = "" if overlay_webm is not None else clip_hook
+        if config.captions.enabled:
+            ass_path = write_ass_captions(
+                words=clip_words,
+                clip_start=clip_start,
+                clip_end=clip_end,
+                ass_path=work_dir / f"{out_mp4.stem}.ass",
+                hook_text=ass_hook,
+                captions_config=config.captions,
+                render_config=config.render,
+                mode=(split_variant if split_variant is not None else effective_mode),
+            )
+            temp_paths.append(ass_path)
 
         use_bg = config.bg_music.enabled if bg_music is None else bool(bg_music)
         resolved_bg = resolve_bg_music_config(config.bg_music)
@@ -748,6 +1025,29 @@ def _render_one_clip(
                 music_credit = lookup_music_credit(bg_track, track_dir)
 
         eff_cutout_xy = resolve_safe_zone_cutout_xy(config.captions.safe_zone, config.reframe.cutout_xy)
+        dynamic_kwargs: dict[str, Any] = (
+            {"dynamic_segments": dynamic_segments, "dynamic_cam_box": dynamic_cam_box}
+            if dynamic_segments is not None
+            else {}
+        )
+        sfx_kwargs: dict[str, Any] = {}
+        if config.render.sfx_enabled:
+            impact_times: list[float] = []
+            if config.reframe.punch_zoom and audio_bins:
+                pz_kfs = build_punch_zoom_keyframes(
+                    duration=dur,
+                    audio_bins=audio_bins,
+                    clip_start=clip_start,
+                    peak_zoom=config.reframe.punch_zoom_factor,
+                    output_fps=fps,
+                )
+                impact_times = _extract_impact_times(pz_kfs)
+            sfx_kwargs = {
+                "sfx_enabled": True,
+                "sfx_preset": config.render.sfx_preset,
+                "sfx_hook_time": (0.08 if clip_hook.strip() else None),
+                "sfx_impact_times": impact_times,
+            }
         render_clip_nvenc(
             video_path=video_path,
             start=clip_start,
@@ -767,7 +1067,18 @@ def _render_one_clip(
             on_process_start=on_process_start,
             on_process_end=on_process_end,
             cancel_check=cancel_check,
+            **dynamic_kwargs,
+            **sfx_kwargs,
         )
+        if config.captions.enabled and config.captions.export_srt:
+            srt_path = write_srt_captions(
+                clip_words,
+                clip_start,
+                clip_end,
+                out_mp4.with_suffix(".srt"),
+                max_words=config.captions.max_words,
+                max_gap_sec=config.captions.max_gap_sec,
+            )
         meta_path = write_clip_metadata(
             output_path=out_mp4,
             start=clip_start,
@@ -778,13 +1089,36 @@ def _render_one_clip(
             bg_track=str(bg_track) if bg_track is not None else None,
             music_credit=music_credit,
         )
+        eff_virality: float | None = (
+            round(float(virality), 1)
+            if virality is not None
+            else (
+                round(float(score_breakdown["virality"]), 1)
+                if isinstance(score_breakdown, dict) and score_breakdown.get("virality") is not None
+                else None
+            )
+        )
         if meta_path.is_file():
             try:
                 meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
                 meta_payload["mode"] = effective_mode
+                if split_variant is not None:
+                    meta_payload["split_variant"] = split_variant
                 meta_payload["cam_box"] = list(active_cam_box) if active_cam_box else None
                 if score_breakdown:
                     meta_payload["score_breakdown"] = score_breakdown
+                if eff_virality is not None:
+                    meta_payload["virality"] = eff_virality
+                if virality_rank is not None:
+                    meta_payload["virality_rank"] = int(virality_rank)
+                meta_payload["highlighted"] = bool(highlighted)
+                meta_payload["badge"] = str(badge)
+                if dynamic_segments is not None:
+                    meta_payload["layout_segments"] = dynamic_segments
+                if srt_path is not None and srt_path.is_file():
+                    meta_payload["srt"] = str(srt_path)
+                if silence_trimmed_sec is not None:
+                    meta_payload["silence_trimmed_sec"] = silence_trimmed_sec
                 meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
             except (OSError, json.JSONDecodeError):
                 pass
@@ -803,11 +1137,25 @@ def _render_one_clip(
             "cam_box": list(active_cam_box) if active_cam_box else None,
             "bg_track": str(bg_track) if bg_track is not None else None,
             "music_credit": music_credit,
+            "highlighted": bool(highlighted),
+            "badge": str(badge),
         }
+        if eff_virality is not None:
+            result_item["virality"] = eff_virality
+        if virality_rank is not None:
+            result_item["virality_rank"] = int(virality_rank)
         if score_breakdown:
             result_item["score_breakdown"] = score_breakdown
+        if split_variant is not None:
+            result_item["split_variant"] = split_variant
+        if dynamic_segments is not None:
+            result_item["layout_segments"] = dynamic_segments
         if ass_path is not None and ass_path.is_file():
             result_item["ass"] = str(ass_path)
+        if srt_path is not None and srt_path.is_file():
+            result_item["srt"] = str(srt_path)
+        if silence_trimmed_sec is not None:
+            result_item["silence_trimmed_sec"] = silence_trimmed_sec
         if export_kits:
             kit = build_publish_kit(result_item, default_hashtags=config.render.default_hashtags, fps=fps)
             result_item.update(kit)
@@ -834,6 +1182,9 @@ def render_segment(
     overrides: dict[str, Any] | None = None,
     no_asr: bool = False,
     export_kits: bool = False,
+    logo_box: str | tuple[int, int, int, int] | None = None,
+    layout_cuts: str | None = None,
+    cam_box: str | tuple[int, int, int, int] | None = None,
 ) -> dict[str, Any]:
     """Render a single [start, end] segment from a local video or URL."""
     ok, err = validate_source(source, require_absolute_local=require_absolute_local)
@@ -841,6 +1192,13 @@ def render_segment(
         return {"error": err}
     if end <= start:
         return {"error": f"Invalid segment range: end ({end}) must be greater than start ({start})"}
+
+    cam_box_tuple, cam_err = _parse_box_arg(cam_box, "cam_box")
+    if cam_err is not None:
+        return {"error": cam_err}
+    logo_box_tuple, logo_err = _parse_box_arg(logo_box, "logo_box")
+    if logo_err is not None:
+        return {"error": logo_err}
 
     cfg = apply_overrides(config, overrides)
     wdir = (work_dir or cfg.resolve_path(cfg.paths.work_dir)).resolve()
@@ -863,12 +1221,16 @@ def render_segment(
             video_path = downloaded_seg
             rel_start = 0.0
             rel_end = end - start
+            seg_info_json: Path | None = None
         else:
             video_path = Path(source)
             rel_start = start
             rel_end = end
+            cand_info = video_path.with_suffix(".info.json")
+            seg_info_json = cand_info if cand_info.exists() else None
 
         seg_words: list[WordTiming] = []
+        seg_audio_bins: list[dict[str, float]] | None = None
         if cfg.asr.enabled and not no_asr and has_audio_stream(video_path):
             seg_dur = max(0.5, rel_end - rel_start)
             seg_wav = wdir / f"{video_path.stem}_{int(start)}_{int(end)}_{salt}_seg.wav"
@@ -882,7 +1244,21 @@ def render_segment(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            raw_words = transcribe_audio(seg_wav, asr_config=cfg.asr)
+            if _normalize_mode(mode) == "dynamic":
+                seg_audio_bins = [
+                    {**b, "t": round(float(b["t"]) + rel_start, 3)}
+                    for b in compute_audio_bins(seg_wav)
+                    if "t" in b
+                ]
+            glossary = harvest_asr_glossary(
+                video_path,
+                info_json=seg_info_json,
+                extra_hotwords=cfg.asr.hotwords,
+                ocr_vocab=cfg.asr.ocr_vocab,
+                start=rel_start,
+                duration=seg_dur,
+            )
+            raw_words = transcribe_audio(seg_wav, asr_config=cfg.asr, hotwords=glossary)
             seg_words = [
                 WordTiming(
                     start=round(w.start + rel_start, 3),
@@ -904,8 +1280,12 @@ def render_segment(
             mode=_normalize_mode(mode),
             hook=hook,
             bg_music=bg_music,
+            cam_box_tuple=cam_box_tuple,
+            logo_box_tuple=logo_box_tuple,
             words=seg_words,
+            audio_bins=seg_audio_bins,
             export_kits=export_kits,
+            layout_cuts=layout_cuts,
         )
         res["start"] = start
         res["end"] = end
@@ -924,6 +1304,7 @@ def run_pipeline(
     max_clips: int | None = None,
     section: str = "",
     cam_box: str = "",
+    logo_box: str | tuple[int, int, int, int] | None = None,
     clip_len: float | None = None,
     fps: int | None = None,
     whisper_model: str | None = None,
@@ -946,6 +1327,7 @@ def run_pipeline(
     on_process_start: Callable[[subprocess.Popen[str]], None] | None = None,
     on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
     on_clip_done: Callable[[dict[str, Any]], None] | None = None,
+    layout_cuts: str | None = None,
 ) -> dict[str, Any]:
     """Run the full highlight detection and vertical clip rendering pipeline."""
     def _report(stage: str, pct: float, eta: float | None = None) -> None:
@@ -966,7 +1348,8 @@ def run_pipeline(
 
     cfg = config
     if max_clips is not None:
-        cfg = apply_overrides(cfg, {"detection": {"max_clips": int(max_clips)}})
+        cfg = apply_overrides(cfg, {"detection": {"max_clips": max(0, int(max_clips))}})
+    eff_max_clips = max(0, int(cfg.detection.max_clips))
 
     eff_mode = _normalize_mode(mode if mode is not None else cfg.reframe.default_mode) or "greenscreen"
     eff_overlay = overlay if overlay is not None else cfg.reframe.overlay
@@ -980,15 +1363,12 @@ def run_pipeline(
     wdir.mkdir(parents=True, exist_ok=True)
     odir.mkdir(parents=True, exist_ok=True)
 
-    cam_box_tuple: tuple[int, int, int, int] | None = None
-    if cam_box:
-        try:
-            parts = [int(x.strip()) for x in cam_box.split(",")]
-        except (TypeError, ValueError):
-            return {"error": "cam_box must be 4 integers: x,y,w,h"}
-        if len(parts) != 4 or parts[0] < 0 or parts[1] < 0 or parts[2] <= 0 or parts[3] <= 0:
-            return {"error": "cam_box must be 4 valid integers: x,y,w,h (x>=0, y>=0, w>0, h>0)"}
-        cam_box_tuple = (parts[0], parts[1], parts[2], parts[3])
+    cam_box_tuple, cam_err = _parse_box_arg(cam_box, "cam_box")
+    if cam_err is not None:
+        return {"error": cam_err}
+    logo_box_tuple, logo_err = _parse_box_arg(logo_box, "logo_box")
+    if logo_err is not None:
+        return {"error": logo_err}
 
     target_len = clip_len if clip_len is not None else min(
         cfg.detection.max_duration_sec,
@@ -1003,13 +1383,42 @@ def run_pipeline(
     yolo_seg = None
 
     try:
+        heatmap_fast_path = False
+        fast_meta_info: dict[str, Any] = {}
+        analysis_src: Path | None = None
         if url_mode and not section:
-            ingested = ingest_audio_and_chat(source, wdir / "ingest")
-            analysis_src = Path(ingested["audio_path"])
-            info_json = ingested.get("info_json")
-            resolved_chat = Path(chat_path) if chat_path else ingested.get("chat_path")
-            temp_root_files.append(analysis_src)
-            src_stem = analysis_src.stem
+            if not chat_only:
+                probe_meta = probe_url_metadata(source, lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
+                if _should_use_heatmap_fast_path(probe_meta):
+                    heatmap_fast_path = True
+                    fast_meta_info = probe_meta
+                    fast_dur = float(probe_meta["duration"])
+                    log_err(
+                        f"[pipeline] long VOD ({fast_dur / 3600.0:.2f}h) + YouTube heatmap detected — "
+                        "using zero-OOM heatmap fast-path"
+                    )
+                    src_stem = _safe_stem(str(probe_meta.get("id") or probe_meta.get("title") or "vod"))
+                    fast_info_dir = wdir / "ingest"
+                    fast_info_dir.mkdir(parents=True, exist_ok=True)
+                    info_json = fast_info_dir / f"{src_stem}.info.json"
+                    info_json.write_text(
+                        json.dumps({
+                            "id": probe_meta.get("id", ""),
+                            "title": probe_meta.get("title", ""),
+                            "uploader": probe_meta.get("uploader", ""),
+                            "tags": probe_meta.get("tags", []),
+                        }),
+                        encoding="utf-8",
+                    )
+                    temp_root_files.append(info_json)
+                    resolved_chat = None
+            if not heatmap_fast_path:
+                ingested = ingest_audio_and_chat(source, wdir / "ingest")
+                analysis_src = Path(ingested["audio_path"])
+                info_json = ingested.get("info_json")
+                resolved_chat = Path(chat_path) if chat_path else ingested.get("chat_path")
+                temp_root_files.append(analysis_src)
+                src_stem = analysis_src.stem
         elif url_mode and section:
             from . import cmd_ingest
 
@@ -1046,9 +1455,13 @@ def run_pipeline(
             src_stem = analysis_src.stem
 
         heatmap = (
-            []
-            if trim_idle or info_json is None
-            else load_yt_heatmap(Path(info_json), lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
+            list(fast_meta_info.get("heatmap") or [])
+            if heatmap_fast_path
+            else (
+                []
+                if trim_idle or info_json is None
+                else load_yt_heatmap(Path(info_json), lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
+            )
         )
         if section_offset > 0.0 and heatmap:
             heatmap = [
@@ -1056,9 +1469,10 @@ def run_pipeline(
                 for h in heatmap
                 if float(h["t"]) >= section_offset
             ]
+        chat_messages: list[dict[str, Any]] | None = None
         chat_bins: list[dict[str, float]] = []
         meta_probe = None
-        if resolved_chat is not None and Path(resolved_chat).exists():
+        if resolved_chat is not None and Path(resolved_chat).exists() and analysis_src is not None:
             chat_messages = load_chat_messages(Path(resolved_chat))
             if section_offset > 0.0 and chat_messages:
                 chat_messages = [
@@ -1070,7 +1484,24 @@ def run_pipeline(
             chat_bins = compute_chat_bins(chat_messages, duration=meta_probe.duration, bin_sec=eff_chat_bin)
             log_err(f"[info] loaded {len(chat_messages)} chat messages from {Path(resolved_chat).name}")
 
-        if chat_only:
+        eff_info_json = Path(info_json) if info_json is not None and Path(info_json).exists() else None
+        if heatmap_fast_path:
+            _report("selecting", 0.35)
+            _check_cancel()
+            fast_dur = float(fast_meta_info["duration"])
+            meta = VideoMeta(width=0, height=0, fps=0.0, duration=fast_dur)
+            candidates = select_heatmap_peak_windows(
+                heatmap,
+                duration=fast_dur,
+                top_k=eff_max_clips,
+                clip_len=target_len,
+                min_gap_sec=cfg.detection.min_gap_sec,
+                min_virality_score=cfg.detection.min_virality_score,
+            )
+            scenes = []
+            audio_bins = []
+            words = []
+        elif chat_only:
             if not chat_bins or meta_probe is None:
                 return {"error": "chat_only requires a chat JSON file"}
             meta = meta_probe
@@ -1079,8 +1510,9 @@ def run_pipeline(
                 duration=meta.duration,
                 clip_len=target_len,
                 pre_roll=eff_pre_roll,
-                top_k=cfg.detection.max_clips,
+                top_k=eff_max_clips,
                 bin_sec=eff_chat_bin,
+                min_virality_score=cfg.detection.min_virality_score,
             )
             scenes: list[float] = []
             audio_bins: list[dict[str, float]] = []
@@ -1098,6 +1530,10 @@ def run_pipeline(
                 asr_config=eff_asr,
                 detection_config=cfg.detection,
                 force=fresh,
+                extra_hotwords=eff_asr.hotwords,
+                ocr_vocab=eff_asr.ocr_vocab,
+                info_json=eff_info_json,
+                chat_messages=chat_messages,
             )
             _report("selecting", 0.40)
             _check_cancel()
@@ -1110,13 +1546,18 @@ def run_pipeline(
                 chat_bins=chat_bins,
                 chat_bin_sec=eff_chat_bin,
                 clip_len=target_len,
-                top_k=cfg.detection.max_clips,
+                top_k=eff_max_clips,
                 detection=cfg.detection,
             )
 
+        candidates = rank_and_highlight_candidates(
+            candidates,
+            highlight_top_k=cfg.detection.highlight_top_k,
+        )
+
         model_path = cfg.resolve_model(cfg.reframe.det_model)
         seg_model_path = cfg.resolve_model(cfg.reframe.seg_model)
-        if eff_mode in ("track", "greenscreen", "split") and candidates:
+        if eff_mode in ("track", "greenscreen", "split", "dynamic") and candidates:
             from ultralytics import YOLO
 
             yolo_det = YOLO(str(model_path))
@@ -1126,18 +1567,16 @@ def run_pipeline(
         errors: list[dict[str, Any]] = []
         render_t0 = time.monotonic()
         total_cands = max(1, len(candidates))
+        eff_workers = max(1, min(4, int(cfg.render.render_workers)))
 
-        for idx, cand in enumerate(candidates, start=1):
+        def _process_candidate(
+            idx: int,
+            cand: Any,
+            *,
+            yolo_lock: threading.Lock | None = None,
+        ) -> tuple[str, Any]:
             if cancel_check is not None and cancel_check():
-                return {
-                    "ok": False,
-                    "status": "cancelled",
-                    "clips": manifest,
-                    "skipped": skipped,
-                    "errors": errors,
-                    "error": "Cancelled by user",
-                }
-            _report("rendering", round(0.45 + 0.50 * ((idx - 1) / total_cands), 3))
+                return ("cancelled", None)
             dur = round(cand.end - cand.start, 3)
             seg_file: Path | None = None
             seg_wav: Path | None = None
@@ -1186,7 +1625,9 @@ def run_pipeline(
                     clip_audio_bins = audio_bins
                     clip_peak = cand.peak
 
-                if chat_only and cfg.asr.enabled and not no_asr and has_audio_stream(render_src):
+                if (chat_only or heatmap_fast_path) and has_audio_stream(render_src) and (
+                    (cfg.asr.enabled and not no_asr) or heatmap_fast_path
+                ):
                     seg_wav = wdir / f"{src_stem}_clip{idx}.wav"
                     subprocess.run(
                         [
@@ -1198,18 +1639,37 @@ def run_pipeline(
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
-                    raw_seg_words = transcribe_audio(seg_wav, asr_config=eff_asr)
-                    clip_words = [
-                        WordTiming(
-                            start=round(w.start + r_start, 3),
-                            end=round(w.end + r_start, 3),
-                            word=w.word,
-                            prob=w.prob,
+                    if heatmap_fast_path and not clip_audio_bins:
+                        clip_audio_bins = compute_audio_bins(seg_wav)
+                    if cfg.asr.enabled and not no_asr:
+                        glossary = harvest_asr_glossary(
+                            render_src,
+                            info_json=eff_info_json,
+                            chat_messages=chat_messages,
+                            extra_hotwords=eff_asr.hotwords,
+                            ocr_vocab=eff_asr.ocr_vocab,
+                            start=r_start,
+                            duration=dur,
                         )
-                        for w in raw_seg_words
-                    ]
+                        raw_seg_words = transcribe_audio(seg_wav, asr_config=eff_asr, hotwords=glossary)
+                        clip_words = [
+                            WordTiming(
+                                start=round(w.start + r_start, 3),
+                                end=round(w.end + r_start, 3),
+                                word=w.word,
+                                prob=w.prob,
+                            )
+                            for w in raw_seg_words
+                        ]
 
                 out_mp4 = odir / f"{src_stem}_clip{idx}_{int(dur)}s.mp4"
+                cand_vir = float((cand.score_breakdown or {}).get("virality", 0.0))
+                cand_badge = (
+                    f"TOP {cfg.detection.highlight_top_k}"
+                    if cand.highlighted and cfg.detection.highlight_top_k > 0
+                    else ""
+                )
+                lock_kwargs: dict[str, Any] = {"yolo_lock": yolo_lock} if yolo_lock is not None else {}
                 item = _render_one_clip(
                     video_path=render_src,
                     clip_start=r_start,
@@ -1220,12 +1680,17 @@ def run_pipeline(
                     mode=eff_mode,
                     hook=hook or cand.hook,
                     cam_box_tuple=cam_box_tuple,
+                    logo_box_tuple=logo_box_tuple,
                     words=clip_words,
                     scenes=clip_scenes,
                     audio_bins=clip_audio_bins,
                     score=cand.score,
                     peak=clip_peak,
                     score_breakdown=cand.score_breakdown,
+                    virality=cand_vir,
+                    virality_rank=cand.virality_rank or idx,
+                    highlighted=cand.highlighted,
+                    badge=cand_badge,
                     overlay=eff_overlay,
                     handle=eff_handle,
                     yolo_det=yolo_det,
@@ -1238,27 +1703,27 @@ def run_pipeline(
                     on_process_start=on_process_start,
                     on_process_end=on_process_end,
                     cancel_check=cancel_check,
+                    layout_cuts=layout_cuts,
+                    **lock_kwargs,
                 )
                 item["start"] = cand.start
                 item["end"] = cand.end
-                manifest.append(item)
-                if on_clip_done is not None:
-                    on_clip_done(item)
-                elapsed = time.monotonic() - render_t0
-                avg_per_clip = elapsed / idx
-                rem_eta = round(avg_per_clip * max(0, len(candidates) - idx), 1)
-                _report("rendering", round(0.45 + 0.50 * (idx / total_cands), 3), rem_eta)
-                log_err(f"[ok] {out_mp4} ({cand.start:.2f}s -> {cand.end:.2f}s, score={cand.score})")
+                return ("ok", (item, out_mp4, cand_vir, cand_badge))
             except PipelineCancelledError:
-                return {
-                    "ok": False,
-                    "status": "cancelled",
-                    "clips": manifest,
-                    "skipped": skipped,
-                    "errors": errors,
-                    "error": "Cancelled by user",
-                }
+                return ("cancelled", None)
             except Exception as clip_exc:  # noqa: BLE001
+                if cancel_check is not None and cancel_check():
+                    return ("cancelled", None)
+                return (
+                    "error",
+                    {"clip_index": idx, "start": cand.start, "end": cand.end, "error": str(clip_exc)},
+                )
+            finally:
+                if cfg.queue.cleanup_temp:
+                    _cleanup_paths([seg_file, seg_wav])
+
+        if eff_workers <= 1 or len(candidates) <= 1:
+            for idx, cand in enumerate(candidates, start=1):
                 if cancel_check is not None and cancel_check():
                     return {
                         "ok": False,
@@ -1268,11 +1733,107 @@ def run_pipeline(
                         "errors": errors,
                         "error": "Cancelled by user",
                     }
-                errors.append({"clip_index": idx, "start": cand.start, "end": cand.end, "error": str(clip_exc)})
-                log_err(f"[error] clip {idx} failed: {clip_exc}")
-            finally:
-                if cfg.queue.cleanup_temp:
-                    _cleanup_paths([seg_file, seg_wav])
+                _report("rendering", round(0.45 + 0.50 * ((idx - 1) / total_cands), 3))
+                status_tag, payload = _process_candidate(idx, cand)
+                if status_tag == "cancelled":
+                    return {
+                        "ok": False,
+                        "status": "cancelled",
+                        "clips": manifest,
+                        "skipped": skipped,
+                        "errors": errors,
+                        "error": "Cancelled by user",
+                    }
+                if status_tag == "ok":
+                    item, out_mp4, cand_vir, cand_badge = payload
+                    manifest.append(item)
+                    if on_clip_done is not None:
+                        on_clip_done(item)
+                    elapsed = time.monotonic() - render_t0
+                    avg_per_clip = elapsed / idx
+                    rem_eta = round(avg_per_clip * max(0, len(candidates) - idx), 1)
+                    _report("rendering", round(0.45 + 0.50 * (idx / total_cands), 3), rem_eta)
+                    badge_log = f"[★ {cand_badge}] " if cand_badge else ""
+                    log_err(
+                        f"[ok] {badge_log}{out_mp4} ({cand.start:.2f}s -> {cand.end:.2f}s, "
+                        f"virality={cand_vir:.1f} (#{cand.virality_rank or idx}), score={cand.score})"
+                    )
+                else:
+                    errors.append(payload)
+                    log_err(f"[error] clip {idx} failed: {payload['error']}")
+        else:
+            _report("rendering", 0.45)
+            yolo_lock = threading.Lock()
+            state_lock = threading.Lock()
+            results_by_idx: dict[int, tuple[str, Any]] = {}
+            completed_count = 0
+            cancelled_flag = False
+
+            def _run_worker(idx: int, cand: Any) -> tuple[int, str, Any]:
+                nonlocal completed_count
+                status_tag, payload = _process_candidate(idx, cand, yolo_lock=yolo_lock)
+                if status_tag == "ok":
+                    item, out_mp4, cand_vir, cand_badge = payload
+                    with state_lock:
+                        completed_count += 1
+                        done_n = completed_count
+                        if on_clip_done is not None:
+                            on_clip_done(item)
+                        elapsed = time.monotonic() - render_t0
+                        avg_per_clip = elapsed / done_n
+                        rem_eta = round(avg_per_clip * max(0, len(candidates) - done_n), 1)
+                        _report("rendering", round(0.45 + 0.50 * (done_n / total_cands), 3), rem_eta)
+                        badge_log = f"[★ {cand_badge}] " if cand_badge else ""
+                        log_err(
+                            f"[ok] {badge_log}{out_mp4} ({cand.start:.2f}s -> {cand.end:.2f}s, "
+                            f"virality={cand_vir:.1f} (#{cand.virality_rank or idx}), score={cand.score})"
+                        )
+                elif status_tag == "error":
+                    with state_lock:
+                        completed_count += 1
+                        log_err(f"[error] clip {idx} failed: {payload['error']}")
+                return (idx, status_tag, payload)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                future_map = {
+                    pool.submit(_run_worker, idx, cand): idx
+                    for idx, cand in enumerate(candidates, start=1)
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    if fut.cancelled():
+                        continue
+                    idx, status_tag, payload = fut.result()
+                    results_by_idx[idx] = (status_tag, payload)
+                    if status_tag == "cancelled" or (cancel_check is not None and cancel_check()):
+                        cancelled_flag = True
+                        for pending_f in future_map:
+                            if not pending_f.done():
+                                pending_f.cancel()
+
+            for idx in range(1, len(candidates) + 1):
+                entry = results_by_idx.get(idx)
+                if entry is None:
+                    continue
+                status_tag, payload = entry
+                if status_tag == "ok":
+                    manifest.append(payload[0])
+                elif status_tag == "error":
+                    errors.append(payload)
+
+            if cancelled_flag:
+                return {
+                    "ok": False,
+                    "status": "cancelled",
+                    "clips": manifest,
+                    "skipped": skipped,
+                    "errors": errors,
+                    "error": "Cancelled by user",
+                }
+
+        manifest = apply_virality_highlights(manifest, highlight_top_k=cfg.detection.highlight_top_k)
+        for item in manifest:
+            _sync_clip_meta_highlights(item)
+        highlighted_clips = [c for c in manifest if c.get("highlighted")]
 
         manifest_path = wdir / f"{src_stem}_manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1280,7 +1841,10 @@ def run_pipeline(
         if errors and not manifest:
             return {
                 "error": f"All {len(errors)} clip render(s) failed: {errors[0]['error']}",
+                "unlimited": eff_max_clips <= 0,
+                "highlight_top_k": cfg.detection.highlight_top_k,
                 "clips": manifest,
+                "highlighted_clips": highlighted_clips,
                 "manifest_path": str(manifest_path),
                 "skipped": skipped,
                 "errors": errors,
@@ -1291,7 +1855,10 @@ def run_pipeline(
         return {
             "ok": True,
             "status": status_val,
+            "unlimited": eff_max_clips <= 0,
+            "highlight_top_k": cfg.detection.highlight_top_k,
             "clips": manifest,
+            "highlighted_clips": highlighted_clips,
             "manifest_path": str(manifest_path),
             "skipped": skipped,
             "errors": errors,

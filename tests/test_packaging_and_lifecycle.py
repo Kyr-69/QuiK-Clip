@@ -265,7 +265,9 @@ def test_mcp_new_tools_and_cli_json_outputs(tmp_path: Path, capsys) -> None:
 
         styles = _call_tool_sync(server, "list_styles", {})
         assert styles["ok"] is True
-        assert {m["id"] for m in styles["modes"]} == {"greenscreen", "track", "split", "blur", "dual"}
+        assert {m["id"] for m in styles["modes"]} == {"greenscreen", "track", "split", "blur"}
+        split_mode = next(m for m in styles["modes"] if m["id"] == "split")
+        assert "dual" in split_mode["aliases"]
         assert len(styles["bg_presets"]) == 6
 
         recs = _call_tool_sync(server, "list_recordings", {"directory": str(inp), "limit": 10})

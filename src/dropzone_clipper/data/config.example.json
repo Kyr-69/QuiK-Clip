@@ -1,6 +1,8 @@
 {
   "detection": {
-    "max_clips": 8,
+    "max_clips": 0,
+    "min_virality_score": 45.0,
+    "highlight_top_k": 5,
     "min_duration_sec": 18.0,
     "max_duration_sec": 55.0,
     "clip_len_sec": 30.0,
@@ -92,7 +94,9 @@
     "uppercase": true,
     "hook_duration_sec": 3.5,
     "safe_zone": "universal",
-    "kinetic_bounce": true
+    "kinetic_bounce": true,
+    "export_srt": true,
+    "llm_proofread": false
   },
   "reframe": {
     "default_mode": "greenscreen",
@@ -231,7 +235,12 @@
       "#shorts",
       "#gaming",
       "#clips"
-    ]
+    ],
+    "render_workers": 1,
+    "trim_silence": false,
+    "min_silence_sec": 0.7,
+    "sfx_enabled": false,
+    "sfx_preset": "subtle"
   },
   "queue": {
     "db_path": "./work/dropzone_jobs.db",

@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -64,6 +64,79 @@ class ClipCandidate:
     hook: str = ""
     reason: str = ""
     score_breakdown: dict[str, float] = field(default_factory=dict)
+    virality_rank: int = 0
+    highlighted: bool = False
+
+
+def _candidate_virality(cand: ClipCandidate) -> float:
+    sb = cand.score_breakdown or {}
+    val = _to_finite_float(sb.get("virality"))
+    if val is not None:
+        return round(max(0.0, min(100.0, val)), 1)
+    return 0.0
+
+
+def _item_virality(item: dict[str, Any]) -> float:
+    sb = item.get("score_breakdown")
+    if isinstance(sb, dict) and sb.get("virality") is not None:
+        val = _to_finite_float(sb.get("virality"))
+        if val is not None:
+            return round(max(0.0, min(100.0, val)), 1)
+    val = _to_finite_float(item.get("virality"))
+    if val is not None:
+        return round(max(0.0, min(100.0, val)), 1)
+    return 0.0
+
+
+def rank_and_highlight_candidates(
+    candidates: list[ClipCandidate],
+    highlight_top_k: int = 5,
+) -> list[ClipCandidate]:
+    """Sort candidates by (virality, score) descending and mark top K as highlighted."""
+    if not candidates:
+        return []
+    top_k = max(0, int(highlight_top_k))
+    ordered = sorted(
+        candidates,
+        key=lambda c: (-_candidate_virality(c), -float(c.score), float(c.start)),
+    )
+    return [
+        replace(
+            c,
+            virality_rank=rank,
+            highlighted=(top_k > 0 and rank <= top_k),
+        )
+        for rank, c in enumerate(ordered, start=1)
+    ]
+
+
+def apply_virality_highlights(
+    items: list[dict[str, Any]],
+    highlight_top_k: int = 5,
+) -> list[dict[str, Any]]:
+    """Rank clip/candidate dicts by (virality, score) descending and attach rank/highlight badges."""
+    if not items:
+        return []
+    top_k = max(0, int(highlight_top_k))
+    ordered = sorted(
+        items,
+        key=lambda it: (
+            -_item_virality(it),
+            -(_to_finite_float(it.get("score")) or 0.0),
+            _to_finite_float(it.get("start")) or 0.0,
+        ),
+    )
+    ranked: list[dict[str, Any]] = []
+    for rank, raw in enumerate(ordered, start=1):
+        vir = _item_virality(raw)
+        is_hi = top_k > 0 and rank <= top_k
+        out = dict(raw)
+        out["virality"] = vir
+        out["virality_rank"] = rank
+        out["highlighted"] = is_hi
+        out["badge"] = f"TOP {top_k}" if is_hi else ""
+        ranked.append(out)
+    return ranked
 
 
 def llm_configured() -> bool:
@@ -496,23 +569,39 @@ def _compute_score_breakdown(
     words: list[WordTiming] | None,
     hook_keywords: tuple[str, ...] = DetectionConfig.hook_keywords,
     voice_bookmark: bool = False,
+    heatmap: list[dict[str, float]] | None = None,
+    _audio_z: list[tuple[float, float]] | None = None,
+    _chat_z: list[tuple[float, float]] | None = None,
 ) -> dict[str, float]:
     """Compute transparent 0-100 virality score breakdown for a clip window."""
     # 1. Audio energy (0-100)
     energy = 0.0
     if audio_bins:
-        audio_z = _compute_audio_z_bins(audio_bins)
-        in_win_az = [z for t, z in audio_z if start - 0.5 <= t <= end + 0.5]
+        audio_z = _audio_z if _audio_z is not None else _compute_audio_z_bins(audio_bins)
+        in_win_az: list[float] = []
+        in_win_vr: list[float] = []
+        for b, (t, z) in zip(audio_bins, audio_z, strict=False):
+            if start - 0.5 <= t <= end + 0.5:
+                eff_z = z
+                if "voice_ratio" in b:
+                    vr = max(0.0, min(1.0, float(b["voice_ratio"])))
+                    in_win_vr.append(vr)
+                    if eff_z > 0.0:
+                        eff_z *= 0.55 + 0.45 * vr
+                in_win_az.append(eff_z)
         if in_win_az:
             peak_z = max(0.0, max(in_win_az))
             mean_pos_z = float(np.mean([max(0.0, z) for z in in_win_az]))
             raw_e = 0.65 * min(1.0, peak_z / 3.0) + 0.35 * min(1.0, mean_pos_z / 1.5)
+            if in_win_vr and raw_e > 0.0:
+                peak_vr = max(in_win_vr)
+                raw_e *= 0.80 + 0.20 * peak_vr
             energy = round(max(0.0, min(100.0, raw_e * 100.0)), 1)
 
     # 2. Chat spike / emote hype (0-100)
     chat = 0.0
     if chat_bins:
-        chat_z = _compute_chat_z_bins(chat_bins)
+        chat_z = _chat_z if _chat_z is not None else _compute_chat_z_bins(chat_bins)
         bin_span = (
             max(1.0, float(chat_bins[1].get("t", 10.0)) - float(chat_bins[0].get("t", 0.0)))
             if len(chat_bins) >= 2
@@ -557,24 +646,51 @@ def _compute_score_breakdown(
             raw_h = 0.45 * kw_score + 0.30 * early_score + 0.25 * pace_score
             hook = round(max(0.0, min(100.0, raw_h * 100.0)), 1)
 
+    # 4. Optional YouTube Most-Replayed heatmap score (0-100)
+    hm_score: float | None = None
+    if heatmap:
+        max_hm = max((float(h.get("value", 0.0)) for h in heatmap), default=0.0)
+        hm_denom = max_hm if max_hm > 1.0 else 1.0
+        peak_hm = 0.0
+        for h in heatmap:
+            val = float(h.get("value", 0.0))
+            if val <= 0.0:
+                continue
+            if "start" in h and "end" in h:
+                if float(h["end"]) >= start and float(h["start"]) <= end:
+                    peak_hm = max(peak_hm, val)
+            else:
+                t_hm = float(h.get("t", -1.0))
+                if start - 2.0 <= t_hm <= end + 2.0:
+                    peak_hm = max(peak_hm, val)
+        hm_score = round(max(0.0, min(100.0, (peak_hm / hm_denom) * 100.0)), 1) if hm_denom > 0.0 else 0.0
+
     vb_score = 100.0 if voice_bookmark else 0.0
     w_e = 0.35 if audio_bins else 0.0
     w_c = 0.35 if chat_bins else 0.0
     w_h = 0.30 if words else 0.0
-    total_w = w_e + w_c + w_h
-    base_virality = (w_e * energy + w_c * chat + w_h * hook) / total_w if total_w > 0.0 else 0.0
+    w_hm = 0.35 if hm_score is not None else 0.0
+    total_w = w_e + w_c + w_h + w_hm
+    base_virality = (
+        (w_e * energy + w_c * chat + w_h * hook + w_hm * (hm_score or 0.0)) / total_w
+        if total_w > 0.0
+        else 0.0
+    )
     if voice_bookmark:
         virality = round(max(90.0, min(100.0, 0.55 * vb_score + 0.45 * base_virality)), 1)
     else:
         virality = round(max(0.0, min(100.0, base_virality)), 1)
 
-    return {
+    breakdown: dict[str, float] = {
         "virality": virality,
         "energy": energy,
         "hook": hook,
         "chat": chat,
         "voice_bookmark": vb_score,
     }
+    if hm_score is not None:
+        breakdown["heatmap"] = hm_score
+    return breakdown
 
 
 def detect_voice_bookmarks(
@@ -827,7 +943,7 @@ def select_highlights_with_llm(
     words: list[WordTiming],
     duration: float,
     clip_len: float = 30.0,
-    max_clips: int = 8,
+    max_clips: int = 0,
     scenes: list[float] | None = None,
     audio_bins: list[dict[str, float]] | None = None,
     chat_bins: list[dict[str, float]] | None = None,
@@ -841,8 +957,11 @@ def select_highlights_with_llm(
     Returns None when unconfigured, transcript is too short, or on any HTTP/parse error
     so callers seamlessly fall back to heuristic score_windows().
     """
-    if not llm_configured() or len(words) < 15 or duration <= 0 or max_clips <= 0:
+    if not llm_configured() or len(words) < 15 or duration <= 0:
         return None
+
+    unlimited = int(max_clips) <= 0
+    llm_target = 20 if unlimited else int(max_clips)
 
     cfg = detection or DetectionConfig()
     min_dur = max(1.0, float(cfg.min_duration_sec))
@@ -865,7 +984,7 @@ def select_highlights_with_llm(
     user_content = transcript
     if candidate_context:
         ctx_lines = ["\nSignal-detected candidate windows (use as hints or refine boundaries):"]
-        for cand in candidate_context[: max(8, max_clips * 2)]:
+        for cand in candidate_context[: max(8, llm_target * 2)]:
             reason_tag = f", reason={cand.reason}" if cand.reason else ""
             ctx_lines.append(f"- [{cand.start:.1f}s..{cand.end:.1f}s] score={cand.score:.2f}{reason_tag}")
         user_content = f"{transcript}\n" + "\n".join(ctx_lines)
@@ -875,10 +994,15 @@ def select_highlights_with_llm(
     api_key = os.environ.get("QUIK_CLIP_LLM_API_KEY", "").strip()
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
 
+    count_directive = (
+        f"Pick ALL standout viral, funny, clutch, or standalone story-arc clips (up to {llm_target}) from the timestamped transcript. "
+        if unlimited
+        else f"Pick up to {max_clips} complete, funny, clutch, or standalone story-arc clips from the timestamped transcript. "
+    )
     system_prompt = (
         "You are an expert short-form stream/gaming video editor. "
-        f"Pick up to {max_clips} complete, funny, clutch, or standalone story-arc clips from the timestamped transcript. "
-        f"Target ~{target_len:.0f}s per clip within [{min_dur:.0f}s, {max_dur:.0f}s] (total duration {duration:.1f}s). "
+        + count_directive
+        + f"Target ~{target_len:.0f}s per clip within [{min_dur:.0f}s, {max_dur:.0f}s] (total duration {duration:.1f}s). "
         "Use [LOUD] and [CHAT SPIKE] annotations as high-energy cues, ensuring each clip has setup and payoff. "
         "Return ONLY a strict JSON array: "
         '[{"start": float, "end": float, "hook": "UPPERCASE 3-6 WORDS", "reason": "brief", "score": 0.0-10.0}]. '
@@ -888,7 +1012,7 @@ def select_highlights_with_llm(
         {
             "model": model,
             "temperature": 0.2,
-            "max_tokens": max(1200, max_clips * 250),
+            "max_tokens": max(1200, llm_target * 250),
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -992,12 +1116,12 @@ def select_highlights_with_llm(
             reason=reason_txt,
             score_breakdown=breakdown,
         ))
-        if len(chosen) >= max_clips:
+        if not unlimited and len(chosen) >= max_clips:
             break
 
-    if backfill_candidates and len(chosen) < max_clips:
+    if backfill_candidates and (unlimited or len(chosen) < max_clips):
         for fb in sorted(backfill_candidates, key=lambda c: (-c.score, c.start)):
-            if len(chosen) >= max_clips:
+            if not unlimited and len(chosen) >= max_clips:
                 break
             if any(not (fb.end + min_gap <= c.start or fb.start >= c.end + min_gap) for c in chosen):
                 continue
@@ -1013,16 +1137,28 @@ def select_chat_spike_windows(
     duration: float | None = None,
     clip_len: float = 30.0,
     pre_roll: float = 20.0,
-    top_k: int = 12,
+    top_k: int | None = None,
     bin_sec: float = 10.0,
     min_gap_sec: float = 30.0,
     chat_reaction_lag_sec: float = 3.0,
+    max_clips: int = 0,
+    chat_spike_z: float = 1.5,
+    min_virality_score: float = 45.0,
 ) -> list[ClipCandidate]:
-    """Pick non-overlapping clips from 10s chat-spike bins, starting pre_roll (20s) before each spike."""
-    if not chat_bins or top_k <= 0:
+    """Pick non-overlapping clips from chat-spike bins, starting pre_roll before each spike.
+
+    When max_clips/top_k <= 0 (unlimited), returns all non-overlapping spikes meeting
+    z >= chat_spike_z or virality >= min_virality_score.
+    """
+    if not chat_bins:
         return []
+    eff_limit = int(top_k) if top_k is not None else int(max_clips)
+    unlimited = eff_limit <= 0
     gap = max(0.0, float(min_gap_sec))
     lag = max(0.0, float(chat_reaction_lag_sec))
+    min_z = float(chat_spike_z)
+    min_vir = max(0.0, float(min_virality_score))
+    pre_chat_z = _compute_chat_z_bins(chat_bins)
     ranked = sorted(
         chat_bins,
         key=lambda b: (float(b.get("weighted", b.get("count", 0))), float(b.get("z", 0.0))),
@@ -1052,7 +1188,10 @@ def select_chat_spike_windows(
             chat_bins=chat_bins,
             words=None,
             voice_bookmark=False,
+            _chat_z=pre_chat_z,
         )
+        if unlimited and float(b.get("z", 0.0)) < min_z and float(breakdown.get("virality", 0.0)) < min_vir:
+            continue
         peak = min(c_end, max(c_start, spike_t + bin_sec * 0.5))
         chosen.append(ClipCandidate(
             start=c_start,
@@ -1061,8 +1200,98 @@ def select_chat_spike_windows(
             score=round(breakdown["virality"] / 10.0, 3),
             score_breakdown=breakdown,
         ))
-        if len(chosen) >= top_k:
+        if not unlimited and len(chosen) >= eff_limit:
             break
+    return sorted(chosen, key=lambda c: c.start)
+
+
+def select_heatmap_peak_windows(
+    heatmap: list[dict[str, Any]],
+    duration: float,
+    top_k: int = 0,
+    clip_len: float = 30.0,
+    min_gap_sec: float = 45.0,
+    min_virality_score: float = 45.0,
+) -> list[ClipCandidate]:
+    """Select non-overlapping clip windows centered around YouTube Most-Replayed heatmap peaks.
+
+    When top_k <= 0 (unlimited), returns all non-overlapping peaks whose normalized value * 100
+    meets min_virality_score (always keeping at least the top 1 peak when heatmap is non-empty).
+    """
+    if not heatmap or duration <= 0.0:
+        return []
+
+    unlimited = int(top_k) <= 0
+    min_vir = max(0.0, float(min_virality_score))
+    eff_dur = float(duration)
+    eff_len = min(eff_dur, max(5.0, float(clip_len)))
+    eff_gap = max(0.0, float(min_gap_sec))
+
+    parsed: list[tuple[float, float]] = []
+    for item in heatmap:
+        if not isinstance(item, dict):
+            continue
+        try:
+            val = float(item.get("value", 0.0))
+            if "t" in item:
+                t_val = float(item["t"])
+            elif "start" in item and "end" in item:
+                t_val = 0.5 * (float(item["start"]) + float(item["end"]))
+            else:
+                continue
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(val) and math.isfinite(t_val)):
+            continue
+        parsed.append((val, max(0.0, min(eff_dur, t_val))))
+
+    if not parsed:
+        return []
+
+    max_val = max(v for v, _ in parsed)
+    scale_denom = max_val if max_val > 1.0 else 1.0
+    parsed.sort(key=lambda pair: (-pair[0], pair[1]))
+
+    chosen: list[ClipCandidate] = []
+    for val, t_peak in parsed:
+        if not unlimited and len(chosen) >= top_k:
+            break
+        norm_val = max(0.0, min(1.0, val / scale_denom)) if scale_denom > 0.0 else 0.0
+        hm_pct = round(norm_val * 100.0, 1)
+        below_threshold = unlimited and hm_pct < min_vir
+        if below_threshold and chosen:
+            break
+        start = max(0.0, t_peak - 0.55 * eff_len)
+        end = min(eff_dur, t_peak + 0.45 * eff_len)
+        if (end - start) < eff_len and eff_dur >= eff_len:
+            if start <= 1e-6:
+                end = min(eff_dur, start + eff_len)
+            elif end >= eff_dur - 1e-6:
+                start = max(0.0, end - eff_len)
+        if end <= start:
+            continue
+        if any(not (end + eff_gap <= c.start or start >= c.end + eff_gap) for c in chosen):
+            continue
+
+        breakdown: dict[str, Any] = {
+            "virality": hm_pct,
+            "energy": 0.0,
+            "hook": 0.0,
+            "chat": 0.0,
+            "heatmap": hm_pct,
+            "voice_bookmark": False,
+        }
+        chosen.append(ClipCandidate(
+            start=round(start, 3),
+            end=round(end, 3),
+            peak=round(t_peak, 2),
+            score=round(hm_pct / 10.0, 3),
+            reason="youtube_heatmap",
+            score_breakdown=breakdown,
+        ))
+        if below_threshold:
+            break
+
     return sorted(chosen, key=lambda c: c.start)
 
 
@@ -1077,10 +1306,23 @@ def score_windows(
     clip_len: float = 30.0,
     top_k: int | None = None,
     detection: DetectionConfig | None = None,
+    max_clips: int | None = None,
 ) -> list[ClipCandidate]:
-    """Score timeline windows using configured weights, hook keywords, cooldowns, and padding."""
+    """Score timeline windows using configured weights, hook keywords, cooldowns, and padding.
+
+    When effective_top_k <= 0 (unlimited), selects all non-overlapping viral windows meeting
+    detection.min_virality_score (plus all voice bookmarks, and at least the top 1 peak if
+    duration > 0 and none hit the threshold).
+    """
     cfg = detection or DetectionConfig()
-    effective_top_k = top_k if top_k is not None else cfg.max_clips
+    if top_k is not None:
+        effective_top_k = int(top_k)
+    elif max_clips is not None:
+        effective_top_k = int(max_clips)
+    else:
+        effective_top_k = int(cfg.max_clips)
+    unlimited = effective_top_k <= 0
+    min_vir = max(0.0, float(getattr(cfg, "min_virality_score", 45.0)))
     min_dur = max(1.0, float(cfg.min_duration_sec))
     max_dur = max(min_dur, float(cfg.max_duration_sec))
     pre_pad = max(0.0, float(cfg.pre_padding_sec))
@@ -1090,7 +1332,7 @@ def score_windows(
     w_chat = float(cfg.weights.chat_velocity)
     w_hooks = float(cfg.weights.transcript_hooks)
 
-    if effective_top_k <= 0 or duration <= 0.0:
+    if duration <= 0.0:
         return []
 
     if duration <= min_dur:
@@ -1103,6 +1345,7 @@ def score_windows(
             words=merged_short,
             hook_keywords=cfg.hook_keywords,
             voice_bookmark=False,
+            heatmap=heatmap,
         )
         return [ClipCandidate(
             start=0.0,
@@ -1123,6 +1366,9 @@ def score_windows(
         for b in audio_bins:
             idx = min(n_sec - 1, max(0, int(b["t"])))
             z_db = max(0.0, (b["db"] - med_db) / scale_db)
+            if "voice_ratio" in b and z_db > 0.0:
+                vr = max(0.0, min(1.0, float(b["voice_ratio"])))
+                z_db *= 0.55 + 0.45 * vr
             z_cent = max(0.0, (b.get("centroid", 0.0) - med_cent) / scale_cent)
             scores[idx] += w_audio * z_db + float(cfg.centroid_weight) * min(3.0, z_cent)
 
@@ -1199,13 +1445,15 @@ def score_windows(
 
     ranked_starts = np.argsort(-win_scores)
     sorted_starts, sorted_ends = _build_boundary_anchors(merged_words, scenes)
+    pre_audio_z = _compute_audio_z_bins(audio_bins)
+    pre_chat_z = _compute_chat_z_bins(chat_bins)
     chosen: list[ClipCandidate] = []
 
     if getattr(cfg, "voice_bookmarks_enabled", True) and merged_words:
         trigger_phrases = getattr(cfg, "voice_bookmark_phrases", CLIP_TRIGGER_PHRASES)
         bm_pre_roll = float(getattr(cfg, "voice_bookmark_pre_roll_sec", 24.0))
         bm_post_roll = float(getattr(cfg, "voice_bookmark_post_roll_sec", 3.5))
-        bm_cap = max(1, effective_top_k // 2)
+        bm_cap: int | None = None if unlimited else max(1, effective_top_k // 2)
         bookmarks = detect_voice_bookmarks(
             words=merged_words,
             duration=duration,
@@ -1224,14 +1472,17 @@ def score_windows(
         )
         bookmarks_ranked = sorted(bookmarks, key=lambda c: (-c.score, c.start))
         for bm in bookmarks_ranked:
-            if len(chosen) >= bm_cap:
+            if bm_cap is not None and len(chosen) >= bm_cap:
                 break
             if any(not (bm.end + min_gap <= c.start or bm.start >= c.end + min_gap) for c in chosen):
                 continue
             chosen.append(bm)
 
+    best_fallback: ClipCandidate | None = None
     for s_idx in ranked_starts:
-        if len(chosen) >= effective_top_k:
+        if not unlimited and len(chosen) >= effective_top_k:
+            break
+        if unlimited and float(win_scores[s_idx]) <= 1e-6 and (chosen or best_fallback is not None):
             break
         w_slice = smoothed[s_idx : s_idx + win_sec]
         peak_offset = int(np.argmax(w_slice))
@@ -1288,15 +1539,33 @@ def score_windows(
             words=merged_words,
             hook_keywords=cfg.hook_keywords,
             voice_bookmark=False,
+            heatmap=heatmap,
+            _audio_z=pre_audio_z,
+            _chat_z=pre_chat_z,
         )
-        chosen.append(ClipCandidate(
+        cand = ClipCandidate(
             start=c_start,
             end=c_end,
             peak=round(peak, 2),
             score=round(float(win_scores[s_idx]), 3),
             score_breakdown=breakdown,
-        ))
-        if len(chosen) >= effective_top_k:
+        )
+        if unlimited:
+            if best_fallback is None or (
+                float(breakdown.get("virality", 0.0)),
+                cand.score,
+            ) > (
+                float(best_fallback.score_breakdown.get("virality", 0.0)),
+                best_fallback.score,
+            ):
+                best_fallback = cand
+            if float(breakdown.get("virality", 0.0)) < min_vir:
+                continue
+        chosen.append(cand)
+        if not unlimited and len(chosen) >= effective_top_k:
             break
+
+    if unlimited and not chosen and best_fallback is not None:
+        chosen.append(best_fallback)
 
     return sorted(chosen, key=lambda c: c.start)

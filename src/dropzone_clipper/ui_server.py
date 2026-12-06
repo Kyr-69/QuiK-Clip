@@ -16,14 +16,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .audio_decode import inspect_audio
 from .config import Config, apply_overrides
-from .pipeline import check_environment, is_url, log_err, run_pipeline, validate_source
+from .pipeline import check_environment, is_url, log_err, render_segment, run_pipeline, validate_source
 from .queue import JobQueue
 from .signals import probe_video
 
 VIDEO_EXTS: set[str] = {".mp4", ".mkv", ".mov", ".webm", ".ts", ".flv", ".m4v"}
 _MODE_ALIASES: dict[str, str] = {"pip": "greenscreen"}
-_VALID_MODES: set[str] = {"greenscreen", "track", "split", "blur", "dual"}
+_VALID_MODES: set[str] = {"greenscreen", "track", "split", "blur", "dual", "dynamic"}
 _MAX_BODY_BYTES = 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
 _HEALTH_CACHE_TTL_SEC = 30.0
@@ -53,32 +54,32 @@ LAYOUT_MODES: tuple[dict[str, str], ...] = (
     {
         "id": "greenscreen",
         "alias": "pip",
-        "label": "Facecam PiP",
-        "description": "YOLO-seg speaker cutout overlaid on tracked gameplay",
+        "label": "Gameplay + Facecam",
+        "description": "pip — Rounded dual-bezel facecam PiP over 60Hz tracked gameplay (default for gaming/reaction streams)",
     },
     {
         "id": "track",
         "alias": "track",
-        "label": "Auto-Follow",
-        "description": "YOLOv11 + ByteTrack virtual camera tracking",
+        "label": "IRL / Facecam Focus",
+        "description": "track — YOLOv11 + ByteTrack virtual camera for IRL VODs or when the person is the main entertainment",
     },
     {
         "id": "split",
         "alias": "split",
-        "label": "Split Stack",
-        "description": "Corner facecam stacked above tracked gameplay",
+        "label": "Middle Ground (Auto Dual Fallback)",
+        "description": "split — Auto-selects corner facecam top + gameplay bottom, or falls back cleanly to 50/50 dual-cam stack",
     },
     {
         "id": "blur",
         "alias": "blur",
-        "label": "Cinema Blur",
-        "description": "Full 16:9 frame centered over darkened blurred backdrop",
+        "label": "IRL Full 16:9",
+        "description": "blur — Full 16:9 frame centered sharp over darkened blurred backdrop (zero crop for wide/HUD moments)",
     },
     {
-        "id": "dual",
-        "alias": "dual",
-        "label": "Dual Cam",
-        "description": "Two-speaker 50/50 top and bottom vertical split",
+        "id": "dynamic",
+        "alias": "dynamic",
+        "label": "Experimental Mid-Clip Cut",
+        "description": "dynamic — Experimental: starts in PiP, cuts to fullscreen facecam on reaction/stunt spikes, cuts back to PiP",
     },
 )
 
@@ -92,6 +93,8 @@ CAPTION_PRESETS: tuple[dict[str, str], ...] = (
 _VALID_CAPTION_PRESETS: set[str] = {p["id"] for p in CAPTION_PRESETS}
 SAFE_ZONES: tuple[str, ...] = ("universal", "tiktok", "shorts", "reels", "none")
 _VALID_SAFE_ZONES: set[str] = set(SAFE_ZONES)
+SFX_PRESETS: tuple[str, ...] = ("subtle", "punchy", "none")
+_VALID_SFX_PRESETS: set[str] = set(SFX_PRESETS)
 
 _MIME_OVERRIDES: dict[str, str] = {
     ".mp4": "video/mp4",
@@ -128,8 +131,8 @@ def _normalize_mode(raw: str | None, default_mode: str) -> str | None:
     return mapped if mapped in _VALID_MODES else None
 
 
-def _parse_cam_box(raw: Any) -> tuple[str | None, str | None]:
-    """Validate cam_box as 'x,y,w,h' or [x, y, w, h]. Returns (normalized, error)."""
+def _parse_box_field(raw: Any, field_name: str = "cam_box") -> tuple[str | None, str | None]:
+    """Validate a box field as 'x,y,w,h' or [x, y, w, h]. Returns (normalized, error)."""
     if raw is None or raw == "":
         return "", None
     if isinstance(raw, (list, tuple)):
@@ -137,16 +140,95 @@ def _parse_cam_box(raw: Any) -> tuple[str | None, str | None]:
     elif isinstance(raw, str):
         parts_raw = [p.strip() for p in raw.split(",")]
     else:
-        return None, "cam_box must be 'x,y,w,h' or a 4-integer list"
+        return None, f"{field_name} must be 'x,y,w,h' or a 4-integer list"
     if len(parts_raw) != 4:
-        return None, "cam_box must contain exactly 4 integers: x,y,w,h"
+        return None, f"{field_name} must contain exactly 4 integers: x,y,w,h"
     try:
         x, y, w, h = (int(round(float(v))) for v in parts_raw)
     except (TypeError, ValueError):
-        return None, "cam_box values must be integers: x,y,w,h"
+        return None, f"{field_name} values must be integers: x,y,w,h"
     if x < 0 or y < 0 or w <= 0 or h <= 0:
-        return None, "cam_box requires x>=0, y>=0, w>0, h>0"
+        return None, f"{field_name} requires x>=0, y>=0, w>0, h>0"
     return f"{x},{y},{w},{h}", None
+
+
+def _parse_cam_box(raw: Any) -> tuple[str | None, str | None]:
+    """Validate cam_box as 'x,y,w,h' or [x, y, w, h]. Returns (normalized, error)."""
+    return _parse_box_field(raw, "cam_box")
+
+
+def _parse_bool_field(raw: Any, field_name: str) -> tuple[bool | None, str | None]:
+    """Parse an optional boolean field from JSON body. Returns (value, error)."""
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, bool):
+        return raw, None
+    if isinstance(raw, str) and raw.strip().lower() in ("true", "false", "1", "0"):
+        return raw.strip().lower() in ("true", "1"), None
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw), None
+    return None, f"{field_name} must be a boolean"
+
+
+def _parse_hotwords(raw: Any) -> tuple[list[str] | None, str | None]:
+    """Parse optional hotwords as comma-separated string or list of strings."""
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, str):
+        words = [w.strip() for w in raw.split(",") if w.strip()]
+        return words or None, None
+    if isinstance(raw, (list, tuple)):
+        words = [str(w).strip() for w in raw if str(w).strip()]
+        return words or None, None
+    return None, "hotwords must be a comma-separated string or list of strings"
+
+
+def _resolve_studio_source(raw_source: str, cfg: Config) -> str:
+    if is_url(raw_source):
+        return raw_source
+    src_p = Path(raw_source).expanduser()
+    if not src_p.is_absolute():
+        in_dir = cfg.resolve_path(cfg.paths.input_dir)
+        in_p = (in_dir / src_p).resolve()
+        src_p = in_p if in_p.is_file() else src_p.resolve()
+    else:
+        src_p = src_p.resolve()
+    return str(src_p)
+
+
+def _resolve_allowed_studio_path(raw_path: str, cfg: Config) -> tuple[Path | None, int, str | None]:
+    """Resolve a path and enforce containment within Studio output_dir, work_dir, or input_dir."""
+    clean = (raw_path or "").strip()
+    if not clean:
+        return None, int(HTTPStatus.BAD_REQUEST), "Field 'path' is required"
+    if "\x00" in clean:
+        return None, int(HTTPStatus.FORBIDDEN), "Access denied"
+
+    roots = (
+        cfg.resolve_path(cfg.paths.output_dir).resolve(),
+        cfg.resolve_path(cfg.paths.work_dir).resolve(),
+        cfg.resolve_path(cfg.paths.input_dir).resolve(),
+    )
+    candidate = Path(clean).expanduser()
+    try:
+        if candidate.is_absolute():
+            target = candidate.resolve()
+        else:
+            target = (roots[0] / candidate).resolve()
+            if not target.is_file():
+                for alt_root in roots[1:]:
+                    alt = (alt_root / candidate).resolve()
+                    if alt.is_relative_to(alt_root) and alt.is_file():
+                        target = alt
+                        break
+    except OSError:
+        return None, int(HTTPStatus.FORBIDDEN), "Access denied"
+
+    if not any(target.is_relative_to(root) and target != root for root in roots):
+        return None, int(HTTPStatus.FORBIDDEN), "Access denied: path outside allowed Studio directories"
+    if not target.is_file():
+        return None, int(HTTPStatus.NOT_FOUND), "File not found"
+    return target, int(HTTPStatus.OK), None
 
 
 def _parse_range_header(header: str, file_size: int) -> tuple[int, int] | None:
@@ -259,6 +341,7 @@ def _enrich_job_clips(payload: dict[str, Any], out_dir: Path) -> dict[str, Any]:
             ("edl_path", parent / f"{stem}.edl"),
             ("fcpxml_path", parent / f"{stem}.fcpxml"),
             ("cover", parent / f"{stem}.cover.jpg"),
+            ("srt", parent / f"{stem}.srt"),
         )
         for key, candidate in sibling_map:
             if not item.get(key):
@@ -288,6 +371,7 @@ def _build_ui_queue(config: Config) -> JobQueue:
             mode=payload.get("mode", config.reframe.default_mode),
             max_clips=payload.get("max_clips"),
             cam_box=str(ui_meta.get("cam_box") or ""),
+            logo_box=str(ui_meta.get("logo_box") or "") or None,
             clip_len=ui_meta.get("clip_len"),
             hook=str(ui_meta.get("hook") or ""),
             require_absolute_local=True,
@@ -298,6 +382,7 @@ def _build_ui_queue(config: Config) -> JobQueue:
             on_process_start=lambda proc: q.register_process(job_id, proc),
             on_process_end=lambda proc: q.unregister_process(job_id, proc),
             on_clip_done=lambda item: q._record_partial_clip(job_id, item),
+            layout_cuts=str(ui_meta.get("layout_cuts") or "") or None,
         )
 
     q = JobQueue(config, processor=_processor)
@@ -492,6 +577,12 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/jobs":
                 self._handle_create_job()
                 return
+            if path == "/api/rerender":
+                self._handle_rerender()
+                return
+            if path == "/api/inspect-audio":
+                self._handle_inspect_audio()
+                return
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 job_id = unquote(path[len("/api/jobs/") : -len("/cancel")]).strip()
                 if not job_id or "/" in job_id:
@@ -528,6 +619,14 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         if default_safe_zone not in _VALID_SAFE_ZONES:
             default_safe_zone = "universal"
         default_punch_zoom = bool(getattr(cfg.reframe, "punch_zoom", True))
+        default_workers = max(1, min(4, int(getattr(cfg.render, "render_workers", 1))))
+        default_trim_silence = bool(getattr(cfg.render, "trim_silence", False))
+        default_sfx_enabled = bool(getattr(cfg.render, "sfx_enabled", False))
+        default_sfx_preset = str(getattr(cfg.render, "sfx_preset", "subtle") or "subtle").strip().lower()
+        if default_sfx_preset not in _VALID_SFX_PRESETS:
+            default_sfx_preset = "subtle"
+        default_llm_proofread = bool(getattr(cfg.captions, "llm_proofread", False))
+        default_export_srt = bool(getattr(cfg.captions, "export_srt", True))
         self._send_json(
             HTTPStatus.OK,
             {
@@ -539,6 +638,16 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 "safe_zones": list(SAFE_ZONES),
                 "default_safe_zone": default_safe_zone,
                 "default_punch_zoom": default_punch_zoom,
+                "default_max_clips": cfg.detection.max_clips,
+                "default_min_virality_score": cfg.detection.min_virality_score,
+                "default_highlight_top_k": cfg.detection.highlight_top_k,
+                "default_workers": default_workers,
+                "default_trim_silence": default_trim_silence,
+                "default_sfx_enabled": default_sfx_enabled,
+                "default_sfx_preset": default_sfx_preset,
+                "sfx_presets": list(SFX_PRESETS),
+                "default_llm_proofread": default_llm_proofread,
+                "default_export_srt": default_export_srt,
                 "bg_music": {
                     "enabled": cfg.bg_music.enabled,
                     "default_preset": cfg.bg_music.preset,
@@ -613,17 +722,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Field 'source' is required"})
             return
 
-        if is_url(raw_source):
-            resolved_source = raw_source
-        else:
-            src_p = Path(raw_source).expanduser()
-            if not src_p.is_absolute():
-                in_dir = cfg.resolve_path(cfg.paths.input_dir)
-                in_p = (in_dir / src_p).resolve()
-                src_p = in_p if in_p.is_file() else src_p.resolve()
-            else:
-                src_p = src_p.resolve()
-            resolved_source = str(src_p)
+        resolved_source = _resolve_studio_source(raw_source, cfg)
 
         ok, val_err = validate_source(resolved_source, require_absolute_local=True)
         if not ok:
@@ -645,8 +744,8 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "max_clips must be an integer"})
                 return
-            if max_clips < 1:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "max_clips must be >= 1"})
+            if max_clips < 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "max_clips must be >= 0 (0 = unlimited)"})
                 return
 
         clip_len: float | None = None
@@ -660,10 +759,69 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "clip_len must be > 0"})
                 return
 
-        cam_box, box_err = _parse_cam_box(body.get("cam_box"))
+        cam_box, box_err = _parse_box_field(body.get("cam_box"), "cam_box")
         if box_err is not None:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": box_err})
             return
+
+        logo_box, logo_err = _parse_box_field(body.get("logo_box"), "logo_box")
+        if logo_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": logo_err})
+            return
+
+        hotwords, hw_err = _parse_hotwords(body.get("hotwords"))
+        if hw_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": hw_err})
+            return
+
+        workers: int | None = None
+        raw_workers = body.get("workers")
+        if raw_workers not in (None, ""):
+            if isinstance(raw_workers, bool):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "workers must be an integer between 1 and 4"})
+                return
+            try:
+                workers = int(raw_workers)
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "workers must be an integer between 1 and 4"})
+                return
+            if workers < 1 or workers > 4:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "workers must be between 1 and 4"})
+                return
+
+        trim_silence, ts_err = _parse_bool_field(body.get("trim_silence"), "trim_silence")
+        if ts_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": ts_err})
+            return
+
+        sfx_enabled, sfx_en_err = _parse_bool_field(body.get("sfx_enabled"), "sfx_enabled")
+        if sfx_en_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": sfx_en_err})
+            return
+
+        sfx_preset = ""
+        raw_sfx_preset = body.get("sfx_preset")
+        if raw_sfx_preset not in (None, ""):
+            if not isinstance(raw_sfx_preset, str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid sfx_preset '{raw_sfx_preset}'. Must be one of {list(SFX_PRESETS)}"},
+                )
+                return
+            sfx_preset = raw_sfx_preset.strip().lower()
+            if sfx_preset and sfx_preset not in _VALID_SFX_PRESETS:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid sfx_preset '{sfx_preset}'. Must be one of {list(SFX_PRESETS)}"},
+                )
+                return
+
+        llm_proofread, llm_err = _parse_bool_field(body.get("llm_proofread"), "llm_proofread")
+        if llm_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": llm_err})
+            return
+
+        layout_cuts = str(body.get("layout_cuts") or "").strip()
 
         caption_preset = str(body.get("caption_preset") or "").strip().lower()
         if caption_preset and caption_preset not in _VALID_CAPTION_PRESETS:
@@ -690,18 +848,10 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-        raw_punch_zoom = body.get("punch_zoom")
-        punch_zoom: bool | None = None
-        if raw_punch_zoom is not None:
-            if isinstance(raw_punch_zoom, bool):
-                punch_zoom = raw_punch_zoom
-            elif isinstance(raw_punch_zoom, str) and raw_punch_zoom.strip().lower() in ("true", "false", "1", "0"):
-                punch_zoom = raw_punch_zoom.strip().lower() in ("true", "1")
-            elif isinstance(raw_punch_zoom, int) and raw_punch_zoom in (0, 1):
-                punch_zoom = bool(raw_punch_zoom)
-            else:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "punch_zoom must be a boolean"})
-                return
+        punch_zoom, pz_err = _parse_bool_field(body.get("punch_zoom"), "punch_zoom")
+        if pz_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": pz_err})
+            return
 
         raw_overrides = body.get("overrides")
         if raw_overrides is not None and not isinstance(raw_overrides, dict):
@@ -744,18 +894,39 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             det_ov["clip_len_sec"] = clip_len
             overrides["detection"] = det_ov
 
-        if caption_preset or safe_zone:
+        if hotwords is not None:
+            asr_ov = dict(overrides.get("asr") or {})
+            asr_ov["hotwords"] = hotwords
+            overrides["asr"] = asr_ov
+
+        if caption_preset or safe_zone or llm_proofread is not None:
             cap_ov = dict(overrides.get("captions") or {})
             if caption_preset:
                 cap_ov["preset"] = caption_preset
             if safe_zone:
                 cap_ov["safe_zone"] = safe_zone
+            if llm_proofread is not None:
+                cap_ov["llm_proofread"] = llm_proofread
             overrides["captions"] = cap_ov
 
         if punch_zoom is not None:
             ref_ov = dict(overrides.get("reframe") or {})
             ref_ov["punch_zoom"] = bool(punch_zoom)
             overrides["reframe"] = ref_ov
+
+        if workers is not None or trim_silence is not None or sfx_enabled is not None or sfx_preset:
+            ren_ov = dict(overrides.get("render") or {})
+            if workers is not None:
+                ren_ov["render_workers"] = workers
+            if trim_silence is not None:
+                ren_ov["trim_silence"] = trim_silence
+            if sfx_preset:
+                ren_ov["sfx_preset"] = sfx_preset
+                if sfx_preset == "none" and sfx_enabled is None:
+                    ren_ov["sfx_enabled"] = False
+            if sfx_enabled is not None:
+                ren_ov["sfx_enabled"] = sfx_enabled
+            overrides["render"] = ren_ov
 
         bg_music_flag = body.get("bg_music")
         bg_preset = body.get("bg_preset")
@@ -776,6 +947,10 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         ui_meta: dict[str, Any] = {}
         if cam_box:
             ui_meta["cam_box"] = cam_box
+        if logo_box:
+            ui_meta["logo_box"] = logo_box
+        if layout_cuts and eff_mode == "dynamic":
+            ui_meta["layout_cuts"] = layout_cuts
         if hook:
             ui_meta["hook"] = hook
         if clip_len is not None:
@@ -799,6 +974,231 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, res)
             return
         self._send_json(HTTPStatus.ACCEPTED, res)
+
+    def _handle_rerender(self) -> None:
+        body, err = self._read_json_body()
+        if err is not None or body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": err or "Invalid request"})
+            return
+
+        cfg = self.server.config
+        raw_source = str(body.get("source") or "").strip()
+        if not raw_source:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Field 'source' is required"})
+            return
+
+        resolved_source = _resolve_studio_source(raw_source, cfg)
+        ok, val_err = validate_source(resolved_source, require_absolute_local=True)
+        if not ok:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": val_err})
+            return
+
+        try:
+            start_sec = float(body["start"])
+            end_sec = float(body["end"])
+        except (KeyError, TypeError, ValueError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Fields 'start' and 'end' must be numbers"})
+            return
+        if not math.isfinite(start_sec) or not math.isfinite(end_sec):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Fields 'start' and 'end' must be finite numbers"})
+            return
+        if start_sec < 0.0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Field 'start' must be >= 0"})
+            return
+        if end_sec <= start_sec:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Field 'end' ({end_sec}) must be greater than 'start' ({start_sec})"})
+            return
+
+        eff_mode = _normalize_mode(body.get("mode"), cfg.reframe.default_mode)
+        if eff_mode is None:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": f"Invalid mode '{body.get('mode')}'. Must be one of {sorted(_VALID_MODES | set(_MODE_ALIASES))}"},
+            )
+            return
+
+        cam_box, cam_err = _parse_box_field(body.get("cam_box"), "cam_box")
+        if cam_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": cam_err})
+            return
+
+        logo_box, logo_err = _parse_box_field(body.get("logo_box"), "logo_box")
+        if logo_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": logo_err})
+            return
+
+        caption_style = str(body.get("caption_style") or body.get("caption_preset") or "").strip().lower()
+        if caption_style and caption_style not in _VALID_CAPTION_PRESETS:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": f"Invalid caption_style '{caption_style}'. Must be one of {sorted(_VALID_CAPTION_PRESETS)}"},
+            )
+            return
+
+        safe_zone = ""
+        raw_safe_zone = body.get("safe_zone")
+        if raw_safe_zone not in (None, ""):
+            if not isinstance(raw_safe_zone, str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid safe_zone '{raw_safe_zone}'. Must be one of {list(SAFE_ZONES)}"},
+                )
+                return
+            safe_zone = raw_safe_zone.strip().lower()
+            if safe_zone and safe_zone not in _VALID_SAFE_ZONES:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid safe_zone '{safe_zone}'. Must be one of {list(SAFE_ZONES)}"},
+                )
+                return
+
+        punch_zoom, pz_err = _parse_bool_field(body.get("punch_zoom"), "punch_zoom")
+        if pz_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": pz_err})
+            return
+
+        trim_silence, ts_err = _parse_bool_field(body.get("trim_silence"), "trim_silence")
+        if ts_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": ts_err})
+            return
+
+        sfx_enabled, sfx_en_err = _parse_bool_field(body.get("sfx_enabled"), "sfx_enabled")
+        if sfx_en_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": sfx_en_err})
+            return
+
+        sfx_preset = ""
+        raw_sfx_preset = body.get("sfx_preset")
+        if raw_sfx_preset not in (None, ""):
+            if not isinstance(raw_sfx_preset, str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid sfx_preset '{raw_sfx_preset}'. Must be one of {list(SFX_PRESETS)}"},
+                )
+                return
+            sfx_preset = raw_sfx_preset.strip().lower()
+            if sfx_preset and sfx_preset not in _VALID_SFX_PRESETS:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid sfx_preset '{sfx_preset}'. Must be one of {list(SFX_PRESETS)}"},
+                )
+                return
+
+        llm_proofread, llm_err = _parse_bool_field(body.get("llm_proofread"), "llm_proofread")
+        if llm_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": llm_err})
+            return
+
+        bg_music_flag, bg_err = _parse_bool_field(body.get("bg_music"), "bg_music")
+        if bg_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": bg_err})
+            return
+
+        export_kits_flag, ek_err = _parse_bool_field(body.get("export_kits"), "export_kits")
+        if ek_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": ek_err})
+            return
+
+        overrides: dict[str, Any] = {}
+        if caption_style or safe_zone or llm_proofread is not None:
+            cap_ov: dict[str, Any] = {}
+            if caption_style:
+                cap_ov["preset"] = caption_style
+            if safe_zone:
+                cap_ov["safe_zone"] = safe_zone
+            if llm_proofread is not None:
+                cap_ov["llm_proofread"] = llm_proofread
+            overrides["captions"] = cap_ov
+
+        if punch_zoom is not None:
+            overrides["reframe"] = {"punch_zoom": bool(punch_zoom)}
+
+        if trim_silence is not None or sfx_enabled is not None or sfx_preset:
+            ren_ov: dict[str, Any] = {}
+            if trim_silence is not None:
+                ren_ov["trim_silence"] = trim_silence
+            if sfx_preset:
+                ren_ov["sfx_preset"] = sfx_preset
+                if sfx_preset == "none" and sfx_enabled is None:
+                    ren_ov["sfx_enabled"] = False
+            if sfx_enabled is not None:
+                ren_ov["sfx_enabled"] = sfx_enabled
+            overrides["render"] = ren_ov
+
+        bg_preset = body.get("bg_preset")
+        bg_music_arg: bool | None = bg_music_flag
+        if bg_music_flag is not None or bg_preset is not None:
+            bg_ov: dict[str, Any] = {}
+            if bg_music_flag is False or (isinstance(bg_preset, str) and bg_preset.strip().lower() in ("none", "off")):
+                bg_ov["enabled"] = False
+                bg_music_arg = False
+            else:
+                if bg_music_flag is True:
+                    bg_ov["enabled"] = True
+                if isinstance(bg_preset, str) and bg_preset.strip():
+                    bg_ov["preset"] = bg_preset.strip()
+                    if bg_music_flag is None:
+                        bg_ov["enabled"] = True
+            overrides["bg_music"] = bg_ov
+
+        hook = str(body.get("hook") or "").strip()
+        raw_cuts = str(body.get("layout_cuts") or "").strip()
+        eff_layout_cuts = raw_cuts if (raw_cuts and eff_mode == "dynamic") else None
+
+        res = render_segment(
+            source=resolved_source,
+            start=start_sec,
+            end=end_sec,
+            config=cfg,
+            mode=eff_mode,
+            hook=hook,
+            bg_music=bg_music_arg,
+            cam_box=cam_box or None,
+            logo_box=logo_box or None,
+            layout_cuts=eff_layout_cuts,
+            overrides=overrides or None,
+            export_kits=bool(export_kits_flag) if export_kits_flag is not None else False,
+        )
+        if not isinstance(res, dict) or res.get("error"):
+            err_msg = res.get("error") if isinstance(res, dict) else "Re-render failed"
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(err_msg or "Re-render failed")})
+            return
+
+        out_dir = cfg.resolve_path(cfg.paths.output_dir).resolve()
+        _enrich_job_clips({"result": {"clips": [res]}}, out_dir)
+        self._send_json(HTTPStatus.OK, {"ok": True, "clip": res})
+
+    def _handle_inspect_audio(self) -> None:
+        body, err = self._read_json_body()
+        if err is not None or body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": err or "Invalid request"})
+            return
+
+        raw_path = body.get("path")
+        if not isinstance(raw_path, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Field 'path' must be a string"})
+            return
+
+        target_path, status_code, path_err = _resolve_allowed_studio_path(raw_path, self.server.config)
+        if path_err is not None or target_path is None:
+            self._send_json(status_code, {"error": path_err or "Invalid path"})
+            return
+
+        transcribe, tr_err = _parse_bool_field(body.get("transcribe"), "transcribe")
+        if tr_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": tr_err})
+            return
+
+        try:
+            res = inspect_audio(target_path, transcribe=bool(transcribe) if transcribe is not None else False)
+        except FileNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.OK, res)
 
     def _handle_file(self, qs: dict[str, list[str]], *, head_only: bool) -> None:
         raw_path = (qs.get("path") or [""])[0].strip()
@@ -1122,8 +1522,31 @@ _STUDIO_HTML = r"""<!doctype html>
     padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
     display: flex; flex-direction: column; gap: 8px;
   }
+  .clip-card.highlighted {
+    border-color: rgba(245,158,11,.65);
+    background: linear-gradient(180deg, rgba(245,158,11,.10) 0%, var(--bg) 62%);
+    box-shadow: 0 0 0 1px rgba(245,158,11,.18), 0 6px 18px rgba(245,158,11,.08);
+  }
   .clip-card.active { border-color: var(--amber); }
-  .clip-title { font-weight: 600; font-size: 13px; color: var(--text); }
+  .clip-card.highlighted.active {
+    border-color: var(--amber);
+    box-shadow: 0 0 0 1px rgba(245,158,11,.45), 0 6px 20px rgba(245,158,11,.14);
+  }
+  .clip-title { font-weight: 600; font-size: 13px; color: var(--text); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .top-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px;
+    font-family: var(--mono); font-size: 10px; font-weight: 800; letter-spacing: 0.05em;
+    background: linear-gradient(135deg, rgba(245,158,11,.28), rgba(251,191,36,.18));
+    border: 1px solid rgba(251,191,36,.75); color: #fde68a;
+  }
+  .rank-pill {
+    display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px;
+    font-family: var(--mono); font-size: 11px; font-weight: 700;
+    background: var(--panel-2); border: 1px solid var(--border-hi); color: var(--muted);
+  }
+  .clip-card.highlighted .rank-pill {
+    color: #fcd34d; border-color: rgba(245,158,11,.5); background: rgba(245,158,11,.14);
+  }
   .score-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
   .vir-badge {
     display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px;
@@ -1152,6 +1575,31 @@ _STUDIO_HTML = r"""<!doctype html>
     background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.45); color: #fecaca;
   }
   .err-banner.show { display: block; }
+  details.adv-box {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  }
+  details.adv-box summary {
+    padding: 9px 11px; font-size: 12px; font-weight: 700; color: var(--amber); cursor: pointer;
+    list-style: none; display: flex; align-items: center; justify-content: space-between;
+    user-select: none; background: rgba(245,158,11,.05);
+  }
+  details.adv-box summary::-webkit-details-marker { display: none; }
+  details.adv-box summary::after { content: "▸"; font-size: 11px; color: var(--muted); transition: transform .15s; }
+  details.adv-box[open] summary::after { transform: rotate(90deg); }
+  .adv-body { padding: 10px 11px; display: flex; flex-direction: column; gap: 9px; border-top: 1px solid var(--border); }
+  .qa-badge {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 6px;
+    font-family: var(--mono); font-size: 11px; background: rgba(16,185,129,.09);
+    border: 1px solid rgba(16,185,129,.35); color: #a7f3d0;
+  }
+  .qa-badge.warn { background: rgba(245,158,11,.10); border-color: rgba(245,158,11,.45); color: #fde68a; }
+  .qa-badge.err { background: rgba(239,68,68,.12); border-color: rgba(239,68,68,.45); color: #fecaca; }
+  .tweak-form {
+    padding: 10px; border-radius: 7px; background: var(--panel); border: 1px solid var(--border-hi);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .tweak-form .grid-2 { gap: 8px; }
+  .tweak-form input[type="text"], .tweak-form input[type="number"], .tweak-form select { padding: 6px 8px; font-size: 12px; }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -1249,8 +1697,8 @@ _STUDIO_HTML = r"""<!doctype html>
               <input id="clipLenInput" class="mono" type="number" min="5" max="180" step="1" value="30" />
             </label>
             <label class="fld">
-              <span>Max Clips</span>
-              <input id="maxClipsInput" class="mono" type="number" min="1" max="20" step="1" value="3" />
+              <span>Max Clips (0 = Unlimited)</span>
+              <input id="maxClipsInput" class="mono" type="number" min="0" max="100" step="1" value="0" placeholder="0 = unlimited" />
             </label>
           </div>
           <label class="fld">
@@ -1261,6 +1709,47 @@ _STUDIO_HTML = r"""<!doctype html>
             <span>Export Publish Kit (.cover.jpg, .edl, .kit.zip)</span>
             <input id="exportKitsToggle" type="checkbox" checked />
           </div>
+          <details id="advancedV32" class="adv-box">
+            <summary>Advanced (v3.2)</summary>
+            <div class="adv-body">
+              <label class="fld">
+                <span>Hotwords (comma-separated ASR boost)</span>
+                <input id="hotwordsInput" type="text" placeholder="e.g. Valorant, Ace, Clutch, Dropzone" />
+              </label>
+              <label class="fld">
+                <span>Logo Box (x,y,w,h watermark protect)</span>
+                <input id="logoBoxInput" class="mono" type="text" placeholder="e.g. 24,24,180,60 (optional)" />
+              </label>
+              <label class="fld">
+                <span>Layout Cuts (--mode dynamic)</span>
+                <input id="layoutCutsInput" class="mono" type="text" placeholder="e.g. 0:pip,11.5:fullscreen,16.5:pip" />
+              </label>
+              <label class="fld">
+                <span>Workers (1–4 parallel clips)</span>
+                <input id="workersInput" class="mono" type="number" min="1" max="4" step="1" value="1" />
+              </label>
+              <div class="check-row">
+                <span>Trim Silence (jump-cut dead air)</span>
+                <input id="trimSilenceToggle" type="checkbox" />
+              </div>
+              <div class="check-row">
+                <span>SFX Stingers (hook/punch transitions)</span>
+                <input id="sfxEnabledToggle" type="checkbox" />
+              </div>
+              <label class="fld">
+                <span>SFX Preset</span>
+                <select id="sfxPresetSelect">
+                  <option value="subtle" selected>subtle</option>
+                  <option value="punchy">punchy</option>
+                  <option value="none">none</option>
+                </select>
+              </label>
+              <div class="check-row">
+                <span>LLM Proofread (fix ASR caption typos)</span>
+                <input id="llmProofreadToggle" type="checkbox" />
+              </div>
+            </div>
+          </details>
           <div id="formError" class="err-banner"></div>
           <button id="renderBtn" class="btn btn-primary" type="button">Render Clips</button>
         </div>
@@ -1380,6 +1869,8 @@ _STUDIO_HTML = r"""<!doctype html>
     sourceType: "local",
     mode: "greenscreen",
     modes: [],
+    captionPresets: [],
+    sfxPresets: ["subtle", "punchy", "none"],
     camBox: null,       // {x, y, w, h} in exact source pixels
     frameImg: null,
     srcW: 0,
@@ -1388,6 +1879,10 @@ _STUDIO_HTML = r"""<!doctype html>
     dragStart: null,
     dragCur: null,
     activeJobId: null,
+    activeJobSource: "",
+    activeClips: [],
+    qaByClip: {},
+    openTweakIdx: null,
     pollTimer: null,
     selectedClipPath: null,
     overlaySafeZone: "off",
@@ -1473,7 +1968,8 @@ _STUDIO_HTML = r"""<!doctype html>
 
     const capSel = $("captionSelect");
     capSel.innerHTML = "";
-    for (const c of (d.caption_presets || [])) {
+    state.captionPresets = Array.isArray(d.caption_presets) ? d.caption_presets : [];
+    for (const c of state.captionPresets) {
       const opt = document.createElement("option");
       opt.value = c.id;
       opt.textContent = `${c.label} — ${c.description}`;
@@ -1497,6 +1993,35 @@ _STUDIO_HTML = r"""<!doctype html>
     if (typeof d.default_punch_zoom === "boolean") {
       $("punchZoomToggle").checked = d.default_punch_zoom;
     }
+    if (typeof d.default_max_clips === "number") {
+      $("maxClipsInput").value = String(Math.max(0, d.default_max_clips));
+    }
+    if (typeof d.default_workers === "number") {
+      $("workersInput").value = String(Math.max(1, Math.min(4, d.default_workers)));
+    }
+    if (typeof d.default_trim_silence === "boolean") {
+      $("trimSilenceToggle").checked = d.default_trim_silence;
+    }
+    if (typeof d.default_sfx_enabled === "boolean") {
+      $("sfxEnabledToggle").checked = d.default_sfx_enabled;
+    }
+    const sfxSel = $("sfxPresetSelect");
+    state.sfxPresets = Array.isArray(d.sfx_presets) && d.sfx_presets.length
+      ? d.sfx_presets
+      : ["subtle", "punchy", "none"];
+    const defSfx = d.default_sfx_preset || "subtle";
+    sfxSel.innerHTML = "";
+    for (const sp of state.sfxPresets) {
+      const opt = document.createElement("option");
+      opt.value = sp;
+      opt.textContent = sp;
+      if (sp === defSfx) opt.selected = true;
+      sfxSel.appendChild(opt);
+    }
+    syncSfxSelect();
+    if (typeof d.default_llm_proofread === "boolean") {
+      $("llmProofreadToggle").checked = d.default_llm_proofread;
+    }
 
     const bgSel = $("bgPresetSelect");
     bgSel.innerHTML = "";
@@ -1516,7 +2041,11 @@ _STUDIO_HTML = r"""<!doctype html>
   function syncBgSelect() {
     $("bgPresetSelect").disabled = !$("bgMusicToggle").checked;
   }
+  function syncSfxSelect() {
+    $("sfxPresetSelect").disabled = !$("sfxEnabledToggle").checked;
+  }
   $("bgMusicToggle").onchange = syncBgSelect;
+  $("sfxEnabledToggle").onchange = syncSfxSelect;
 
   async function loadRecordings() {
     const sel = $("recordingSelect");
@@ -1754,23 +2283,62 @@ _STUDIO_HTML = r"""<!doctype html>
     if (btn) setOverlaySafeZone(btn.dataset.sz);
   });
 
-  function renderScoreBreakdown(sb) {
-    if (!sb || typeof sb !== "object") return "";
-    const vir = Math.round(Number(sb.virality ?? 0));
+  function renderScoreBreakdown(sb, fallbackVirality) {
+    const hasSb = sb && typeof sb === "object";
+    const rawVir = hasSb && sb.virality != null ? sb.virality : fallbackVirality;
+    if (!hasSb && rawVir == null) return "";
+    const vir = Math.round(Number(rawVir ?? 0));
     const badgeTone = vir >= 80 ? "" : (vir >= 55 ? "mid" : "low");
     const chips = [`<span class="vir-badge ${badgeTone} mono" title="Virality Score">${vir}/100</span>`];
-    if (sb.energy != null) chips.push(`<span class="score-chip mono">Energy <b>${Math.round(Number(sb.energy))}</b></span>`);
-    if (sb.hook != null) chips.push(`<span class="score-chip mono">Hook <b>${Math.round(Number(sb.hook))}</b></span>`);
-    if (sb.chat != null) chips.push(`<span class="score-chip mono">Chat <b>${Math.round(Number(sb.chat))}</b></span>`);
-    if (Number(sb.voice_bookmark || 0) > 0) {
+    if (hasSb && sb.energy != null) chips.push(`<span class="score-chip mono">Energy <b>${Math.round(Number(sb.energy))}</b></span>`);
+    if (hasSb && sb.hook != null) chips.push(`<span class="score-chip mono">Hook <b>${Math.round(Number(sb.hook))}</b></span>`);
+    if (hasSb && sb.chat != null) chips.push(`<span class="score-chip mono">Chat <b>${Math.round(Number(sb.chat))}</b></span>`);
+    if (hasSb && Number(sb.voice_bookmark || 0) > 0) {
       chips.push(`<span class="score-chip bookmark mono">VOICE BOOKMARK</span>`);
     }
     return `<div class="score-row">${chips.join("")}</div>`;
   }
 
+  function renderQaBadgeHtml(qa) {
+    if (!qa) return "";
+    if (qa.error) {
+      return `<div class="qa-badge err">Audio QA error: ${esc(qa.error)}</div>`;
+    }
+    const loud = qa.loudness || {};
+    const vad = qa.vad || {};
+    const asr = qa.asr || {};
+    const parts = [];
+    if (loud.lufs != null) parts.push(`${Number(loud.lufs).toFixed(1)} LUFS`);
+    if (loud.true_peak_db != null) parts.push(`Peak ${Number(loud.true_peak_db).toFixed(1)} dB`);
+    else if (loud.peak_level_db != null) parts.push(`Peak ${Number(loud.peak_level_db).toFixed(1)} dB`);
+    if (vad.silence_pct != null) parts.push(`${Math.round(Number(vad.silence_pct))}% silence`);
+    const warns = Array.isArray(qa.warnings) ? qa.warnings : [];
+    const lowWords = Array.isArray(asr.low_confidence_words) ? asr.low_confidence_words : [];
+    const hasClip = warns.some((w) => String(w).toLowerCase().includes("clipping")) || Number(loud.clipped_samples || 0) > 0;
+    const isWarn = warns.length > 0 || hasClip || lowWords.length > 0;
+    const warnNotes = [];
+    if (hasClip) warnNotes.push("CLIPPING");
+    if (lowWords.length > 0) warnNotes.push(`${lowWords.length} low-conf word${lowWords.length === 1 ? "" : "s"}`);
+    if (!warnNotes.length && warns.length > 0) warnNotes.push(`${warns.length} warning${warns.length === 1 ? "" : "s"}`);
+    const summary = parts.length ? parts.join(" · ") : "Audio OK";
+    const warnHtml = warnNotes.length ? ` · <b>⚠ ${esc(warnNotes.join(", "))}</b>` : "";
+    return `<div class="qa-badge${isWarn ? " warn" : ""}" title="${esc(warns.join(" | "))}">${esc(summary)}${warnHtml}</div>`;
+  }
+
   function renderClips(clips) {
-    const list = Array.isArray(clips) ? clips : [];
-    $("clipCountBadge").textContent = `${list.length} clip${list.length === 1 ? "" : "s"}`;
+    const list = (Array.isArray(clips) ? [...clips] : []).sort((a, b) => {
+      const ra = Number(a.virality_rank || 0);
+      const rb = Number(b.virality_rank || 0);
+      if (ra > 0 && rb > 0 && ra !== rb) return ra - rb;
+      if (Boolean(a.highlighted) !== Boolean(b.highlighted)) return a.highlighted ? -1 : 1;
+      const va = Number(a.virality ?? (a.score_breakdown && a.score_breakdown.virality) ?? 0);
+      const vb = Number(b.virality ?? (b.score_breakdown && b.score_breakdown.virality) ?? 0);
+      return vb - va;
+    });
+    state.activeClips = list;
+    const hiCount = list.filter((c) => Boolean(c.highlighted)).length;
+    const countLabel = `${list.length} clip${list.length === 1 ? "" : "s"}`;
+    $("clipCountBadge").textContent = hiCount > 0 ? `${countLabel} · ★ ${hiCount} top` : countLabel;
     if (!list.length) {
       $("outputEmpty").classList.remove("hidden");
       $("outputDeck").classList.add("hidden");
@@ -1787,44 +2355,200 @@ _STUDIO_HTML = r"""<!doctype html>
       if (firstClip) $("clipPlayer").src = fileUrl(firstClip);
     }
 
+    const modeOpts = state.modes.length
+      ? state.modes.map((m) => ({ id: m.id, label: m.label }))
+      : [{ id: "greenscreen", label: "Gameplay + Facecam" }, { id: "track", label: "IRL / Facecam Focus" }, { id: "split", label: "Split" }, { id: "blur", label: "Blur" }, { id: "dynamic", label: "Dynamic" }];
+    const capOpts = state.captionPresets.length
+      ? state.captionPresets.map((p) => ({ id: p.id, label: p.label }))
+      : [{ id: "wordpop", label: "WordPop" }, { id: "hormozi", label: "Hormozi" }, { id: "mrbeast", label: "MrBeast" }, { id: "minimal", label: "Minimal" }, { id: "neon", label: "Neon" }];
+
     list.forEach((c, idx) => {
       const card = document.createElement("div");
-      card.className = "clip-card" + (c.clip === state.selectedClipPath ? " active" : "");
+      const isHi = Boolean(c.highlighted);
+      card.className = "clip-card" + (isHi ? " highlighted" : "") + (c.clip === state.selectedClipPath ? " active" : "");
       const links = [];
       if (c.clip) links.push(["MP4", c.clip]);
+      if (c.srt) links.push(["SRT", c.srt]);
       if (c.kit_path) links.push(["KIT.ZIP", c.kit_path]);
       if (c.edl_path || c.edl) links.push(["EDL", c.edl_path || c.edl]);
       if (c.fcpxml_path || c.fcpxml) links.push(["FCPXML", c.fcpxml_path || c.fcpxml]);
       if (c.cover) links.push(["COVER", c.cover]);
 
-      const start = Number(c.start ?? 0).toFixed(1);
-      const end = Number(c.end ?? 0).toFixed(1);
-      const scoreHtml = renderScoreBreakdown(c.score_breakdown);
+      const startNum = Number(c.start ?? 0);
+      const endNum = Number(c.end ?? 0);
+      const start = startNum.toFixed(1);
+      const end = endNum.toFixed(1);
+      const rankNum = Number(c.virality_rank || (idx + 1));
+      const badgeLabel = isHi ? esc(c.badge || "TOP 5") : "";
+      const topBadgeHtml = badgeLabel ? `<span class="top-badge">★ ${badgeLabel}</span>` : "";
+      const scoreHtml = renderScoreBreakdown(c.score_breakdown, c.virality);
+      const qaHtml = c.clip && state.qaByClip[c.clip] ? renderQaBadgeHtml(state.qaByClip[c.clip]) : "";
+      const isTweakOpen = state.openTweakIdx === idx;
+      const curMode = c.mode || state.mode || "greenscreen";
+      const curCap = $("captionSelect").value || "wordpop";
+      const curSfx = $("sfxEnabledToggle").checked ? ($("sfxPresetSelect").value || "subtle") : "none";
+
       card.innerHTML = `
         <div class="row" style="justify-content:space-between;">
-          <div class="clip-title">#${idx + 1} ${esc(c.hook || "Rendered Clip")}</div>
+          <div class="clip-title"><span class="rank-pill">#${rankNum}</span>${topBadgeHtml}<span>${esc(c.hook || "Rendered Clip")}</span></div>
           <span class="hint mono">${start}s – ${end}s · ${esc(c.mode || "")}</span>
         </div>
         ${scoreHtml}
+        <div class="qa-slot">${qaHtml}</div>
         <div class="dl-row">
           <button class="btn" type="button" data-play="${esc(c.clip || "")}">Preview</button>
+          <button class="btn" type="button" data-qa="${esc(c.clip || "")}">Audio QA</button>
+          <button class="btn btn-amber" type="button" data-tweak="${idx}">${isTweakOpen ? "Close Tweak" : "Tweak"}</button>
           ${links.map(([lbl, p]) => `<a class="dl-link" href="${fileUrl(p)}" download>${esc(lbl)}</a>`).join("")}
         </div>
+        <div class="tweak-form${isTweakOpen ? "" : " hidden"}">
+          <div class="grid-2">
+            <label class="fld"><span>Start (s)</span><input data-tf="start" class="mono" type="number" min="0" step="0.5" value="${start}" /></label>
+            <label class="fld"><span>End (s)</span><input data-tf="end" class="mono" type="number" min="0.5" step="0.5" value="${end}" /></label>
+          </div>
+          <label class="fld"><span>Hook</span><input data-tf="hook" type="text" value="${esc(c.hook || "")}" placeholder="Auto-derive if blank" /></label>
+          <div class="grid-2">
+            <label class="fld"><span>Mode</span><select data-tf="mode">${modeOpts.map((m) => `<option value="${esc(m.id)}"${m.id === curMode ? " selected" : ""}>${esc(m.label)}</option>`).join("")}</select></label>
+            <label class="fld"><span>Captions</span><select data-tf="caption_style">${capOpts.map((p) => `<option value="${esc(p.id)}"${p.id === curCap ? " selected" : ""}>${esc(p.label)}</option>`).join("")}</select></label>
+          </div>
+          <div class="grid-2">
+            <label class="check-row"><span>Trim Silence</span><input data-tf="trim_silence" type="checkbox"${$("trimSilenceToggle").checked ? " checked" : ""} /></label>
+            <label class="fld"><span>SFX</span><select data-tf="sfx_preset"><option value="none"${curSfx === "none" ? " selected" : ""}>none</option><option value="subtle"${curSfx === "subtle" ? " selected" : ""}>subtle</option><option value="punchy"${curSfx === "punchy" ? " selected" : ""}>punchy</option></select></label>
+          </div>
+          <div class="err-banner" data-tf-err></div>
+          <button class="btn btn-primary" type="button" data-rerender="${idx}">Re-render Clip</button>
+        </div>
       `;
+
       const playBtn = card.querySelector("[data-play]");
       if (playBtn && c.clip) {
         playBtn.onclick = () => {
           state.selectedClipPath = c.clip;
           $("clipPlayer").src = fileUrl(c.clip);
           $("clipPlayer").play().catch(() => {});
-          renderClips(list);
+          renderClips(state.activeClips);
         };
       }
+
+      const qaBtn = card.querySelector("[data-qa]");
+      const qaSlot = card.querySelector(".qa-slot");
+      if (qaBtn && c.clip) {
+        qaBtn.onclick = async () => {
+          qaBtn.disabled = true;
+          qaBtn.textContent = "Checking...";
+          try {
+            const resp = await fetch("/api/inspect-audio", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ path: c.clip, transcribe: false }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.error) {
+              state.qaByClip[c.clip] = { error: data.error || `HTTP ${resp.status}` };
+            } else {
+              state.qaByClip[c.clip] = data;
+            }
+            qaSlot.innerHTML = renderQaBadgeHtml(state.qaByClip[c.clip]);
+          } catch (e) {
+            state.qaByClip[c.clip] = { error: e.message };
+            qaSlot.innerHTML = renderQaBadgeHtml(state.qaByClip[c.clip]);
+          } finally {
+            qaBtn.disabled = false;
+            qaBtn.textContent = "Audio QA";
+          }
+        };
+      }
+
+      const tweakBtn = card.querySelector("[data-tweak]");
+      if (tweakBtn) {
+        tweakBtn.onclick = () => {
+          state.openTweakIdx = state.openTweakIdx === idx ? null : idx;
+          renderClips(state.activeClips);
+        };
+      }
+
+      const rerenderBtn = card.querySelector("[data-rerender]");
+      if (rerenderBtn) {
+        rerenderBtn.onclick = async () => {
+          const tfErr = card.querySelector("[data-tf-err]");
+          const setTfErr = (msg) => {
+            tfErr.textContent = msg || "";
+            tfErr.classList.toggle("show", Boolean(msg));
+          };
+          setTfErr("");
+          const src = state.activeJobSource || currentSource();
+          if (!src) { setTfErr("Missing source video for re-render."); return; }
+          const stVal = Number(card.querySelector('[data-tf="start"]').value);
+          const enVal = Number(card.querySelector('[data-tf="end"]').value);
+          if (!Number.isFinite(stVal) || !Number.isFinite(enVal) || enVal <= stVal) {
+            setTfErr("End time must be greater than Start time.");
+            return;
+          }
+          const sfxVal = card.querySelector('[data-tf="sfx_preset"]').value;
+          const reqBody = {
+            source: src,
+            start: stVal,
+            end: enVal,
+            hook: card.querySelector('[data-tf="hook"]').value.trim(),
+            mode: card.querySelector('[data-tf="mode"]').value,
+            caption_style: card.querySelector('[data-tf="caption_style"]').value,
+            safe_zone: $("safeZoneSelect").value,
+            punch_zoom: $("punchZoomToggle").checked,
+            bg_music: $("bgMusicToggle").checked,
+            bg_preset: $("bgMusicToggle").checked ? $("bgPresetSelect").value : "none",
+            trim_silence: card.querySelector('[data-tf="trim_silence"]').checked,
+            sfx_enabled: sfxVal !== "none",
+            sfx_preset: sfxVal,
+            llm_proofread: $("llmProofreadToggle").checked,
+            export_kits: $("exportKitsToggle").checked,
+          };
+          if (state.camBox) {
+            reqBody.cam_box = `${state.camBox.x},${state.camBox.y},${state.camBox.w},${state.camBox.h}`;
+          }
+          const logoVal = $("logoBoxInput").value.trim();
+          if (logoVal) reqBody.logo_box = logoVal;
+          const cutsVal = $("layoutCutsInput").value.trim();
+          if (cutsVal && reqBody.mode === "dynamic") reqBody.layout_cuts = cutsVal;
+
+          rerenderBtn.disabled = true;
+          rerenderBtn.textContent = "Re-rendering...";
+          try {
+            const resp = await fetch("/api/rerender", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(reqBody),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.ok || !data.clip) {
+              setTfErr(data.error || `Re-render failed (HTTP ${resp.status})`);
+              return;
+            }
+            const updated = { ...c, ...data.clip };
+            delete state.qaByClip[c.clip];
+            if (updated.clip) delete state.qaByClip[updated.clip];
+            state.activeClips[idx] = updated;
+            state.openTweakIdx = null;
+            if (updated.clip) {
+              state.selectedClipPath = updated.clip;
+              $("clipPlayer").src = `${fileUrl(updated.clip)}&_t=${Date.now()}`;
+              $("clipPlayer").play().catch(() => {});
+            }
+            renderClips(state.activeClips);
+          } catch (e) {
+            setTfErr(`Re-render failed: ${e.message}`);
+          } finally {
+            rerenderBtn.disabled = false;
+            rerenderBtn.textContent = "Re-render Clip";
+          }
+        };
+      }
+
       wrap.appendChild(card);
     });
   }
 
   function renderJobDetail(job) {
+    state.activeJobSource = job.source || state.activeJobSource || "";
     const st = job.status || "queued";
     const pct = Math.round((Number(job.progress) || 0) * 100);
     const tag = $("activeStatusTag");
@@ -1864,7 +2588,9 @@ _STUDIO_HTML = r"""<!doctype html>
 
   async function selectJob(jobId) {
     state.activeJobId = jobId;
+    state.activeJobSource = "";
     state.selectedClipPath = null;
+    state.openTweakIdx = null;
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     await pollActiveJob();
     loadJobs();
@@ -1878,6 +2604,10 @@ _STUDIO_HTML = r"""<!doctype html>
     const source = currentSource();
     if (!source) { showFormError("Please select a local video or enter a URL."); return; }
 
+    const rawMaxClips = $("maxClipsInput").value.trim();
+    const parsedMaxClips = rawMaxClips === "" ? 0 : Math.max(0, parseInt(rawMaxClips, 10) || 0);
+    const parsedWorkers = Math.max(1, Math.min(4, parseInt($("workersInput").value, 10) || 1));
+    const sfxEnabled = $("sfxEnabledToggle").checked;
     const payload = {
       source,
       mode: state.mode,
@@ -1887,10 +2617,21 @@ _STUDIO_HTML = r"""<!doctype html>
       bg_music: $("bgMusicToggle").checked,
       bg_preset: $("bgMusicToggle").checked ? $("bgPresetSelect").value : "none",
       clip_len: Number($("clipLenInput").value) || 30,
-      max_clips: Number($("maxClipsInput").value) || 3,
+      max_clips: parsedMaxClips,
       hook: $("hookInput").value.trim(),
       export_kits: $("exportKitsToggle").checked,
+      workers: parsedWorkers,
+      trim_silence: $("trimSilenceToggle").checked,
+      sfx_enabled: sfxEnabled,
+      sfx_preset: sfxEnabled ? $("sfxPresetSelect").value : "none",
+      llm_proofread: $("llmProofreadToggle").checked,
     };
+    const hotwordsVal = $("hotwordsInput").value.trim();
+    if (hotwordsVal) payload.hotwords = hotwordsVal;
+    const logoBoxVal = $("logoBoxInput").value.trim();
+    if (logoBoxVal) payload.logo_box = logoBoxVal;
+    const layoutCutsVal = $("layoutCutsInput").value.trim();
+    if (layoutCutsVal && state.mode === "dynamic") payload.layout_cuts = layoutCutsVal;
     if (state.camBox) {
       payload.cam_box = `${state.camBox.x},${state.camBox.y},${state.camBox.w},${state.camBox.h}`;
     }

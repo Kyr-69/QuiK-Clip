@@ -14,7 +14,9 @@ from dropzone_clipper.config import (
 
 def test_default_config_values() -> None:
     cfg = Config()
-    assert cfg.detection.max_clips == 8
+    assert cfg.detection.max_clips == 0
+    assert cfg.detection.min_virality_score == 45.0
+    assert cfg.detection.highlight_top_k == 5
     assert cfg.detection.min_duration_sec == 18.0
     assert cfg.detection.max_duration_sec == 55.0
     assert cfg.detection.pre_padding_sec == 5.0
@@ -144,3 +146,67 @@ def test_server_config_defaults_overrides_and_env_api_keys(tmp_path: Path, monke
     loaded = load_config(cfg_file, root_dir=tmp_path)
     assert loaded.server.api_keys["tok_cfg"] == {"user_id": "u1"}
     assert loaded.server.api_keys["tok_env"] == {"user_id": "u2"}
+
+
+def test_v320_config_defaults_clamping_and_json_roundtrip(tmp_path: Path) -> None:
+    # Safe defaults on fresh Config()
+    cfg = Config()
+    assert cfg.captions.export_srt is True
+    assert cfg.captions.llm_proofread is False
+    assert cfg.render.render_workers == 1
+    assert cfg.render.trim_silence is False
+    assert cfg.render.min_silence_sec == 0.7
+    assert cfg.render.sfx_enabled is False
+    assert cfg.render.sfx_preset == "subtle"
+
+    # Backward-compatible load when older JSON omits all v3.2.0 fields
+    legacy_file = tmp_path / "legacy.json"
+    legacy_file.write_text(json.dumps({"captions": {}, "render": {}}), encoding="utf-8")
+    legacy = load_config(legacy_file, root_dir=tmp_path)
+    assert legacy.captions.export_srt is True
+    assert legacy.captions.llm_proofread is False
+    assert legacy.render.render_workers == 1
+    assert legacy.render.trim_silence is False
+    assert legacy.render.min_silence_sec == 0.7
+    assert legacy.render.sfx_enabled is False
+    assert legacy.render.sfx_preset == "subtle"
+
+    # render_workers clamped to [1, 4] on load & overrides
+    hi_file = tmp_path / "hi.json"
+    hi_file.write_text(json.dumps({"render": {"render_workers": 99}}), encoding="utf-8")
+    assert load_config(hi_file, root_dir=tmp_path).render.render_workers == 4
+
+    lo_file = tmp_path / "lo.json"
+    lo_file.write_text(json.dumps({"render": {"render_workers": 0}}), encoding="utf-8")
+    assert load_config(lo_file, root_dir=tmp_path).render.render_workers == 1
+
+    # apply_overrides + config_to_dict -> JSON -> load_config round-trip
+    custom = apply_overrides(
+        cfg,
+        {
+            "captions": {"export_srt": False, "llm_proofread": True},
+            "render": {
+                "render_workers": 3,
+                "trim_silence": True,
+                "min_silence_sec": 0.45,
+                "sfx_enabled": True,
+                "sfx_preset": "punchy",
+            },
+        },
+    )
+    rt_file = tmp_path / "roundtrip.json"
+    rt_file.write_text(json.dumps(config_to_dict(custom)), encoding="utf-8")
+    reloaded = load_config(rt_file, root_dir=tmp_path)
+    assert reloaded.captions.export_srt is False
+    assert reloaded.captions.llm_proofread is True
+    assert reloaded.render.render_workers == 3
+    assert reloaded.render.trim_silence is True
+    assert reloaded.render.min_silence_sec == 0.45
+    assert reloaded.render.sfx_enabled is True
+    assert reloaded.render.sfx_preset == "punchy"
+
+    # Bundled and root config.example.json remain byte-for-byte identical
+    repo_root = Path(__file__).resolve().parents[1]
+    assert (repo_root / "config.example.json").read_bytes() == (
+        repo_root / "src" / "dropzone_clipper" / "data" / "config.example.json"
+    ).read_bytes()

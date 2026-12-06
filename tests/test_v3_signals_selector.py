@@ -456,3 +456,34 @@ def test_load_or_extract_signals_wav_header_check_no_audio_guard_and_compact_jso
     assert scenes2 == [3.5]
     assert audio_bins2 == []
     assert words2 == []
+
+
+def test_cmd_ingest_distinct_section_output_templates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dropzone_clipper as cli_mod
+
+    seen_out_tmpls: list[str] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        out_idx = cmd.index("-o") + 1
+        tmpl = cmd[out_idx]
+        seen_out_tmpls.append(tmpl)
+        fake_mp4 = Path(tmpl.replace("%(title).80B", "VOD").replace("%(id)s", "abc123").replace("%(ext)s", "mp4"))
+        fake_mp4.write_bytes(b"mp4")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"{fake_mp4}\n", stderr="")
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", _fake_run)
+
+    p1 = cli_mod.cmd_ingest("https://youtu.be/abc123", tmp_path, section="*815-850")
+    p2 = cli_mod.cmd_ingest("https://youtu.be/abc123", tmp_path, section="*13:35-14:10")
+    p3 = cli_mod.cmd_ingest("https://youtu.be/abc123", tmp_path, section="")
+
+    assert len(seen_out_tmpls) == 3
+    assert seen_out_tmpls[0] != seen_out_tmpls[1]
+    assert seen_out_tmpls[0].endswith("_sec_815-850.%(ext)s")
+    assert seen_out_tmpls[1].endswith("_sec_13_35-14_10.%(ext)s")
+    assert seen_out_tmpls[2].endswith("[%(id)s].%(ext)s")
+    assert p1 != p2 != p3
+

@@ -8,7 +8,7 @@ import random
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from .config import (
 )
 from .hw import detect_best_encoder, detect_encoder_chain, find_vaapi_device
 from .paths import resolve_catalog_path, resolve_fonts_dir, resolve_hyperframes_bin
+from .sfx import build_sfx_filter_chain
 from .signals import WordTiming, has_audio_stream, merge_subwords, probe_video
 
 _FONTS_DIR = resolve_fonts_dir() or (Path(__file__).resolve().parents[2] / "assets" / "fonts")
@@ -223,7 +224,7 @@ def _build_ass_header_from_resolved(
     r: RenderConfig,
     mode: str | None = None,
 ) -> str:
-    if mode in ("split", "dual"):
+    if mode in ("split", "dual", "split_cam", "dual_fallback"):
         hook_align = 5
         hook_margin_v = 0
     else:
@@ -382,9 +383,9 @@ def write_ass_captions(
             line_h = int(c.hook_font_size * 1.18)
             pill_h = line_h * len(lines) + 40
             cx = r.width // 2
-            if mode == "split":
+            if mode in ("split", "split_cam"):
                 cy = round(r.height * 0.35)
-            elif mode == "dual":
+            elif mode in ("dual", "dual_fallback"):
                 cy = r.height // 2
             else:
                 cy = c.hook_margin_v + pill_h // 2
@@ -784,6 +785,12 @@ def render_clip_nvenc(
     on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
     pip_assets: dict[str, Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    dynamic_segments: list[dict[str, Any]] | None = None,
+    dynamic_cam_box: tuple[int, int, int, int] | None = None,
+    sfx_enabled: bool = False,
+    sfx_preset: str = "subtle",
+    sfx_hook_time: float | None = 0.08,
+    sfx_impact_times: Sequence[float] = (),
 ) -> Path:
     """Single-pass FFmpeg render with encoder-chain fallback, static PNG PiP or legacy cutout, HDR->SDR tonemap, 2-pass loudnorm, limiter, and auto-ducked BG music."""
     if cancel_check is not None and cancel_check():
@@ -812,6 +819,33 @@ def render_clip_nvenc(
         and Path(pip_assets["bezel_png"]).exists()
     )
     has_overlay = overlay_path is not None and overlay_path.exists()
+    fullscreen_ranges: list[tuple[float, float]] = []
+    if dynamic_segments and dynamic_cam_box is not None:
+        for seg in dynamic_segments:
+            if isinstance(seg, dict):
+                seg_mode = str(seg.get("mode", "")).strip().lower()
+                seg_s = float(seg.get("start", 0.0))
+                seg_e = float(seg.get("end", 0.0))
+            else:
+                seg_mode = str(getattr(seg, "mode", "")).strip().lower()
+                seg_s = float(getattr(seg, "start", 0.0))
+                seg_e = float(getattr(seg, "end", 0.0))
+            if seg_mode in ("fullscreen", "cam", "track") and seg_e > seg_s:
+                fullscreen_ranges.append((max(0.0, seg_s), seg_e))
+    has_dynamic = bool(fullscreen_ranges) and dynamic_cam_box is not None
+    dynamic_cam_filter = ""
+    dynamic_enable_expr = ""
+    if has_dynamic and dynamic_cam_box is not None:
+        from .reframe import build_fullscreen_cam_filter
+
+        dynamic_cam_filter = build_fullscreen_cam_filter(
+            dynamic_cam_box,
+            width=ren_cfg.width,
+            height=ren_cfg.height,
+        )
+        dynamic_enable_expr = "+".join(
+            f"between(t,{seg_s:.3f},{seg_e:.3f})" for seg_s, seg_e in fullscreen_ranges
+        )
     src_has_audio = has_audio_stream(video_path)
     is_hdr = _is_hdr_video(video_path)
 
@@ -834,6 +868,18 @@ def render_clip_nvenc(
         and bg_cfg.ambient_fallback.type in ("brown", "pink", "white")
     )
     has_bg = has_bg_file or use_ambient
+
+    sfx_chain: str | None = None
+    if sfx_enabled and (src_has_audio or has_bg):
+        sfx_chain = build_sfx_filter_chain(
+            duration,
+            preset=sfx_preset,
+            hook_time=sfx_hook_time,
+            impact_times=sfx_impact_times,
+            sample_rate=ren_cfg.audio_sample_rate,
+            out_label="sfx_bed",
+        )
+    has_sfx = sfx_chain is not None
 
     bg_start_ss = 0.0
     if has_bg_file and bg_cfg is not None and bg_cfg.random_start_offset:
@@ -872,13 +918,24 @@ def render_clip_nvenc(
             "-ss", f"{start:.3f}",
             "-i", str(video_path),
         ])
-        use_fc = has_cutout or has_pip or has_overlay or has_bg
+        use_fc = has_cutout or has_pip or has_dynamic or has_overlay or has_bg or has_sfx
         if use_fc:
             chains: list[str] = []
             next_input_idx = 1
-            if has_pip and pip_assets is not None:
+            if has_pip and has_dynamic:
+                chains.append(f"[0:v]{pre_v},split=3[vmain][vcam][vdyn]")
+                chains.append(f"[vmain]{layout_filter}[base]")
+            elif has_pip:
                 chains.append(f"[0:v]{pre_v},split=2[vmain][vcam]")
                 chains.append(f"[vmain]{layout_filter}[base]")
+            elif has_dynamic:
+                chains.append(f"[0:v]{pre_v},split=2[vmain][vdyn]")
+                chains.append(f"[vmain]{layout_filter}[base]")
+            else:
+                chains.append(f"[0:v]{pre_v},{layout_filter}[base]")
+            cur_label = "[base]"
+
+            if has_pip and pip_assets is not None:
                 alpha_idx = next_input_idx
                 bezel_idx = next_input_idx + 1
                 next_input_idx += 2
@@ -906,24 +963,37 @@ def render_clip_nvenc(
                 chains.append("[cam_pad][pip_alpha]alphamerge=shortest=1[cam_alpha]")
                 chains.append("[cam_alpha][pip_bezel]overlay=0:0:shortest=1:format=auto[pip_layer]")
                 cx_expr, cy_expr = cutout_xy
-                out_lbl = "[with_cut]" if has_overlay else ("[pre_ass]" if ass_filter else "[outv]")
+                out_lbl = (
+                    "[with_pip]"
+                    if (has_dynamic or has_overlay or ass_filter)
+                    else "[outv]"
+                )
                 chains.append(
-                    f"[base][pip_layer]overlay=x={cx_expr}:y={cy_expr}:shortest=1:format=auto{out_lbl}"
+                    f"{cur_label}[pip_layer]overlay=x={cx_expr}:y={cy_expr}:shortest=1:format=auto{out_lbl}"
                 )
                 cur_label = out_lbl
-            else:
-                chains.append(f"[0:v]{pre_v},{layout_filter}[base]")
-                cur_label = "[base]"
 
             if has_cutout:
                 cmd.extend(["-i", str(cutout_path)])
                 cx_expr, cy_expr = cutout_xy
-                out_lbl = "[with_cut]" if has_overlay else ("[pre_ass]" if ass_filter else "[outv]")
+                out_lbl = (
+                    "[with_cut]"
+                    if (has_dynamic or has_overlay or ass_filter)
+                    else "[outv]"
+                )
                 chains.append(
                     f"{cur_label}[{next_input_idx}:v]overlay=x={cx_expr}:y={cy_expr}:eof_action=pass:format=auto{out_lbl}"
                 )
                 cur_label = out_lbl
                 next_input_idx += 1
+
+            if has_dynamic and dynamic_cam_filter:
+                chains.append(f"[vdyn]{dynamic_cam_filter}[v_cam_full]")
+                out_lbl = "[with_dyn]" if (has_overlay or ass_filter) else "[outv]"
+                chains.append(
+                    f"{cur_label}[v_cam_full]overlay=0:0:enable='{dynamic_enable_expr}'{out_lbl}"
+                )
+                cur_label = out_lbl
 
             if has_overlay:
                 cmd.extend(["-c:v", "libvpx-vp9", "-i", str(overlay_path)])
@@ -978,37 +1048,89 @@ def render_clip_nvenc(
                 ])
                 chains.append(",".join(bg_steps))
                 if src_has_audio:
-                    voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
-                    if ren_cfg.loudnorm_enabled:
-                        voice_steps.append(loudnorm_f)
-                    chains.append(f"[0:a]{','.join(voice_steps)}[main_a]")
-                    if bg_cfg.ducking.enabled:
-                        chains.append("[main_a]asplit=2[main_sc][main_mix]")
+                    if has_sfx and sfx_chain is not None:
+                        chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[main_a]")
+                        if bg_cfg.ducking.enabled:
+                            chains.append("[main_a]asplit=2[main_sc][main_mix]")
+                            chains.append(
+                                f"[bg_prep][main_sc]sidechaincompress=threshold={bg_cfg.ducking.threshold}:ratio={bg_cfg.ducking.ratio}:attack={bg_cfg.ducking.attack_ms}:release={bg_cfg.ducking.release_ms}[bg_ducked]"
+                            )
+                            chains.append("[main_mix][bg_ducked]amix=inputs=2:duration=first:normalize=0[mixed_a]")
+                        else:
+                            chains.append("[main_a][bg_prep]amix=inputs=2:duration=first:normalize=0[mixed_a]")
+                        chains.append(sfx_chain)
                         chains.append(
-                            f"[bg_prep][main_sc]sidechaincompress=threshold={bg_cfg.ducking.threshold}:ratio={bg_cfg.ducking.ratio}:attack={bg_cfg.ducking.attack_ms}:release={bg_cfg.ducking.release_ms}[bg_ducked]"
+                            "[mixed_a][sfx_bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed_sfx]"
                         )
-                        chains.append("[main_mix][bg_ducked]amix=inputs=2:duration=first:normalize=0[mixed_a]")
+                        post_steps: list[str] = []
+                        if ren_cfg.loudnorm_enabled:
+                            post_steps.append(loudnorm_f)
+                        if limiter_f:
+                            post_steps.append(limiter_f)
+                        if post_steps:
+                            chains.append(f"[mixed_sfx]{','.join(post_steps)}[outa]")
+                        else:
+                            chains.append("[mixed_sfx]anull[outa]")
+                        audio_map = ["-map", "[outa]"]
                     else:
-                        chains.append("[main_a][bg_prep]amix=inputs=2:duration=first:normalize=0[mixed_a]")
-                    if limiter_f:
-                        chains.append(f"[mixed_a]{limiter_f}[outa]")
-                    else:
-                        chains.append("[mixed_a]anull[outa]")
-                    audio_map = ["-map", "[outa]"]
+                        voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
+                        if ren_cfg.loudnorm_enabled:
+                            voice_steps.append(loudnorm_f)
+                        chains.append(f"[0:a]{','.join(voice_steps)}[main_a]")
+                        if bg_cfg.ducking.enabled:
+                            chains.append("[main_a]asplit=2[main_sc][main_mix]")
+                            chains.append(
+                                f"[bg_prep][main_sc]sidechaincompress=threshold={bg_cfg.ducking.threshold}:ratio={bg_cfg.ducking.ratio}:attack={bg_cfg.ducking.attack_ms}:release={bg_cfg.ducking.release_ms}[bg_ducked]"
+                            )
+                            chains.append("[main_mix][bg_ducked]amix=inputs=2:duration=first:normalize=0[mixed_a]")
+                        else:
+                            chains.append("[main_a][bg_prep]amix=inputs=2:duration=first:normalize=0[mixed_a]")
+                        if limiter_f:
+                            chains.append(f"[mixed_a]{limiter_f}[outa]")
+                        else:
+                            chains.append("[mixed_a]anull[outa]")
+                        audio_map = ["-map", "[outa]"]
                 else:
-                    if limiter_f:
+                    if has_sfx and sfx_chain is not None:
+                        chains.append(sfx_chain)
+                        chains.append(
+                            "[bg_prep][sfx_bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed_sfx]"
+                        )
+                        if limiter_f:
+                            chains.append(f"[mixed_sfx]{limiter_f}[outa]")
+                            audio_map = ["-map", "[outa]"]
+                        else:
+                            audio_map = ["-map", "[mixed_sfx]"]
+                    elif limiter_f:
                         chains.append(f"[bg_prep]{limiter_f}[outa]")
                         audio_map = ["-map", "[outa]"]
                     else:
                         audio_map = ["-map", "[bg_prep]"]
             elif src_has_audio:
-                voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
-                if ren_cfg.loudnorm_enabled:
-                    voice_steps.append(loudnorm_f)
-                if limiter_f:
-                    voice_steps.append(limiter_f)
-                chains.append(f"[0:a]{','.join(voice_steps)}[outa]")
-                audio_map = ["-map", "[outa]"]
+                if has_sfx and sfx_chain is not None:
+                    chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[main_a]")
+                    chains.append(sfx_chain)
+                    chains.append(
+                        "[main_a][sfx_bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed_sfx]"
+                    )
+                    post_steps = []
+                    if ren_cfg.loudnorm_enabled:
+                        post_steps.append(loudnorm_f)
+                    if limiter_f:
+                        post_steps.append(limiter_f)
+                    if post_steps:
+                        chains.append(f"[mixed_sfx]{','.join(post_steps)}[outa]")
+                        audio_map = ["-map", "[outa]"]
+                    else:
+                        audio_map = ["-map", "[mixed_sfx]"]
+                else:
+                    voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
+                    if ren_cfg.loudnorm_enabled:
+                        voice_steps.append(loudnorm_f)
+                    if limiter_f:
+                        voice_steps.append(limiter_f)
+                    chains.append(f"[0:a]{','.join(voice_steps)}[outa]")
+                    audio_map = ["-map", "[outa]"]
 
             fc = ";".join(chains)
             cmd.extend([
@@ -1042,7 +1164,7 @@ def render_clip_nvenc(
             "-color_trc", "bt709",
             "-color_range", "tv",
         ])
-        if src_has_audio or has_bg:
+        if src_has_audio or has_bg or has_sfx:
             cmd.extend(["-c:a", "aac", "-ar", str(ren_cfg.audio_sample_rate), "-b:a", ren_cfg.audio_bitrate])
         cmd.extend([
             "-movflags", "+faststart",

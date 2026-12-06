@@ -11,7 +11,10 @@ import shutil
 import subprocess
 import sys
 import wave
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +40,7 @@ class WordTiming:
     start: float
     end: float
     word: str
-    prob: float
+    prob: float = 1.0
 
 
 def _parse_fps(rate_str: Any) -> float | None:
@@ -122,15 +125,93 @@ def probe_url_duration(url: str, timeout: int = 15) -> float | None:
     return None
 
 
-def extract_audio_wav(video_path: Path, wav_path: Path) -> Path:
+def _parse_heatmap_items(raw: Any, lag_shift_sec: float = 4.0) -> list[dict[str, float]]:
+    """Normalize raw yt-dlp heatmap buckets into lag-shifted [{t, start, end, value}] records."""
+    if not isinstance(raw, list):
+        return []
+    shifted: list[dict[str, float]] = []
+    for item in raw:
+        if not isinstance(item, dict) or "start_time" not in item or "end_time" not in item:
+            continue
+        try:
+            raw_start = float(item["start_time"])
+            raw_end = float(item["end_time"])
+            val = float(item.get("value", 0.0))
+        except (TypeError, ValueError):
+            continue
+        start_time = max(0.0, round(raw_start - lag_shift_sec, 2))
+        end_time = max(start_time, round(raw_end - lag_shift_sec, 2))
+        t_mid = max(0.0, round((raw_start + raw_end) * 0.5 - lag_shift_sec, 2))
+        shifted.append({
+            "t": t_mid,
+            "start": start_time,
+            "end": end_time,
+            "value": val,
+        })
+    return shifted
+
+
+def probe_url_metadata(
+    url: str,
+    *,
+    lag_shift_sec: float = 4.0,
+    timeout: int = 45,
+) -> dict[str, Any]:
+    """Probe lightweight URL metadata (duration, heatmap, live_chat availability, title/tags) without downloading."""
+    try:
+        res = subprocess.run(
+            ["yt-dlp", "--no-playlist", "--dump-single-json", url],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return {}
+        data = json.loads(res.stdout)
+    except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    raw_dur = data.get("duration")
+    try:
+        duration = float(raw_dur) if raw_dur is not None else 0.0
+    except (TypeError, ValueError):
+        duration = 0.0
+
+    subs = data.get("subtitles")
+    auto_subs = data.get("automatic_captions")
+    has_live_chat = bool(
+        (isinstance(subs, dict) and "live_chat" in subs)
+        or (isinstance(auto_subs, dict) and "live_chat" in auto_subs)
+    )
+    raw_tags = data.get("tags")
+    tags = [str(t) for t in raw_tags if isinstance(t, str)] if isinstance(raw_tags, list) else []
+
+    return {
+        "id": str(data.get("id") or ""),
+        "title": str(data.get("title") or ""),
+        "uploader": str(data.get("uploader") or data.get("channel") or ""),
+        "duration": duration,
+        "heatmap": _parse_heatmap_items(data.get("heatmap"), lag_shift_sec=lag_shift_sec),
+        "has_live_chat": has_live_chat,
+        "tags": tags,
+    }
+
+
+def extract_audio_wav(video_path: Path, wav_path: Path, *, preprocess_speech: bool = False) -> Path:
     """Extract 16kHz mono PCM WAV for ASR and audio peak analysis."""
     wav_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-i", str(video_path),
+        "-vn", "-ac", "1", "-ar", "16000",
+    ]
+    if preprocess_speech:
+        cmd.extend(["-af", "highpass=f=85,lowpass=f=7500"])
+    cmd.extend(["-c:a", "pcm_s16le", str(wav_path)])
     subprocess.run(
-        [
-            "ffmpeg", "-y", "-i", str(video_path),
-            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-            str(wav_path),
-        ],
+        cmd,
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -180,11 +261,86 @@ def _load_wav_float32(wav_path: Path) -> tuple[np.ndarray, int]:
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0, rate
 
 
+def compute_voice_activity_bins(
+    audio: np.ndarray,
+    sample_rate: int,
+    bin_sec: float = 1.0,
+) -> list[float]:
+    """Compute per-bin human speech ratio (0.0..1.0) via Silero VAD ONNX with speech-band fallback."""
+    samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if samples.size == 0 or sample_rate <= 0:
+        return []
+    step = max(1, int(sample_rate * bin_sec))
+    bin_ranges = [
+        (idx, min(samples.size, idx + step))
+        for idx in range(0, samples.size, step)
+        if min(samples.size, idx + step) - idx >= step // 4
+    ]
+    if not bin_ranges:
+        return []
+
+    try:
+        from faster_whisper.vad import get_speech_timestamps
+
+        if sample_rate == 16000:
+            vad_audio = samples
+            scale = 1.0
+        else:
+            target_len = max(1, int(round(samples.size * 16000.0 / float(sample_rate))))
+            x_old = np.linspace(0.0, 1.0, samples.size, dtype=np.float32)
+            x_new = np.linspace(0.0, 1.0, target_len, dtype=np.float32)
+            vad_audio = np.interp(x_new, x_old, samples).astype(np.float32)
+            scale = float(sample_rate) / 16000.0
+
+        segments = get_speech_timestamps(vad_audio, sampling_rate=16000)
+        spans = [
+            (float(seg["start"]) * scale, float(seg["end"]) * scale)
+            for seg in segments
+            if seg.get("end", 0) > seg.get("start", 0)
+        ]
+        ratios: list[float] = []
+        for b_start, b_end in bin_ranges:
+            b_len = float(max(1, b_end - b_start))
+            overlap = 0.0
+            for s_start, s_end in spans:
+                if s_end <= b_start:
+                    continue
+                if s_start >= b_end:
+                    break
+                overlap += max(0.0, min(float(b_end), s_end) - max(float(b_start), s_start))
+            ratios.append(max(0.0, min(1.0, overlap / b_len)))
+        return ratios
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Fallback: 300-3400Hz speech-band energy ratio vs full-band power
+    ratios = []
+    for b_start, b_end in bin_ranges:
+        chunk = samples[b_start:b_end]
+        rms = float(np.sqrt(np.mean(chunk ** 2)))
+        if rms < 1e-4:
+            ratios.append(0.0)
+            continue
+        spec = np.abs(np.fft.rfft(chunk))
+        power = spec ** 2
+        total_pow = float(np.sum(power))
+        if total_pow <= 1e-12:
+            ratios.append(0.0)
+            continue
+        freqs = np.fft.rfftfreq(chunk.size, d=1.0 / float(sample_rate))
+        speech_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+        ratio = float(np.sum(power[speech_mask])) / total_pow
+        ratios.append(max(0.0, min(1.0, ratio)))
+    return ratios
+
+
 def compute_audio_bins(wav_path: Path, bin_sec: float = 1.0) -> list[dict[str, float]]:
-    """Compute per-second RMS dBFS and spectral centroid from 16kHz mono WAV."""
+    """Compute per-second RMS dBFS, spectral centroid, and Silero VAD voice ratio from 16kHz mono WAV."""
     samples, rate = _load_wav_float32(wav_path)
+    voice_ratios = compute_voice_activity_bins(samples, rate, bin_sec=bin_sec)
     step = max(1, int(rate * bin_sec))
     bins: list[dict[str, float]] = []
+    bin_idx = 0
     for idx in range(0, len(samples), step):
         chunk = samples[idx : idx + step]
         if len(chunk) < step // 4:
@@ -194,12 +350,487 @@ def compute_audio_bins(wav_path: Path, bin_sec: float = 1.0) -> list[dict[str, f
         spec = np.abs(np.fft.rfft(chunk))
         freqs = np.fft.rfftfreq(len(chunk), d=1.0 / rate)
         centroid = float(np.sum(freqs * spec) / (np.sum(spec) + 1e-9))
+        vr = voice_ratios[bin_idx] if bin_idx < len(voice_ratios) else 0.0
+        bin_idx += 1
         bins.append({
             "t": round(idx / rate, 2),
             "db": round(db, 2),
             "centroid": round(centroid, 1),
+            "voice_ratio": round(float(vr), 3),
         })
     return bins
+
+
+_OCR_UI_STOPWORDS: frozenset[str] = frozenset({
+    "back", "gift", "view", "none", "shop", "menu", "live", "more", "next",
+    "play", "stop", "exit", "time", "game", "chat", "code", "free", "part",
+    "your", "this", "that", "with", "from", "will", "item", "bundle", "career",
+    "compete", "about", "support", "creator", "v-bucks", "vbucks", "local",
+    "accept", "decline", "party", "join", "request", "quests", "locker",
+    "passes", "discover", "settings", "friends", "online", "offline", "ready",
+    "cancel", "select", "equip", "equipped", "purchase", "owned", "limited",
+    "open", "close", "save", "load", "skip", "send", "like", "want", "wants",
+    "would", "even", "give", "money", "sucks", "aint", "getting", "shouldve",
+    "been", "named", "skin", "have", "just", "what", "when", "where", "here",
+    "there", "they", "them", "their", "very", "much", "some", "only", "over",
+    "into", "also", "then", "than", "were", "such", "make", "take", "come",
+    "know", "good", "well", "look", "wait", "true", "false", "null", "auto",
+    "high", "medium", "normal", "default", "custom", "video", "audio", "stream",
+    "clips", "clip", "watch", "follow", "subscribe", "share", "official",
+})
+
+_COMMON_CHAT_STOPWORDS: frozenset[str] = _OCR_UI_STOPWORDS | frozenset({
+    "about", "after", "again", "still", "never", "always", "really", "actually",
+    "literally", "brooo", "lmaoo", "lmaooo", "crazy", "insane", "funny", "going",
+    "gonna", "wanna", "gotta", "think", "right", "wrong", "please", "thank",
+    "thanks", "sorry", "hello", "world", "people", "someone", "everyone",
+    "nothing", "something", "anything", "everything", "because", "before",
+    "between", "through", "during", "without", "within", "around", "under",
+    "maybe", "never", "first", "second", "third", "could", "should", "might",
+    "being", "doing", "saying", "talking", "playing", "watching", "looking",
+    "trying", "getting", "making", "taking", "coming", "going", "having",
+})
+
+_TINY_STOPWORDS: frozenset[str] = frozenset({
+    "a", "an", "am", "as", "at", "be", "by", "do", "go", "he", "hi", "if",
+    "in", "is", "it", "me", "my", "no", "of", "oh", "ok", "on", "or", "so",
+    "to", "uh", "um", "up", "us", "we", "yo",
+    "and", "are", "but", "can", "did", "for", "get", "got", "had", "has",
+    "her", "hey", "him", "his", "how", "its", "let", "man", "not", "now",
+    "off", "one", "our", "out", "put", "saw", "say", "see", "she", "the",
+    "too", "try", "two", "was", "way", "who", "why", "yes", "yet", "you",
+    "lets", "let's", "with", "this", "that", "from", "have", "deal", "into",
+    "they", "them", "then", "than", "just", "like", "what", "when", "your",
+    "dont", "don't", "cant", "can't", "wont", "won't", "aint", "ain't",
+    "bro", "bruh", "chat", "guys", "yeah", "wait", "hold", "here", "there",
+})
+
+_OCR_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9'/_-]{2,}[A-Za-z0-9]")
+_REPEAT_CHAR_RE = re.compile(r"(.)\1{3,}", re.IGNORECASE)
+_EDGE_PUNCT_RE = re.compile(r"^([^\w]*)(.*?)([^\w]*)$")
+
+
+def _casing_rank(token: str) -> int:
+    """Rank token casing quality: CamelCase (3) > TitleCase (2) > ALLCAPS (1) > other (0)."""
+    letters = [c for c in token if c.isalpha()]
+    if not letters:
+        return 0
+    has_upper = any(c.isupper() for c in letters)
+    has_lower = any(c.islower() for c in letters)
+    if has_upper and has_lower:
+        if any(c.isupper() for c in letters[1:]):
+            return 3  # CamelCase / mixed proper noun (IShowFlip, IShowSpeed, YouTube)
+        if letters[0].isupper():
+            return 2  # TitleCase
+        return 2
+    if has_upper:
+        return 1  # ALLCAPS
+    return 0
+
+
+def _pick_best_casing(existing: str, candidate: str) -> str:
+    if _casing_rank(candidate) > _casing_rank(existing):
+        return candidate
+    return existing
+
+
+def _clean_ocr_token(raw: str) -> str | None:
+    tok = raw.strip("'/_-")
+    if "/" in tok:
+        parts = [p for p in tok.split("/") if p]
+        if len(parts) == 2 and all(p.isalpha() and len(p) >= 2 for p in parts):
+            tok = "".join(parts)
+        else:
+            return None
+    tok = tok.strip("'_-")
+    if len(tok) < 4 or len(tok) > 32:
+        return None
+    alpha_cnt = sum(1 for c in tok if c.isalpha())
+    if alpha_cnt < 3 or (alpha_cnt / len(tok)) < 0.6:
+        return None
+    if _REPEAT_CHAR_RE.search(tok):
+        return None
+    low = tok.lower()
+    if low in _OCR_UI_STOPWORDS:
+        return None
+    return tok
+
+
+def extract_screen_vocab(
+    video_path: Path,
+    start: float = 0.0,
+    duration: float | None = None,
+    max_frames: int = 4,
+) -> list[str]:
+    """Sample frames evenly and run tesseract --psm 11 to harvest HUD/screen proper nouns."""
+    if max_frames <= 0 or not video_path.exists() or video_path.suffix.lower() == ".wav":
+        return []
+    if not shutil.which("tesseract"):
+        return []
+    try:
+        import cv2
+    except ImportError:
+        return []
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        cap.release()
+        return []
+
+    best_form: dict[str, str] = {}
+    counts: Counter[str] = Counter()
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        total_dur = (frame_count / fps) if (fps > 0.0 and frame_count > 0) else 0.0
+        eff_start = max(0.0, float(start))
+        if duration is not None and duration > 0.0:
+            eff_end = min(total_dur, eff_start + float(duration)) if total_dur > 0.0 else eff_start + float(duration)
+        else:
+            eff_end = total_dur
+        if eff_end <= eff_start:
+            return []
+
+        timestamps = [
+            eff_start + (eff_end - eff_start) * ((i + 0.5) / float(max_frames))
+            for i in range(max_frames)
+        ]
+        for ts in timestamps:
+            if fps > 0.0 and frame_count > 0:
+                f_idx = min(max(0, int(round(ts * fps))), frame_count - 1)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            else:
+                cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            ok_enc, buf = cv2.imencode(".png", frame)
+            if not ok_enc:
+                continue
+            try:
+                res = subprocess.run(
+                    ["tesseract", "stdin", "stdout", "--psm", "11"],
+                    input=buf.tobytes(),
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            if res.returncode != 0 or not res.stdout:
+                continue
+            text = res.stdout.decode("utf-8", errors="ignore")
+            frame_seen: set[str] = set()
+            for raw_tok in _OCR_TOKEN_RE.findall(text):
+                cleaned = _clean_ocr_token(raw_tok)
+                if cleaned is None:
+                    continue
+                # Prefer CamelCase / ALLCAPS / TitleCase HUD tokens over lowercase chat/sentence words
+                if _casing_rank(cleaned) == 0:
+                    continue
+                key = cleaned.lower()
+                best_form[key] = _pick_best_casing(best_form[key], cleaned) if key in best_form else cleaned
+                if key not in frame_seen:
+                    counts[key] += 1
+                    frame_seen.add(key)
+    finally:
+        cap.release()
+
+    ranked = sorted(
+        best_form.keys(),
+        key=lambda k: (-_casing_rank(best_form[k]), -counts[k], -len(best_form[k]), k),
+    )
+    return [best_form[k] for k in ranked]
+
+
+def _extract_metadata_terms(info_json: Path | None) -> list[str]:
+    if info_json is None or not info_json.exists():
+        return []
+    try:
+        data = json.loads(info_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    raw_texts: list[str] = []
+    for key in ("uploader", "channel", "title"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_texts.append(val.strip())
+    tags = data.get("tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            if isinstance(tag, str) and tag.strip():
+                raw_texts.append(tag.strip())
+
+    terms: dict[str, str] = {}
+    for text in raw_texts:
+        # Keep short clean single-token channel/tag names directly
+        if " " not in text and 4 <= len(text) <= 32 and any(c.isalpha() for c in text):
+            cleaned = _clean_ocr_token(text)
+            if cleaned is not None:
+                k = cleaned.lower()
+                terms[k] = _pick_best_casing(terms[k], cleaned) if k in terms else cleaned
+        for raw_tok in _OCR_TOKEN_RE.findall(text):
+            cleaned = _clean_ocr_token(raw_tok)
+            if cleaned is None or cleaned.lower() in _COMMON_CHAT_STOPWORDS:
+                continue
+            if _casing_rank(cleaned) == 0 and len(cleaned) < 6:
+                continue
+            k = cleaned.lower()
+            terms[k] = _pick_best_casing(terms[k], cleaned) if k in terms else cleaned
+    return list(terms.values())
+
+
+def _extract_chat_glossary_terms(chat_messages: list[dict[str, Any]] | None) -> list[str]:
+    if not chat_messages:
+        return []
+    counts: Counter[str] = Counter()
+    best_form: dict[str, str] = {}
+    for msg in chat_messages:
+        if not isinstance(msg, dict):
+            continue
+        author = str(msg.get("author", "") or "").strip().lower()
+        text = str(msg.get("text", "") or "")
+        if author in BOT_AUTHORS or not text or text.strip().startswith("!"):
+            continue
+        for raw_tok in _OCR_TOKEN_RE.findall(text):
+            tok = raw_tok.strip("'/_-")
+            if "/" in tok or len(tok) < 5 or len(tok) > 32:
+                continue
+            if not any(c.isalpha() for c in tok) or _REPEAT_CHAR_RE.search(tok):
+                continue
+            low = tok.lower()
+            if low in _COMMON_CHAT_STOPWORDS or low in _HYPE_WORD_TOKENS:
+                continue
+            counts[low] += 1
+            best_form[low] = _pick_best_casing(best_form[low], tok) if low in best_form else tok
+
+    repeated = [k for k, cnt in counts.items() if cnt >= 2]
+    repeated.sort(key=lambda k: (-counts[k], -_casing_rank(best_form[k]), k))
+    return [best_form[k] for k in repeated]
+
+
+def harvest_asr_glossary(
+    video_path: Path | None = None,
+    *,
+    info_json: Path | None = None,
+    chat_messages: list[dict[str, Any]] | None = None,
+    extra_hotwords: Sequence[str] = (),
+    ocr_vocab: bool = True,
+    start: float = 0.0,
+    duration: float | None = None,
+) -> list[str]:
+    """Harvest deduplicated ASR glossary (extra hotwords + metadata + chat + screen OCR), capped at 40 terms."""
+    best_form: dict[str, str] = {}
+    priority: dict[str, int] = {}
+
+    def _add(term: str, prio: int) -> None:
+        cleaned = term.strip()
+        if len(cleaned) < 2 or len(cleaned) > 40:
+            return
+        key = cleaned.lower()
+        if key not in best_form:
+            best_form[key] = cleaned
+            priority[key] = prio
+        else:
+            best_form[key] = _pick_best_casing(best_form[key], cleaned)
+            if prio < priority[key]:
+                priority[key] = prio
+
+    for hw in extra_hotwords:
+        if isinstance(hw, str):
+            _add(hw, 0)
+
+    for term in _extract_metadata_terms(info_json):
+        _add(term, 1)
+
+    if ocr_vocab and video_path is not None and video_path.suffix.lower() != ".wav":
+        for term in extract_screen_vocab(video_path, start=start, duration=duration):
+            _add(term, 2)
+
+    for term in _extract_chat_glossary_terms(chat_messages):
+        _add(term, 3)
+
+    ordered = sorted(
+        best_form.keys(),
+        key=lambda k: (priority[k], -_casing_rank(best_form[k]), -len(best_form[k]), k),
+    )
+    return [best_form[k] for k in ordered[:40]]
+
+
+def _alpha_norm(text: str) -> str:
+    return "".join(c for c in text.lower() if c.isalnum())
+
+
+def _phonetic_key(text: str) -> str:
+    """Lightweight consonant/phonetic skeleton for proper-noun fuzzy matching (e.g. isoflip == ishowflip)."""
+    s = "".join(c for c in text.lower() if c.isalpha())
+    if not s:
+        return ""
+    s = s.replace("ph", "f").replace("sh", "s").replace("ch", "s").replace("zh", "s")
+    s = s.replace("ck", "k").replace("qu", "k").replace("c", "k").replace("q", "k")
+    s = s.replace("x", "ks").replace("z", "s")
+    # Preserve leading vowel/consonant, drop interior vowels and weak glides (h/w)
+    out = [s[0]]
+    for ch in s[1:]:
+        if ch in "aeiouyhw":
+            continue
+        if ch != out[-1]:
+            out.append(ch)
+    return "".join(out)
+
+
+def _split_edge_punct(word: str) -> tuple[str, str, str]:
+    m = _EDGE_PUNCT_RE.match(word)
+    if not m:
+        return "", word, ""
+    return m.group(1), m.group(2), m.group(3)
+
+
+def _best_glossary_match(
+    cand_norm: str,
+    entries: list[tuple[str, str, str, int]],
+    *,
+    is_bigram: bool,
+    has_tiny_stopword: bool,
+) -> str | None:
+    if len(cand_norm) < 5:
+        return None
+    cand_phon = _phonetic_key(cand_norm)
+    best_term: str | None = None
+    best_rank: tuple[float, float, int] = (0.0, 0.0, -1)
+
+    for term, g_norm, g_phon, case_rank in entries:
+        if cand_norm == g_norm:
+            rank = (2.0, 1.0, case_rank)
+            if rank > best_rank:
+                best_rank = rank
+                best_term = term
+            continue
+
+        min_len = min(len(cand_norm), len(g_norm))
+        max_len = max(len(cand_norm), len(g_norm))
+        if max_len - min_len > max(3, int(len(g_norm) * 0.4)) or (min_len / float(max_len)) < 0.65:
+            continue
+        # Shared prefix or 2-char suffix guard to prevent unrelated matches
+        if cand_norm[0] != g_norm[0] and cand_norm[-2:] != g_norm[-2:]:
+            continue
+
+        seq_sim = SequenceMatcher(None, cand_norm, g_norm).ratio()
+        if seq_sim < 0.68:
+            continue
+        phon_sim = SequenceMatcher(None, cand_phon, g_phon).ratio() if (cand_phon and g_phon) else 0.0
+        blended = 0.55 * seq_sim + 0.45 * phon_sim
+
+        if len(g_norm) < 6 and seq_sim < 0.85:
+            continue
+        if is_bigram and has_tiny_stopword:
+            if not (blended >= 0.84 or (phon_sim == 1.0 and seq_sim >= 0.78)):
+                continue
+        elif blended < 0.78:
+            continue
+
+        rank = (blended, seq_sim, case_rank)
+        if rank > best_rank:
+            best_rank = rank
+            best_term = term
+
+    return best_term
+
+
+def correct_transcript_words(
+    words: list[WordTiming],
+    glossary: Sequence[str],
+) -> list[WordTiming]:
+    """Post-ASR phonetic/fuzzy proper-noun fixer using harvested glossary terms (2-word bigrams + single words)."""
+    if not words or not glossary:
+        return list(words)
+
+    dedup: dict[str, str] = {}
+    for raw in glossary:
+        if not isinstance(raw, str):
+            continue
+        term = raw.strip()
+        g_norm = _alpha_norm(term)
+        if len(g_norm) < 5:
+            continue
+        if g_norm in _TINY_STOPWORDS or (g_norm in _OCR_UI_STOPWORDS and _casing_rank(term) < 3):
+            continue
+        dedup[g_norm] = _pick_best_casing(dedup[g_norm], term) if g_norm in dedup else term
+
+    if not dedup:
+        return list(words)
+
+    entries: list[tuple[str, str, str, int]] = [
+        (term, g_norm, _phonetic_key(g_norm), _casing_rank(term))
+        for g_norm, term in dedup.items()
+    ]
+    entries.sort(key=lambda e: (-e[3], -len(e[1]), e[1]))
+
+    out: list[WordTiming] = []
+    n = len(words)
+    i = 0
+    while i < n:
+        w1 = words[i]
+        lead1, core1, trail1 = _split_edge_punct(w1.word)
+        core1_low = core1.lower()
+
+        # 1. Check 2-word consecutive bigram merge first (e.g. "ISO" + "FLIP!" -> "IShowFlip!")
+        if i + 1 < n and not any(ch in trail1 for ch in ".?!"):
+            w2 = words[i + 1]
+            if (w2.start - w1.end) <= 0.35:
+                lead2, core2, trail2 = _split_edge_punct(w2.word)
+                if core1 and core2 and not lead2:
+                    joined_norm = _alpha_norm(core1 + core2)
+                    core2_low = core2.lower()
+                    has_tiny = (core1_low in _TINY_STOPWORDS) or (core2_low in _TINY_STOPWORDS)
+                    # Extra guard: never merge two tiny stopwords unless exact normalized match
+                    both_tiny = (core1_low in _TINY_STOPWORDS) and (core2_low in _TINY_STOPWORDS)
+                    match = (
+                        dedup.get(joined_norm)
+                        if both_tiny
+                        else _best_glossary_match(
+                            joined_norm,
+                            entries,
+                            is_bigram=True,
+                            has_tiny_stopword=has_tiny,
+                        )
+                    )
+                    if match is not None:
+                        out.append(WordTiming(
+                            start=w1.start,
+                            end=max(w1.end, w2.end),
+                            word=f"{lead1}{match}{trail2}",
+                            prob=round(min(w1.prob, w2.prob), 3),
+                        ))
+                        i += 2
+                        continue
+
+        # 2. Single-word phonetic/fuzzy fix
+        if core1 and core1_low not in _TINY_STOPWORDS:
+            single_norm = _alpha_norm(core1)
+            match = _best_glossary_match(
+                single_norm,
+                entries,
+                is_bigram=False,
+                has_tiny_stopword=False,
+            )
+            if match is not None and match != core1:
+                out.append(WordTiming(
+                    start=w1.start,
+                    end=w1.end,
+                    word=f"{lead1}{match}{trail1}",
+                    prob=w1.prob,
+                ))
+                i += 1
+                continue
+
+        out.append(w1)
+        i += 1
+
+    return out
 
 
 def merge_subwords(words: list[WordTiming]) -> list[WordTiming]:
@@ -232,8 +863,10 @@ def transcribe_audio(
     no_speech_threshold: float = 0.6,
     avg_logprob_min: float = -0.8,
     asr_config: AsrConfig | None = None,
+    hotwords: Sequence[str] = (),
+    initial_prompt: str | None = None,
 ) -> list[WordTiming]:
-    """Run faster-whisper with Silero VAD and confidence filtering, then free VRAM."""
+    """Run faster-whisper with Silero VAD, hotword biasing, and glossary post-correction, then free VRAM."""
     from faster_whisper import WhisperModel
 
     if asr_config is not None:
@@ -247,6 +880,7 @@ def transcribe_audio(
         avg_logprob_min = asr_config.avg_logprob_min
 
     device, compute_type = resolve_whisper_device(device, compute_type)
+    clean_hotwords = [h.strip() for h in hotwords if isinstance(h, str) and h.strip()]
 
     audio_np, _ = _load_wav_float32(wav_path)
     words: list[WordTiming] = []
@@ -259,6 +893,13 @@ def transcribe_audio(
             "no_speech_threshold": no_speech_threshold,
             "condition_on_previous_text": False,
         }
+        if clean_hotwords:
+            kwargs["hotwords"] = " ".join(clean_hotwords[:30])
+            if initial_prompt is None:
+                kwargs["initial_prompt"] = ", ".join(clean_hotwords[:20])
+        if initial_prompt is not None:
+            kwargs["initial_prompt"] = initial_prompt
+
         try:
             from faster_whisper import BatchedInferencePipeline
 
@@ -266,7 +907,22 @@ def transcribe_audio(
             segments_iter, _ = batched.transcribe(audio_np, batch_size=8, **kwargs)
             return list(segments_iter)
         except (ImportError, TypeError):
+            pass
+
+        try:
             segments_iter, _ = active_model.transcribe(audio_np, **kwargs)
+            return list(segments_iter)
+        except TypeError:
+            fallback_kwargs = dict(kwargs)
+            if "hotwords" in fallback_kwargs:
+                fallback_kwargs.pop("hotwords", None)
+                try:
+                    segments_iter, _ = active_model.transcribe(audio_np, **fallback_kwargs)
+                    return list(segments_iter)
+                except TypeError:
+                    pass
+            fallback_kwargs.pop("initial_prompt", None)
+            segments_iter, _ = active_model.transcribe(audio_np, **fallback_kwargs)
             return list(segments_iter)
 
     try:
@@ -319,7 +975,10 @@ def transcribe_audio(
         if model is not None:
             del model
         gc.collect()
-    return merge_subwords(words)
+    merged = merge_subwords(words)
+    if clean_hotwords:
+        merged = correct_transcript_words(merged, clean_hotwords)
+    return merged
 
 
 def load_yt_heatmap(info_json_path: Path, lag_shift_sec: float = 4.0) -> list[dict[str, float]]:
@@ -327,21 +986,7 @@ def load_yt_heatmap(info_json_path: Path, lag_shift_sec: float = 4.0) -> list[di
     if not info_json_path.exists():
         return []
     data: dict[str, Any] = json.loads(info_json_path.read_text(encoding="utf-8"))
-    raw = data.get("heatmap") or []
-    shifted: list[dict[str, float]] = []
-    for item in raw:
-        raw_start = float(item["start_time"])
-        raw_end = float(item["end_time"])
-        start_time = max(0.0, round(raw_start - lag_shift_sec, 2))
-        end_time = max(start_time, round(raw_end - lag_shift_sec, 2))
-        t_mid = max(0.0, round((raw_start + raw_end) * 0.5 - lag_shift_sec, 2))
-        shifted.append({
-            "t": t_mid,
-            "start": start_time,
-            "end": end_time,
-            "value": float(item.get("value", 0.0)),
-        })
-    return shifted
+    return _parse_heatmap_items(data.get("heatmap"), lag_shift_sec=lag_shift_sec)
 
 
 def find_chat_file(source: Path, explicit_chat: str = "") -> Path | None:
@@ -649,6 +1294,10 @@ def load_or_extract_signals(
     asr_config: AsrConfig | None = None,
     detection_config: DetectionConfig | None = None,
     force: bool = False,
+    extra_hotwords: Sequence[str] = (),
+    ocr_vocab: bool = True,
+    info_json: Path | None = None,
+    chat_messages: list[dict[str, Any]] | None = None,
 ) -> tuple[VideoMeta, list[float], list[dict[str, float]], list[WordTiming]]:
     """Load cached signals from work_dir if source mtime/size and stage stamp match, else extract and cache."""
     stat = source.stat()
@@ -660,6 +1309,23 @@ def load_or_extract_signals(
     eff_compute_type = asr_config.compute_type if asr_config is not None else AsrConfig.compute_type
     min_scene_len = detection_config.min_scene_len if detection_config is not None else 30
     scene_threshold = detection_config.scene_threshold if detection_config is not None else 3.0
+    eff_info_json = info_json
+    if eff_info_json is None:
+        sibling_info = source.with_suffix(".info.json")
+        if sibling_info.exists():
+            eff_info_json = sibling_info
+
+    glossary: list[str] = []
+    if not effective_no_asr:
+        glossary = harvest_asr_glossary(
+            source,
+            info_json=eff_info_json,
+            chat_messages=chat_messages,
+            extra_hotwords=extra_hotwords,
+            ocr_vocab=ocr_vocab,
+        )
+    hotwords_hash = stage_hash({"glossary": glossary, "ocr_vocab": bool(ocr_vocab)})
+
     asr_tag = "noasr" if effective_no_asr else effective_model.replace("/", "_")
     cache_path = work_dir / f"{source.stem}_{asr_tag}_signals.json"
     fp = source_fingerprint(str(source), source)
@@ -673,6 +1339,7 @@ def load_or_extract_signals(
         "compute_type": eff_compute_type,
         "min_scene_len": min_scene_len,
         "scene_threshold": scene_threshold,
+        "hotwords": hotwords_hash,
     })
     stamp = {} if force else load_stamp(work_dir, source.stem)
     stamp_ok = (not stamp.get("stages")) or stamp_matches(stamp, "signals", sig_digest)
@@ -715,7 +1382,16 @@ def load_or_extract_signals(
     )
     if wav_path is not None:
         audio_bins = compute_audio_bins(wav_path)
-        words = [] if effective_no_asr else transcribe_audio(wav_path, model_size=effective_model, asr_config=asr_config)
+        words = (
+            []
+            if effective_no_asr
+            else transcribe_audio(
+                wav_path,
+                model_size=effective_model,
+                asr_config=asr_config,
+                hotwords=glossary,
+            )
+        )
     else:
         audio_bins = []
         words = []

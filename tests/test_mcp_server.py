@@ -142,9 +142,9 @@ def test_mcp_get_config_redacts_api_keys_and_tool_annotations(tmp_path: Path) ->
         assert set(tools.keys()) == {
             "get_version", "check_health", "get_config", "list_styles", "list_recordings",
             "get_job_status", "list_jobs", "cancel_job",
-            "detect_highlights", "submit_clip_job", "render_segment",
+            "detect_highlights", "submit_clip_job", "render_segment", "inspect_audio",
         }
-        for ro_local in ("get_version", "check_health", "get_config", "list_styles", "list_recordings", "get_job_status", "list_jobs"):
+        for ro_local in ("get_version", "check_health", "get_config", "list_styles", "list_recordings", "get_job_status", "list_jobs", "inspect_audio"):
             ann = tools[ro_local].annotations
             assert ann is not None
             assert ann.read_only_hint is True
@@ -397,7 +397,7 @@ def test_mcp_schema_descriptions_and_resources(tmp_path: Path) -> None:
 
     try:
         tools, resources, prompts, guide_items, qguide_items, conf_items, qconf_items = asyncio.run(_inspect())
-        assert len(tools) == 11
+        assert len(tools) == 12
         for tool in tools:
             assert tool.description and tool.description.strip()
             props = (tool.input_schema or {}).get("properties", {})
