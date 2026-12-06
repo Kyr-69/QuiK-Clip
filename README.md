@@ -1,4 +1,4 @@
-<!-- mcp-name: io.github.kyr-69/quik-clip-mcp -->
+<!-- mcp-name: io.github.kyrdevv/quik-clip-mcp -->
 
 <p align="center">
   <img src="assets/banner.svg" alt="QuiK-Clip — Automated 16:9 to 9:16 Short-Form Clipper" width="100%" />
@@ -6,13 +6,13 @@
 
 <p align="center">
   <a href="https://pypi.org/project/quik-clip-mcp/"><img src="https://img.shields.io/pypi/v/quik-clip-mcp?style=flat-square&color=FF0033&label=PyPI" alt="PyPI" /></a>
-  <a href="https://github.com/Kyr-69/QuiK-Clip/releases/latest"><img src="https://img.shields.io/github/v/release/Kyr-69/QuiK-Clip?style=flat-square&color=18181B&label=Release" alt="Release" /></a>
+  <a href="https://github.com/kyrdevv/QuiK-Clip/releases/latest"><img src="https://img.shields.io/github/v/release/kyrdevv/QuiK-Clip?style=flat-square&color=18181B&label=Release" alt="Release" /></a>
   <img src="https://img.shields.io/badge/Python-3.12%2B-18181B?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
   <img src="https://img.shields.io/badge/FFmpeg-NVENC%20%C2%B7%20VideoToolbox%20%C2%B7%20AMF%20%C2%B7%20QSV%20%C2%B7%20VAAPI-18181B?style=flat-square&logo=ffmpeg&logoColor=007808" alt="FFmpeg" />
   <img src="https://img.shields.io/badge/YOLOv11-ByteTrack%2060Hz-18181B?style=flat-square&logoColor=white" alt="YOLOv11" />
   <img src="https://img.shields.io/badge/MCP-12%20Tools%20%7C%20FastMCP-9146FF?style=flat-square" alt="MCP Server" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181B?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/Kyr-69/QuiK-Clip/stargazers"><img src="https://img.shields.io/github/stars/Kyr-69/QuiK-Clip?style=flat-square&logo=github&color=18181B" alt="GitHub Stars" /></a>
+  <a href="https://github.com/kyrdevv/QuiK-Clip/stargazers"><img src="https://img.shields.io/github/stars/kyrdevv/QuiK-Clip?style=flat-square&logo=github&color=18181B" alt="GitHub Stars" /></a>
 </p>
 
 <p align="center">
@@ -26,11 +26,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">
-    <img src="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo.gif" alt="QuiK-Clip Before & After Demo — 16:9 Raw Stream VOD to 9:16 Vertical Short with 60Hz Tracking, Facecam PiP, and Karaoke Captions" width="100%" />
+  <a href="https://github.com/kyrdevv/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">
+    <img src="https://github.com/kyrdevv/QuiK-Clip/releases/download/showcase-clips/demo.gif" alt="QuiK-Clip Before & After Demo — 16:9 Raw Stream VOD to 9:16 Vertical Short with 60Hz Tracking, Facecam PiP, and Karaoke Captions" width="100%" />
   </a>
   <br />
-  <sub><em>16:9 raw stream VOD &rarr; 9:16 post-ready Short in one local command (<a href="https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">watch HD MP4 with audio</a> &nbsp;·&nbsp; <a href="https://quik-clip-rho.vercel.app/">try all 4 styles live</a>).</em></sub>
+  <sub><em>16:9 raw stream VOD &rarr; 9:16 post-ready Short in one local command (<a href="https://github.com/kyrdevv/QuiK-Clip/releases/download/showcase-clips/demo-before-after.mp4">watch HD MP4 with audio</a> &nbsp;·&nbsp; <a href="https://quik-clip-rho.vercel.app/">try all 4 styles live</a>).</em></sub>
 </p>
 
 <p align="center">
@@ -90,7 +90,7 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
 | [CHANGELOG.md](CHANGELOG.md) | Release notes for QuiK-Clip v3.2.0 and v3.0.0 |
 | [AGENTS.md](AGENTS.md) | Concise cold-start reference for AI coding agents (module map, run/verify commands, hard invariants) |
 | [agents/clippy.md](agents/clippy.md) | Portable Clippy specialist agent (9:16 clipping workflow, framing/audio guardrails, visual/technical QA checklist) |
-| [server.json](server.json) / [.mcp.json](.mcp.json) | Official MCP Registry manifest (`io.github.kyr-69/quik-clip-mcp`) and zero-clone `uvx quik-clip-mcp` config |
+| [server.json](server.json) / [.mcp.json](.mcp.json) | Official MCP Registry manifest (`io.github.kyrdevv/quik-clip-mcp`) and zero-clone `uvx quik-clip-mcp` config |
 | [skills/quik-clip/SKILL.md](skills/quik-clip/SKILL.md) | Bundled agent skill + Claude Code / Codex plugin marketplace manifests (`.claude-plugin/plugin.json`) |
 | [Dockerfile](Dockerfile) | Slim self-hosted container running `quik-clip-mcp` over Streamable HTTP with `/health` |
 | [config.example.json](config.example.json) | 9-section config template (`detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `server`) |
@@ -144,7 +144,7 @@ quik-clip clean --max-age-days 7 --dry-run
 <summary>Install from source (development)</summary>
 
 ```bash
-git clone https://github.com/Kyr-69/QuiK-Clip.git
+git clone https://github.com/kyrdevv/QuiK-Clip.git
 cd QuiK-Clip
 uv sync
 cp config.example.json config.json   # optional local overrides (gitignored)
@@ -351,7 +351,7 @@ Connect remote MCP clients to `https://clip.example.com/mcp` with header `Author
 
 ## Static Website (`web/`)
 
-Live interactive 4-style studio showcase: **[https://quik-clip-rho.vercel.app/](https://quik-clip-rho.vercel.app/)** (deployed on Vercel; HQ 1080x1920@30fps showcase clips stream from the [`showcase-clips`](https://github.com/Kyr-69/QuiK-Clip/releases/tag/showcase-clips) GitHub Release so `git clone` stays lightweight).
+Live interactive 4-style studio showcase: **[https://quik-clip-rho.vercel.app/](https://quik-clip-rho.vercel.app/)** (deployed on Vercel; HQ 1080x1920@30fps showcase clips stream from the [`showcase-clips`](https://github.com/kyrdevv/QuiK-Clip/releases/tag/showcase-clips) GitHub Release so `git clone` stays lightweight).
 
 The React 19 + Vite + Tailwind CSS v4 + TypeScript source lives in [`web/`](web/):
 
@@ -385,5 +385,5 @@ QuiK-Clip builds on and draws inspiration from these open-source projects:
 
 ## License
 
-Released under the [MIT License](LICENSE) — Copyright (c) 2026 Kyr-69.
+Released under the [MIT License](LICENSE) — Copyright (c) 2026 kyrdevv.
 

@@ -41,8 +41,8 @@ export interface McpToolSpec {
 }
 
 export const PACKAGE_VERSION = '3.2.0';
-export const GITHUB_URL = 'https://github.com/Kyr-69/QuiK-Clip';
-export const SHOWCASE_CDN = 'https://github.com/Kyr-69/QuiK-Clip/releases/download/showcase-clips';
+export const GITHUB_URL = 'https://github.com/kyrdevv/QuiK-Clip';
+export const SHOWCASE_CDN = 'https://github.com/kyrdevv/QuiK-Clip/releases/download/showcase-clips';
 
 export const REFRAME_MODES: ReframeModeSpec[] = [
   {
@@ -189,7 +189,7 @@ quik-clip check --json`
 claude mcp add quik-clip -- uvx quik-clip-mcp
 
 # Or install directly from GitHub Release v3.2.0
-claude mcp add quik-clip -- uvx --from git+https://github.com/Kyr-69/QuiK-Clip@v3.2.0 quik-clip-mcp`
+claude mcp add quik-clip -- uvx --from git+https://github.com/kyrdevv/QuiK-Clip@v3.2.0 quik-clip-mcp`
   },
   {
     id: 'cursor',

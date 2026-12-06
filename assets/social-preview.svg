@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="QuiK-Clip — Free, local open-source alternative to OpusClip: 16:9 streams &amp; VODs to 9:16 Shorts + 12-tool MCP">
+  <defs>
+    <!-- Viewfinder dot matrix matching banner.svg -->
+    <pattern id="dot-matrix" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.35" fill="#2A2A36"/>
+    </pattern>
+
+    <!-- Soft radial mask fading dots toward edges -->
+    <radialGradient id="dot-fade" cx="56%" cy="50%" r="58%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="68%" stop-color="#FFFFFF" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <mask id="dot-mask">
+      <rect x="0" y="0" width="1280" height="640" fill="url(#dot-fade)"/>
+    </mask>
+
+    <linearGradient id="monitor-sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#17171D"/>
+      <stop offset="100%" stop-color="#0F0F13"/>
+    </linearGradient>
+
+    <linearGradient id="panel-sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#131318"/>
+      <stop offset="100%" stop-color="#101014"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-Bleed Matte Graphite Base (no transparent corners for OG cards) -->
+  <rect x="0" y="0" width="1280" height="640" fill="#0B0B0D"/>
+  <rect x="0" y="0" width="1280" height="640" fill="url(#dot-matrix)" mask="url(#dot-mask)"/>
+
+  <!-- Subtle Hairline Perimeter Frame -->
+  <rect x="1" y="1" width="1278" height="638" fill="none" stroke="#24242E" stroke-width="1.5"/>
+
+  <!-- Left Editorial Typography Column (safe margin >= 72px) -->
+  <g transform="translate(72, 100)">
+    <!-- Eyebrow Metadata Line -->
+    <g transform="translate(0, 0)">
+      <circle cx="5" cy="7" r="8" fill="#FF0033" fill-opacity="0.16"/>
+      <circle cx="5" cy="7" r="4" fill="#FF0033"/>
+      <text x="20" y="12" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14.5" font-weight="500"><tspan fill="#E4E4E7" font-weight="600">v3.2.0</tspan><tspan fill="#3F3F46" dx="9">/</tspan><tspan fill="#A1A1AA" dx="9">MIT Open Source</tspan><tspan fill="#3F3F46" dx="9">/</tspan><tspan fill="#9146FF" font-weight="600" dx="9">PyPI: quik-clip-mcp</tspan></text>
+    </g>
+
+    <!-- Large Brand Mark + Wordmark -->
+    <g transform="translate(0, 50)">
+      <rect x="0" y="4" width="58" height="72" rx="12" fill="#111114" stroke="#F4F4F5" stroke-width="2.6"/>
+      <path d="M21 26 L42 40 L21 54 Z" fill="#FF0033"/>
+      <text x="78" y="66" fill="#F4F4F5" font-family="'Fira Sans', system-ui, -apple-system, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="76" font-weight="700" letter-spacing="-2">QuiK-Clip</text>
+    </g>
+
+    <!-- Punchy 2-Line Tagline -->
+    <g transform="translate(0, 180)">
+      <text x="0" y="0" fill="#F4F4F5" font-family="'Fira Sans', system-ui, -apple-system, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="24.5" font-weight="500">Free, local open-source alternative to OpusClip</text>
+      <text x="0" y="36" fill="#A1A1AA" font-family="'Fira Sans', system-ui, -apple-system, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="21.5" font-weight="400">16:9 streams &amp; VODs → 9:16 Shorts + 12-tool MCP</text>
+    </g>
+
+    <!-- Command Pill -->
+    <g transform="translate(0, 266)">
+      <rect x="0" y="0" width="270" height="54" rx="10" fill="#111114" stroke="#262630" stroke-width="1.25"/>
+      <text x="20" y="34" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18.5" font-weight="500"><tspan fill="#FF0033">$</tspan><tspan fill="#F4F4F5" dx="10">uvx quik-clip-mcp</tspan></text>
+      <rect x="240" y="18" width="9" height="18" rx="1.5" fill="#FF0033" fill-opacity="0.88"/>
+    </g>
+
+    <!-- Bottom Spec Readout Strip (baseline aligned with right monitor footer at y=529.5) -->
+    <g transform="translate(0, 392)">
+      <line x1="0" y1="0" x2="622" y2="0" stroke="#24242C" stroke-width="1.2"/>
+      <text x="0" y="37.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.8" font-weight="500"><tspan fill="#A1A1AA">1080×1920 @ 30fps</tspan><tspan fill="#52525B" dx="7">·</tspan><tspan fill="#A1A1AA" dx="7">-14 LUFS</tspan><tspan fill="#52525B" dx="7">·</tspan><tspan fill="#A1A1AA" dx="7">4 Layouts</tspan><tspan fill="#52525B" dx="7">·</tspan><tspan fill="#A1A1AA" dx="7">12 MCP Tools</tspan><tspan fill="#52525B" dx="7">·</tspan><tspan fill="#A1A1AA" dx="7">Publish Kits</tspan></text>
+    </g>
+  </g>
+
+  <!-- Right NLE 16:9 -> 9:16 Studio Reframe Monitor (safe margin >= 72px) -->
+  <g transform="translate(740, 84)">
+    <!-- Outer NLE Panel -->
+    <rect x="0" y="0" width="468" height="472" rx="16" fill="url(#panel-sheen)" stroke="#262630" stroke-width="1.25"/>
+
+    <!-- Monitor Top Bar -->
+    <line x1="0" y1="46" x2="468" y2="46" stroke="#22222A" stroke-width="1.1"/>
+    <circle cx="22" cy="23" r="4.2" fill="#FF0033"/>
+    <text x="36" y="27.5" fill="#A1A1AA" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500">REFRAME · GREENSCREEN</text>
+    <text x="446" y="27.5" text-anchor="end" fill="#71717A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">00:13:35 → 00:14:05</text>
+
+    <!-- 16:9 Source Canvas + Active 9:16 Crop Viewport -->
+    <g transform="translate(22, 62)">
+      <!-- 16:9 Source Frame (424x238 exact 16:9) -->
+      <rect x="0" y="30" width="424" height="238" rx="10" fill="#0B0B0D" stroke="#24242E" stroke-width="1.2"/>
+      <text x="16" y="58" fill="#52525B" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500">16:9 SOURCE</text>
+
+      <!-- Subtle Safe-Zone Guide Lines inside 16:9 Wings -->
+      <line x1="16" y1="149" x2="114" y2="149" stroke="#1E1E26" stroke-width="1" stroke-dasharray="3 4"/>
+      <line x1="310" y1="149" x2="408" y2="149" stroke="#1E1E26" stroke-width="1" stroke-dasharray="3 4"/>
+
+      <!-- Left & Right Audio/Chat Signal Waveform -->
+      <g fill="#272732">
+        <rect x="16" y="226" width="6" height="22" rx="2"/>
+        <rect x="27" y="210" width="6" height="38" rx="2"/>
+        <rect x="38" y="220" width="6" height="28" rx="2"/>
+        <rect x="49" y="190" width="6" height="58" rx="2" fill="#9146FF" fill-opacity="0.78"/>
+        <rect x="60" y="206" width="6" height="42" rx="2"/>
+        <rect x="71" y="228" width="6" height="20" rx="2"/>
+        <rect x="82" y="212" width="6" height="36" rx="2"/>
+        <rect x="93" y="222" width="6" height="26" rx="2"/>
+        <rect x="104" y="232" width="6" height="16" rx="2"/>
+
+        <rect x="314" y="224" width="6" height="24" rx="2"/>
+        <rect x="325" y="204" width="6" height="44" rx="2"/>
+        <rect x="336" y="184" width="6" height="64" rx="2" fill="#9146FF" fill-opacity="0.82"/>
+        <rect x="347" y="198" width="6" height="50" rx="2"/>
+        <rect x="358" y="216" width="6" height="32" rx="2"/>
+        <rect x="369" y="230" width="6" height="18" rx="2"/>
+        <rect x="380" y="210" width="6" height="38" rx="2"/>
+        <rect x="391" y="222" width="6" height="26" rx="2"/>
+        <rect x="402" y="232" width="6" height="16" rx="2"/>
+      </g>
+
+      <!-- Chat Spike Marker Tag (baseline aligned with 16:9 SOURCE at y=58) -->
+      <g transform="translate(314, 42)">
+        <rect x="0" y="0" width="96" height="24" rx="6" fill="#17171E" stroke="#9146FF" stroke-opacity="0.52" stroke-width="1.1"/>
+        <circle cx="14" cy="12" r="3" fill="#9146FF"/>
+        <text x="24" y="16" fill="#E4E4E7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500">CHAT +4σ</text>
+      </g>
+
+      <!-- Active 9:16 Vertical Crop Window (168x298 exact 9:16, centered at x=128) -->
+      <g transform="translate(128, 0)">
+        <rect x="0" y="0" width="168" height="298" rx="12" fill="url(#monitor-sheen)" stroke="#F4F4F5" stroke-opacity="0.92" stroke-width="1.8"/>
+
+        <!-- Red Viewfinder Corner Ticks -->
+        <g stroke="#FF0033" stroke-width="2.2" stroke-linecap="round" fill="none">
+          <path d="M12 24 L12 12 L24 12"/>
+          <path d="M144 12 L156 12 L156 24"/>
+          <path d="M12 274 L12 286 L24 286"/>
+          <path d="M144 286 L156 286 L156 274"/>
+        </g>
+
+        <!-- Top Hook Banner Mock -->
+        <rect x="24" y="26" width="120" height="22" rx="5" fill="#1F1F28" stroke="#30303C" stroke-width="1"/>
+        <rect x="38" y="34.5" width="92" height="5" rx="2.5" fill="#F4F4F5" fill-opacity="0.88"/>
+
+        <!-- YOLOv11 Subject Track Box -->
+        <rect x="34" y="66" width="100" height="88" rx="6" fill="none" stroke="#9146FF" stroke-width="1.5" stroke-dasharray="5 3.5"/>
+        <rect x="34" y="66" width="44" height="17" rx="3" fill="#9146FF"/>
+        <text x="56" y="78" text-anchor="middle" fill="#FFFFFF" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600">ID:01</text>
+        <!-- Center Track Reticle -->
+        <line x1="78" y1="112" x2="90" y2="112" stroke="#9146FF" stroke-opacity="0.45" stroke-width="1.2"/>
+        <line x1="84" y1="106" x2="84" y2="118" stroke="#9146FF" stroke-opacity="0.45" stroke-width="1.2"/>
+
+        <!-- Karaoke Word-Synced Caption Lane -->
+        <rect x="20" y="176" width="52" height="16" rx="4" fill="#FF0033"/>
+        <rect x="78" y="176" width="70" height="16" rx="4" fill="#F4F4F5" fill-opacity="0.92"/>
+        <rect x="38" y="200" width="92" height="10" rx="3" fill="#71717A" fill-opacity="0.65"/>
+
+        <!-- Bottom-Left Rounded Facecam PiP Cutout -->
+        <rect x="18" y="224" width="56" height="56" rx="10" fill="#181820" stroke="#3F3F4E" stroke-width="1.2"/>
+        <circle cx="46" cy="245" r="9.5" fill="#2E2E3B"/>
+        <path d="M31 271 C31 258 61 258 61 271" fill="#2E2E3B"/>
+
+        <!-- Output Spec Readout inside Monitor -->
+        <text x="116" y="250" text-anchor="middle" fill="#F4F4F5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="600">9:16</text>
+        <text x="116" y="268" text-anchor="middle" fill="#71717A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500">NVENC</text>
+      </g>
+    </g>
+
+    <!-- Mini NLE Clip Timeline Bar -->
+    <g transform="translate(22, 382)">
+      <rect x="0" y="4" width="424" height="6" rx="3" fill="#1B1B22"/>
+      <rect x="128" y="4" width="168" height="6" rx="3" fill="#FF0033" fill-opacity="0.88"/>
+      <rect x="336" y="2" width="4" height="10" rx="1.5" fill="#9146FF"/>
+      <rect x="49" y="2" width="4" height="10" rx="1.5" fill="#9146FF" fill-opacity="0.78"/>
+      <line x1="212" y1="0" x2="212" y2="14" stroke="#F4F4F5" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+
+    <!-- Bottom Telemetry Bar -->
+    <line x1="0" y1="412" x2="468" y2="412" stroke="#22222A" stroke-width="1.1"/>
+    <g transform="translate(22, 426)">
+      <rect x="0" y="0" width="196" height="30" rx="7" fill="#17171E" stroke="#2A2A35" stroke-width="1.1"/>
+      <text x="98" y="19.5" text-anchor="middle" fill="#A1A1AA" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500">.mp4 · .edl · .zip</text>
+
+      <rect x="228" y="0" width="196" height="30" rx="7" fill="#17171E" stroke="#2A2A35" stroke-width="1.1"/>
+      <text x="326" y="19.5" text-anchor="middle" fill="#A1A1AA" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500">DUCK · -14 LUFS</text>
+    </g>
+  </g>
+</svg>

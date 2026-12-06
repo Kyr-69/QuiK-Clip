@@ -8,7 +8,7 @@ Automated 16:9 -> 9:16 vertical short-form clipping pipeline (CLI, offline Local
 - `agents/clippy.md` — Complete self-contained Clippy operator playbook (preflight, env vars, multi-hour VODs, virality scoring, framing/safe-zones, all 4 surfaces, audio QA, troubleshooting, delivery contract).
 - `skills/quik-clip/SKILL.md` — Packaged QuiK-Clip CLI & MCP skill reference.
 - `.claude-plugin/plugin.json` — Plugin manifest wiring `agents/clippy.md`, `skills/quik-clip`, and `.mcp.json`.
-- `.mcp.json` / `server.json` — Zero-clone `uvx quik-clip-mcp` config and official MCP Registry manifest (`io.github.kyr-69/quik-clip-mcp`).
+- `.mcp.json` / `server.json` — Zero-clone `uvx quik-clip-mcp` config and official MCP Registry manifest (`io.github.kyrdevv/quik-clip-mcp`).
 
 ---
 
@@ -39,7 +39,7 @@ Automated 16:9 -> 9:16 vertical short-form clipping pipeline (CLI, offline Local
 ### Showcase Website (`web/`)
 - React 19 + Vite 6 + Tailwind CSS v4 + TypeScript static showcase (`web/src/data/quikClipData.ts` tracks `PACKAGE_VERSION = '3.2.0'`, 4 core modes, pipeline stages, quickstart tabs, and 12 MCP tools).
 - Dev/build: `cd web && npm install && npm run dev` (local preview) / `npm run build` (`tsc -b && vite build` -> `web/dist/`).
-- Media hosting: HQ 1080x1920@30fps showcase MP4s stream from the [`showcase-clips`](https://github.com/Kyr-69/QuiK-Clip/releases/tag/showcase-clips) GitHub Release (`SHOWCASE_CDN`) rather than committing heavy `web/public/clips/*.mp4` binaries into git; lightweight poster JPGs live under `web/public/clips/*.jpg`.
+- Media hosting: HQ 1080x1920@30fps showcase MP4s stream from the [`showcase-clips`](https://github.com/kyrdevv/QuiK-Clip/releases/tag/showcase-clips) GitHub Release (`SHOWCASE_CDN`) rather than committing heavy `web/public/clips/*.mp4` binaries into git; lightweight poster JPGs live under `web/public/clips/*.jpg`.
 
 ---
 

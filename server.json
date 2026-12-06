@@ -1,12 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.kyr-69/quik-clip-mcp",
+  "name": "io.github.kyrdevv/quik-clip-mcp",
   "title": "QuiK-Clip",
   "description": "Local-first & remote MCP server for automated 16:9 to 9:16 gaming and livestream clipping with YOLOv11 tracking, karaoke captions, Publish Kits, and NVENC.",
   "version": "3.2.0",
-  "websiteUrl": "https://github.com/Kyr-69/QuiK-Clip",
+  "websiteUrl": "https://github.com/kyrdevv/QuiK-Clip",
   "repository": {
-    "url": "https://github.com/Kyr-69/QuiK-Clip",
+    "url": "https://github.com/kyrdevv/QuiK-Clip",
     "source": "github"
   },
   "packages": [

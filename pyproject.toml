@@ -5,7 +5,7 @@ description = "QuiK-Clip — Packaged local-first & remote MCP server and CLI fo
 readme = "README.md"
 license = "MIT"
 authors = [
-    { name = "Kyr-69", email = "kyrontiodianco7@gmail.com" }
+    { name = "kyrdevv", email = "kyrontiodianco7@gmail.com" }
 ]
 keywords = ["mcp", "video", "clipping", "shorts", "ffmpeg", "yolov11", "whisper", "livestream"]
 classifiers = [
@@ -30,9 +30,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Kyr-69/QuiK-Clip"
-Repository = "https://github.com/Kyr-69/QuiK-Clip"
-Issues = "https://github.com/Kyr-69/QuiK-Clip/issues"
+Homepage = "https://github.com/kyrdevv/QuiK-Clip"
+Repository = "https://github.com/kyrdevv/QuiK-Clip"
+Issues = "https://github.com/kyrdevv/QuiK-Clip/issues"
 
 [project.scripts]
 quik-clip = "dropzone_clipper:main"

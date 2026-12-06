@@ -4,11 +4,11 @@
   "displayName": "QuiK-Clip",
   "description": "Local-first 16:9 to 9:16 stream clipper (CLI + FastMCP + Clippy agent) with cross-platform HW acceleration, 9:16 Safe Zones, 5 kinetic caption presets, Local Studio UI, OBS watcher, and FCPXML/EDL Publish Kits.",
   "author": {
-    "name": "Kyr-69",
-    "url": "https://github.com/Kyr-69"
+    "name": "kyrdevv",
+    "url": "https://github.com/kyrdevv"
   },
-  "homepage": "https://github.com/Kyr-69/QuiK-Clip",
-  "repository": "https://github.com/Kyr-69/QuiK-Clip",
+  "homepage": "https://github.com/kyrdevv/QuiK-Clip",
+  "repository": "https://github.com/kyrdevv/QuiK-Clip",
   "license": "MIT",
   "agents": ["./agents/clippy.md"],
   "skills": ["./skills/quik-clip"],

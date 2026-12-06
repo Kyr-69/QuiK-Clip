@@ -188,7 +188,7 @@ export default function App() {
             className="inline-flex items-center gap-1.5 rounded-md text-xs text-text-secondary transition-colors duration-150 hover:text-text-primary active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary/40"
           >
             <Github className="h-4 w-4 text-text-muted" strokeWidth={1.5} aria-hidden="true" />
-            <span>github.com/Kyr-69/QuiK-Clip</span>
+            <span>github.com/kyrdevv/QuiK-Clip</span>
           </a>
         </div>
       </footer>
