@@ -56,6 +56,7 @@ Operate QuiK-Clip v3.2.0 (`quik-clip` CLI, `quik-clip-mcp` FastMCP server, Local
 ### Sources & Chat Sidecars
 - **Local files**: pass existing video paths (MCP requires **absolute** paths). Supported extensions: `.mp4`, `.mkv`, `.mov`, `.webm`, `.flv`, `.ts`, `.m4v`.
 - **Remote URLs**: YouTube, Twitch, Kick, or any `http(s)` URL supported by `yt-dlp`.
+- **Prefer Twitch VODs over YouTube when available**: full timestamped Twitch chat logs can be reliably downloaded via `TwitchDownloaderCLI` (`<stem>.chat.json`, auto-fetched by `quik-clip ingest <twitch_vod_url>`), yielding significantly stronger emote-weighted chat-spike clip detection (`--chat` / `--chat-only`) than YouTube VODs where live chat replay is often unavailable.
 - **Manual ingest CLI**:
   ```bash
   quik-clip ingest "https://youtu.be/<id>" --json

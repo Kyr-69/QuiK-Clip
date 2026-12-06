@@ -3,6 +3,12 @@
 All notable changes to **QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] — v3.3.0 Roadmap
+
+### Planned
+- **Chat-Driven Clip Detection Overhaul**: perfecting highlight/clip detection via chat signals — higher-precision emote/burst spike modeling, tighter Twitch chat replay integration, smarter pre-roll/payoff boundary snapping from chat reaction curves, and deeper chat-to-speech/audio fusion.
+- **Twitch-First VOD Recommendation**: documented why Twitch VODs yield the strongest automated highlight detection thanks to full downloadable timestamped chat logs (`TwitchDownloaderCLI` `.chat.json`).
+
 ## [3.2.0] - 2026-12-06
 
 ### Added

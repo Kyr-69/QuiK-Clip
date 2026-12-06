@@ -224,6 +224,9 @@ quik-clip run input.mp4 --mode pip --export-kits
 
 ### Long Livestream Workflow (2h+ VODs)
 
+> [!TIP]
+> **Twitch VODs are recommended for best clip detection:** full timestamped chat replay can be reliably downloaded via `TwitchDownloaderCLI` (`.chat.json`, auto-fetched by `quik-clip ingest <twitch_vod_url>`) for emote-weighted, bot-filtered spike detection (`--chat` / `--chat-only`), whereas YouTube VODs often lack downloadable live chat replay.
+
 Avoid downloading multi-gigabyte 1080p streams up front—pull lightweight audio & auto-subs first, then slice only candidate 35s windows with `yt-dlp`:
 
 ```bash
@@ -363,6 +366,17 @@ npm run build   # Type-check & production build -> web/dist/
 ```
 
 - **Deploy (Vercel / Cloudflare Pages)**: Set **Root Directory** to `web`, **Build Command** to `npm run build`, and **Output Directory** to `dist`.
+
+---
+
+## Roadmap (v3.3.0)
+
+Planned focus for `v3.3.0` is perfecting highlight and clip detection through chat signals:
+
+- **Higher-precision chat burst & emote modeling**: adaptive baseline velocity, emote-cluster weighting, and spam/raid deduplication so real hype moments separate cleanly from steady chatter.
+- **First-class Twitch chat replay workflow**: streamlined `TwitchDownloaderCLI` `.chat.json` fetch, caching, and fast-path slicing around peak chat reactions.
+- **Chat-driven pre-roll & payoff alignment**: automatic lead-in and punchline boundary snapping calibrated to chat reaction lag rather than fixed offsets.
+- **Tighter chat + audio + ASR fusion**: joint scoring across chat bursts, Silero VAD voice energy, and Whisper transcript beats for higher precision on long VODs.
 
 ---
 
