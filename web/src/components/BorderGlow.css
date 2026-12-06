@@ -1,0 +1,148 @@
+.border-glow-card {
+  --edge-proximity: 0;
+  --cursor-angle: 45deg;
+  --edge-sensitivity: 30;
+  --color-sensitivity: calc(var(--edge-sensitivity) + 20);
+  --border-radius: 16px;
+  --glow-padding: 36px;
+  --cone-spread: 25;
+
+  position: relative;
+  border-radius: var(--border-radius);
+  isolation: isolate;
+  transform: translate3d(0, 0, 0.01px);
+  display: grid;
+  border: 1px solid var(--color-border-strong);
+  background: var(--card-bg, var(--color-bg-surface));
+  overflow: visible;
+  box-shadow: inset 0 1px 0 var(--color-border-specular);
+}
+
+.border-glow-card::before,
+.border-glow-card::after,
+.border-glow-card > .edge-light {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  transition: opacity 0.25s ease-out;
+  z-index: -1;
+}
+
+.border-glow-card:not(:hover):not(.sweep-active)::before,
+.border-glow-card:not(:hover):not(.sweep-active)::after,
+.border-glow-card:not(:hover):not(.sweep-active) > .edge-light {
+  opacity: 0;
+  transition: opacity 0.75s ease-in-out;
+}
+
+/* colored mesh-gradient border */
+.border-glow-card::before {
+  border: 1px solid var(--color-transparent);
+  background:
+    linear-gradient(var(--card-bg, var(--color-bg-surface)) 0 100%) padding-box,
+    linear-gradient(var(--color-transparent) 0% 100%) border-box,
+    var(--gradient-one, radial-gradient(at 80% 55%, var(--color-accent) 0px, var(--color-transparent) 50%)) border-box,
+    var(--gradient-two, radial-gradient(at 69% 34%, var(--color-accent-warm) 0px, var(--color-transparent) 50%)) border-box,
+    var(--gradient-three, radial-gradient(at 8% 6%, var(--color-accent-ember) 0px, var(--color-transparent) 50%)) border-box,
+    var(--gradient-four, radial-gradient(at 41% 38%, var(--color-accent) 0px, var(--color-transparent) 50%)) border-box,
+    var(--gradient-five, radial-gradient(at 86% 85%, var(--color-accent-warm) 0px, var(--color-transparent) 50%)) border-box,
+    var(--gradient-six, radial-gradient(at 82% 18%, var(--color-accent-ember) 0px, var(--color-transparent) 50%)) border-box,
+    var(--gradient-seven, radial-gradient(at 51% 4%, var(--color-accent-warm) 0px, var(--color-transparent) 50%)) border-box,
+    var(--gradient-base, linear-gradient(var(--color-accent) 0 100%)) border-box;
+
+  opacity: calc((var(--edge-proximity) - var(--color-sensitivity)) / (100 - var(--color-sensitivity)));
+
+  mask-image:
+    conic-gradient(
+      from var(--cursor-angle) at center,
+      var(--color-mask) calc(var(--cone-spread) * 1%),
+      var(--color-transparent) calc((var(--cone-spread) + 15) * 1%),
+      var(--color-transparent) calc((100 - var(--cone-spread) - 15) * 1%),
+      var(--color-mask) calc((100 - var(--cone-spread)) * 1%)
+    );
+}
+
+/* colored mesh-gradient background fill near edges */
+.border-glow-card::after {
+  border: 1px solid var(--color-transparent);
+  background:
+    var(--gradient-one, radial-gradient(at 80% 55%, var(--color-accent) 0px, var(--color-transparent) 50%)) padding-box,
+    var(--gradient-two, radial-gradient(at 69% 34%, var(--color-accent-warm) 0px, var(--color-transparent) 50%)) padding-box,
+    var(--gradient-three, radial-gradient(at 8% 6%, var(--color-accent-ember) 0px, var(--color-transparent) 50%)) padding-box,
+    var(--gradient-four, radial-gradient(at 41% 38%, var(--color-accent) 0px, var(--color-transparent) 50%)) padding-box,
+    var(--gradient-five, radial-gradient(at 86% 85%, var(--color-accent-warm) 0px, var(--color-transparent) 50%)) padding-box,
+    var(--gradient-six, radial-gradient(at 82% 18%, var(--color-accent-ember) 0px, var(--color-transparent) 50%)) padding-box,
+    var(--gradient-seven, radial-gradient(at 51% 4%, var(--color-accent-warm) 0px, var(--color-transparent) 50%)) padding-box,
+    var(--gradient-base, linear-gradient(var(--color-accent) 0 100%)) padding-box;
+
+  mask-image:
+    linear-gradient(to bottom, var(--color-mask), var(--color-mask)),
+    radial-gradient(ellipse at 50% 50%, var(--color-mask) 40%, var(--color-transparent) 65%),
+    radial-gradient(ellipse at 66% 66%, var(--color-mask) 5%, var(--color-transparent) 40%),
+    radial-gradient(ellipse at 33% 33%, var(--color-mask) 5%, var(--color-transparent) 40%),
+    radial-gradient(ellipse at 66% 33%, var(--color-mask) 5%, var(--color-transparent) 40%),
+    radial-gradient(ellipse at 33% 66%, var(--color-mask) 5%, var(--color-transparent) 40%),
+    conic-gradient(
+      from var(--cursor-angle) at center,
+      var(--color-transparent) 5%,
+      var(--color-mask) 15%,
+      var(--color-mask) 85%,
+      var(--color-transparent) 95%
+    );
+
+  mask-composite: subtract, add, add, add, add, add;
+  opacity: calc(var(--fill-opacity, 0.35) * (var(--edge-proximity) - var(--color-sensitivity)) / (100 - var(--color-sensitivity)));
+  mix-blend-mode: soft-light;
+}
+
+/* outer glow layer */
+.border-glow-card > .edge-light {
+  inset: calc(var(--glow-padding) * -1);
+  pointer-events: none;
+  z-index: 1;
+
+  mask-image:
+    conic-gradient(
+      from var(--cursor-angle) at center,
+      var(--color-mask) 2.5%,
+      var(--color-transparent) 10%,
+      var(--color-transparent) 90%,
+      var(--color-mask) 97.5%
+    );
+
+  opacity: calc((var(--edge-proximity) - var(--edge-sensitivity)) / (100 - var(--edge-sensitivity)));
+  mix-blend-mode: plus-lighter;
+}
+
+.border-glow-card > .edge-light::before {
+  content: "";
+  position: absolute;
+  inset: var(--glow-padding);
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 0 1px var(--glow-color, var(--color-accent)),
+    inset 0 0 2px 0 var(--glow-color-60, var(--color-accent-border)),
+    inset 0 0 6px 0 var(--glow-color-40, var(--color-accent-soft)),
+    inset 0 0 16px 0 var(--glow-color-20, var(--color-accent-soft)),
+    0 0 2px 0 var(--glow-color-60, var(--color-accent-border)),
+    0 0 8px 0 var(--glow-color-40, var(--color-accent-soft)),
+    0 0 20px 2px var(--glow-color-20, var(--color-accent-soft));
+}
+
+.border-glow-inner {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+  border-radius: inherit;
+  z-index: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .border-glow-card::before,
+  .border-glow-card::after,
+  .border-glow-card > .edge-light {
+    transition: none;
+  }
+}

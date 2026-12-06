@@ -18,6 +18,7 @@
 <p align="center">
   <a href="https://quik-clip-rho.vercel.app/"><strong>Live Showcase</strong></a> &nbsp;·&nbsp;
   <a href="#features">Features</a> &nbsp;·&nbsp;
+  <a href="#suggested-workflow">Suggested Workflow</a> &nbsp;·&nbsp;
   <a href="#4-clip-styles">4 Clip Styles</a> &nbsp;·&nbsp;
   <a href="#quickstart--cli-reference">Quickstart</a> &nbsp;·&nbsp;
   <a href="#mcp-server">MCP Server</a> &nbsp;·&nbsp;
@@ -56,6 +57,45 @@
 - **OBS Replay Buffer Auto-Clipper (`quik-clip watch`)** — Watches your replay folder (e.g. `quik-clip watch ~/Videos/Replays`) and auto-renders 9:16 clips + Publish Kits in the background whenever you save a replay.
 - **Clip Polish, NLE Publish Kits & DMCA-Safe Mastering** — Optional `--trim-silence` dead-air jump-cutting with synced caption remapping, optional `--proofread-captions` LLM proofreading for low-confidence Whisper words, procedural DMCA-safe `--sfx` hook/punch-zoom stingers (`subtle`/`punchy`), and thread-safe `--workers 1..4` parallel rendering. Publish Kits bundle `.cover.jpg`, `.post.txt`, `.srt` subtitles, **FCPXML 1.10** (`.fcpxml`), and clip-relative **CMX 3600 EDL** (`.edl`) timelines for DaVinci Resolve, Final Cut Pro, and Premiere Pro — paired with 6 sidechain-ducked DMCA-safe audio presets (`anoisesrc` ambient fallback, `CATALOG.json` attribution credits in `{stem}.meta.json`, true 2-pass `-14 LUFS` `48 kHz` AAC mastering).
 - **Cross-Platform HW Acceleration & Universal MCP** — `encoder: "auto"` and `device: "auto"` run live FFmpeg HW encoder probes for NVIDIA NVENC/CUDA, Apple Silicon VideoToolbox/MPS, AMD AMF/VAAPI, Intel QSV, and CPU `libx264`/`int8` fallback, backed by a FastMCP server (`stdio`, `streamable-http`, `sse`), SQLite WAL job queueing, optional Bearer API-key user isolation, and `quik-clip clean` scratch cache pruning.
+
+---
+
+## Suggested Workflow
+
+**VOD URL → AI Agent → 9:16 Publish Kits** — QuiK-Clip never requires downloading a full multi-GB stream upfront.
+
+### Step 1 — Send a VOD link to your AI agent (or CLI)
+
+- **Twitch VODs *(Recommended for best clip detection)*** — `https://www.twitch.tv/videos/<vod_id>`
+  QuiK-Clip automatically fetches full timestamped chat replay via `TwitchDownloaderCLI` (`.chat.json`), unlocking emote-weighted (**2.5–3×** hype emotes like `KEKW`, `LUL`, `POG`, `CLUTCH`, `💀`, `🔥`), bot-filtered (`Nightbot`, `StreamElements`, `!commands`) chat-spike scoring (`--chat` / `--chat-only`) alongside Silero VAD audio energy, `faster-whisper` transcripts, and `"Clip It!"` voice bookmarks.
+- **YouTube VODs *(Also supported)*** — `https://www.youtube.com/watch?v=<id>`
+  `probe_url_metadata()` reads YouTube Most-Replayed heatmaps and automatically activates the **zero-OOM heatmap fast-path** on long VODs (`>1h` without live chat, or `>2h` with a heatmap) without downloading multi-GB video upfront, falling back to lightweight audio + `live_chat`/subs + `--download-sections` slicing when needed. *Note: YouTube VODs frequently lack downloadable live chat replay, which is why Twitch VODs yield stronger chat-spike accuracy.*
+
+### Step 2 — AI inspects & detects highlights first
+
+Send a single prompt in **Claude Code, Cursor, Codex, or Hermes** with `quik-clip-mcp` attached:
+
+> *"Scan `https://www.twitch.tv/videos/2458193012` for viral highlights first, show me the Top 5 ranked moments, then render them in Facecam PiP with `hormozi` captions and Publish Kits."*
+
+Your AI agent runs the lightweight inspection chain first:
+
+1. `check_health()` — verifies GPU/HW encoder (`NVENC`, `VideoToolbox`, `AMF`, `QSV`, `VAAPI`, or CPU fallback) and required tools.
+2. `detect_highlights(source)` — pulls lightweight audio + chat (or YouTube heatmap metadata), scores every window (**0–100 Virality Score**), discovers unlimited viral candidates (`>= 45.0`), and flags the **Top 5** (`highlighted_clips`, `virality_rank`, `badge`).
+
+### Step 3 — AI downloads only winning slices & renders 9:16 Publish Kits
+
+1. `submit_clip_job(source, mode="pip", export_kits=true)` *(or `render_segment(source, start, end, ...)` for specific approved windows)* downloads **only** the winning 1080p60 timestamp ranges (`yt-dlp --download-sections --force-keyframes-at-cuts`) and renders 9:16 vertical clips with 60 Hz YOLOv11-ByteTrack panning, rounded dual-bezel PiP, platform safe zones, kinetic `.ass` captions, and `-14 LUFS` sidechain-ducked audio.
+2. Polls `get_job_status(job_id)` until terminal, optionally runs `inspect_audio()` QA (local `stdio`), and delivers `.mp4`, `.cover.jpg`, `.post.txt`, `.srt`, `.fcpxml`, `.edl`, and `.kit.zip`.
+
+**CLI equivalent** *(preview first anytime with `quik-clip detect "<url>" --json`)*:
+
+```bash
+# Twitch VOD (auto-fetches .chat.json via TwitchDownloaderCLI + slices winning windows only)
+quik-clip run "https://www.twitch.tv/videos/<vod_id>" --mode pip --caption-style hormozi --export-kits
+
+# YouTube VOD (auto-uses zero-OOM Most-Replayed heatmap fast-path on long VODs + slices winners only)
+quik-clip run "https://www.youtube.com/watch?v=<id>" --mode pip --caption-style wordpop --export-kits
+```
 
 ---
 
@@ -222,12 +262,9 @@ quik-clip run input.mp4 --mode pip --export-kits
 | `--work-dir` | `./work` | Intermediate `.wav`, `.ass`, `.sendcmd`, `.webm`, and signal cache directory |
 | `--output-dir` | `./output` | Destination folder for final MP4s, `.meta.json` sidecars, and Publish Kits |
 
-### Long Livestream Workflow (2h+ VODs)
+### Manual Long-VOD Slicing (`yt-dlp` Power-User Recipe)
 
-> [!TIP]
-> **Twitch VODs are recommended for best clip detection:** full timestamped chat replay can be reliably downloaded via `TwitchDownloaderCLI` (`.chat.json`, auto-fetched by `quik-clip ingest <twitch_vod_url>`) for emote-weighted, bot-filtered spike detection (`--chat` / `--chat-only`), whereas YouTube VODs often lack downloadable live chat replay.
-
-Avoid downloading multi-gigabyte 1080p streams up front—pull lightweight audio & auto-subs first, then slice only candidate 35s windows with `yt-dlp`:
+`quik-clip detect` and `quik-clip run` already automate lightweight audio/chat ingest, the YouTube heatmap fast-path, and section-only downloads (see [Suggested Workflow](#suggested-workflow)). If you want manual control over individual `yt-dlp` slices before rendering:
 
 ```bash
 # 1. Grab audio + auto-subs for fast keyword/energy scanning
@@ -392,7 +429,7 @@ QuiK-Clip builds on and draws inspiration from these open-source projects:
 
 - **Packaging & MCP Inspiration**: [AutoClip](https://github.com/zhouxiaoka/autoclip) (`zhouxiaoka/autoclip`) — inspired `uvx` / MCP Registry packaging (`server.json`, `.mcp.json`), stage-stamp resume (`pipeline_stamp.json`), async `cancel_job` / `poll_after_sec` lifecycle, local recording discovery, and Publish Kits / CMX 3600 EDL exports.
 - **Core Pipeline**: [FFmpeg](https://ffmpeg.org/), [Ultralytics YOLOv11](https://github.com/ultralytics/ultralytics), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [PySceneDetect](https://github.com/Breakthrough/PySceneDetect), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [auto-editor](https://github.com/WyattBlue/auto-editor), [TwitchDownloader](https://github.com/lay295/TwitchDownloader), [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk), and [HyperFrames](https://www.npmjs.com/package/hyperframes).
-- **Web UI & Design**: [React Bits](https://github.com/DavidHDev/react-bits) (`DotGrid`, `RotatingText`, `SpotlightCard`, `DecryptedText`, `ClickSpark`), [Lucide](https://lucide.dev/), and [unslop](https://heydamir.design/unslop) by Damir Sokolovsky (`@heydamir`, CC BY 4.0).
+- **Web UI & Design**: [React Bits](https://github.com/DavidHDev/react-bits) (`SoftAurora`, `BorderGlow`, `BlurText`, `GlareHover`, `DotGrid`, `RotatingText`, `SpotlightCard`, `DecryptedText`, `ClickSpark`), [Lucide](https://lucide.dev/), **Hallmark**, [unslop](https://heydamir.design/unslop) by Damir Sokolovsky (`@heydamir`, CC BY 4.0), and design inspiration from [Horizon](https://playhorizon.dev/) (`playhorizon.dev`).
 - **Fonts & Audio Attribution**: [Fira Sans](https://github.com/mozilla/Fira) & [Noto Sans](https://github.com/notofonts/noto-fonts) (OFL), plus DMCA-safe attribution templates for StreamBeats, Lukrembo, massobeats, and Kevin MacLeod (Incompetech) in [`assets/music/CATALOG.json`](assets/music/CATALOG.json).
 
 ---

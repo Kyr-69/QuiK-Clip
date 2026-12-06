@@ -1,21 +1,39 @@
-/* Hallmark · v2.0.0 · genre: atmospheric · redesign: polish · theme: brand · signature: live 9:16 NLE studio monitor */
-/* Hallmark · critique: replaced hex literals with @theme tokens, switched to overflow-x: clip, added poster frames, themed selection/scrollbar, added reduced-motion & control states */
+/* Hallmark · v2.0.0 · genre: atmospheric · redesign: horizon-bloom · theme: broadcast-obsidian · signature: live 9:16 NLE studio monitor */
+/* Hallmark · critique: deep obsidian canvas with warm crimson-ember aurora bloom, Bricolage Grotesque display scale, interactive Twitch/YouTube workflow showcase, 100% tokenized CSS, zero nested cards or tracked uppercase labels */
+/* Hallmark · waive 29 · .surface-glass uses blur over WebGL SoftAurora · Horizon atmospheric frosted glass surface requested for hero controls */
 @import "tailwindcss";
 
 @theme {
-  --color-bg-base: #0B0B0D;
-  --color-bg-surface: #111114;
-  --color-bg-raised: #17171C;
-  --color-bg-hover: #1F1F26;
-  --color-border-hairline: rgba(244, 244, 245, 0.09);
-  --color-border-strong: rgba(244, 244, 245, 0.16);
-  --color-text-primary: #F4F4F5;
-  --color-text-secondary: #A1A1AA;
-  --color-text-muted: #71717A;
+  --color-bg-base: #09080C;
+  --color-bg-surface: #110F16;
+  --color-bg-raised: #181520;
+  --color-bg-hover: #211D2B;
+  --color-bg-glass: rgba(255, 255, 255, 0.035);
+  --color-bg-glass-strong: rgba(255, 255, 255, 0.06);
+  --color-border-hairline: rgba(245, 244, 248, 0.09);
+  --color-border-strong: rgba(245, 244, 248, 0.16);
+  --color-border-specular: rgba(255, 255, 255, 0.14);
+  --color-text-primary: #F5F4F8;
+  --color-text-secondary: #A6A3B2;
+  --color-text-muted: #767284;
   --color-accent: #FF0033;
-  --color-accent-ink: #0B0B0D;
+  --color-accent-btn: #C40029;
+  --color-accent-warm: #A80023;
+  --color-accent-ember: #F59E0B;
+  --color-accent-soft: rgba(255, 0, 51, 0.14);
+  --color-accent-border: rgba(255, 0, 51, 0.34);
+  --color-bloom-crimson: rgba(217, 38, 78, 0.32);
+  --color-bloom-ember: rgba(245, 158, 11, 0.18);
+  --color-bloom-core: rgba(255, 0, 51, 0.14);
   --color-stream: #9146FF;
-  --color-mask: #0B0B0D;
+  --color-stream-soft: rgba(145, 70, 255, 0.14);
+  --color-stream-border: rgba(145, 70, 255, 0.34);
+  --color-ember-soft: rgba(245, 158, 11, 0.14);
+  --color-mask: #09080C;
+  --color-shadow-deep: rgba(0, 0, 0, 0.45);
+  --color-shadow-ambient: rgba(0, 0, 0, 0.22);
+  --color-transparent: transparent;
+  --font-display: 'Bricolage Grotesque', system-ui, -apple-system, sans-serif;
   --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -40,8 +58,8 @@
   }
 
   ::selection {
-    background-color: var(--color-accent);
-    color: var(--color-accent-ink);
+    background-color: var(--color-accent-btn);
+    color: var(--color-text-primary);
   }
 
   button:active:not(:disabled),
@@ -58,6 +76,7 @@
   :focus-visible {
     outline: 2px solid var(--color-text-primary);
     outline-offset: 2px;
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -73,5 +92,32 @@
       transition-duration: 0.01ms !important;
       scroll-behavior: auto !important;
     }
+  }
+}
+
+@layer components {
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .surface-glass {
+    background-color: var(--color-bg-glass);
+    border: 1px solid var(--color-border-hairline);
+    box-shadow: inset 0 1px 0 var(--color-border-specular);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+  }
+
+  .surface-glass-solid {
+    background-color: var(--color-bg-surface);
+    border: 1px solid var(--color-border-hairline);
+    box-shadow: inset 0 1px 0 var(--color-border-specular);
+  }
+
+  .hero-horizon-bloom {
+    background-image:
+      radial-gradient(ellipse 68% 54% at 62% 28%, var(--color-bloom-crimson) 0%, var(--color-transparent) 68%),
+      radial-gradient(ellipse 52% 46% at 32% 44%, var(--color-bloom-ember) 0%, var(--color-transparent) 70%),
+      radial-gradient(ellipse 46% 38% at 78% 52%, var(--color-bloom-core) 0%, var(--color-transparent) 72%);
   }
 }

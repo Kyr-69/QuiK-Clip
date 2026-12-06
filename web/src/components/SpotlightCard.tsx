@@ -39,12 +39,12 @@ type Settings = {
 
 const THEMES: Record<'dark' | 'light', Palette> = {
   dark: {
-    surface: '#111111',
-    border: 'rgba(255, 255, 255, 0.08)',
-    shadow: '0 24px 48px -24px rgba(0, 0, 0, 0.6)',
-    light: '#ffffff',
-    fill: 1,
-    edge: 1
+    surface: 'var(--color-bg-surface)',
+    border: 'var(--color-border-hairline)',
+    shadow: 'inset 0 1px 0 var(--color-border-specular), 0 20px 44px -24px var(--color-shadow-deep)',
+    light: 'var(--color-text-primary)',
+    fill: 0.72,
+    edge: 0.9
   },
   light: {
     surface: '#ffffff',

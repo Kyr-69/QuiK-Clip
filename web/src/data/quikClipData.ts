@@ -40,6 +40,36 @@ export interface McpToolSpec {
   summary: string;
 }
 
+export type WorkflowPlatformId = 'twitch' | 'youtube';
+
+export interface WorkflowStepSpec {
+  step: string;
+  title: string;
+  toolCall: string;
+  detail: string;
+  artifacts: string[];
+}
+
+export interface WorkflowSignalSpec {
+  label: string;
+  note: string;
+  weight: number;
+  emphasis: 'primary' | 'secondary' | 'muted';
+}
+
+export interface WorkflowPlatformSpec {
+  id: WorkflowPlatformId;
+  label: string;
+  badge: string;
+  headline: string;
+  summary: string;
+  tradeoffNote?: string;
+  agentPrompt: string;
+  cliCommand: string;
+  steps: WorkflowStepSpec[];
+  signals: WorkflowSignalSpec[];
+}
+
 export const PACKAGE_VERSION = '3.2.0';
 export const GITHUB_URL = 'https://github.com/kyrdevv/QuiK-Clip';
 export const SHOWCASE_CDN = 'https://github.com/kyrdevv/QuiK-Clip/releases/download/showcase-clips';
@@ -246,4 +276,137 @@ export const MCP_TOOLS: McpToolSpec[] = [
   { name: 'list_jobs', access: 'Read', summary: 'List recent jobs (scoped to caller on remote HTTP)' },
   { name: 'render_segment', access: 'Write', summary: 'Synchronously render one [start, end] clip + optional kit' },
   { name: 'inspect_audio', access: 'Read', summary: 'LUFS/true-peak loudness, Silero VAD speech map, and low-confidence ASR QA' }
+];
+
+export const WORKFLOW_PLATFORMS: WorkflowPlatformSpec[] = [
+  {
+    id: 'twitch',
+    label: 'Twitch VOD',
+    badge: 'Recommended',
+    headline: 'Full chat-replay velocity with emote-weighted highlight ranking',
+    summary:
+      'QuiK-Clip automatically invokes TwitchDownloaderCLI to fetch the complete timestamped .chat.json replay. Emote-weighted chat spikes (KEKW, LUL, POG, CLUTCH weighted 2.5 to 3x) with bot filtering combine with Silero VAD audio energy and faster-whisper ASR.',
+    agentPrompt:
+      'Clip the best moments from https://www.twitch.tv/videos/2345678901 using Facecam PiP and export Publish Kits.',
+    cliCommand:
+      'quik-clip run "https://www.twitch.tv/videos/2345678901" --mode pip --export-kits',
+    steps: [
+      {
+        step: '01',
+        title: 'Send Twitch VOD URL',
+        toolCall: 'detect_highlights(source)',
+        detail:
+          'Probes VOD metadata, pulls lightweight 16 kHz audio, and auto-runs TwitchDownloaderCLI to save the full .chat.json replay.',
+        artifacts: ['16 kHz WAV', '.chat.json', 'pipeline_stamp.json']
+      },
+      {
+        step: '02',
+        title: 'Score chat spikes and speech',
+        toolCall: '0–100 Virality Score',
+        detail:
+          'Fuses emote-weighted chat velocity (2.5–3x), bot filtering, RMS and Silero VAD energy, Whisper ASR, and "Clip It" voice bookmarks across unlimited windows to surface the Top 5.',
+        artifacts: ['Unlimited windows', 'Top-5 highlights', 'sentence snap']
+      },
+      {
+        step: '03',
+        title: 'Slice and render 9:16 kits',
+        toolCall: 'submit_clip_job(source, mode="pip", export_kits=true)',
+        detail:
+          'Downloads only winning 1080p60 windows via yt-dlp --download-sections, reframes at 60 Hz with YOLOv11, burns karaoke captions, masters to -14 LUFS, and supports inspect_audio() QA.',
+        artifacts: ['--download-sections', '-14 LUFS .mp4', '.kit.zip']
+      }
+    ],
+    signals: [
+      {
+        label: 'TwitchDownloaderCLI chat velocity',
+        note: 'KEKW / LUL / POG / CLUTCH 2.5–3x',
+        weight: 0.96,
+        emphasis: 'primary'
+      },
+      {
+        label: 'faster-whisper ASR and voice bookmarks',
+        note: 'Sentence snap and spoken cue detection',
+        weight: 0.88,
+        emphasis: 'secondary'
+      },
+      {
+        label: 'RMS dBFS and Silero VAD energy',
+        note: 'Speech bursts and reaction peaks',
+        weight: 0.84,
+        emphasis: 'secondary'
+      },
+      {
+        label: 'PySceneDetect cut boundaries',
+        note: 'Instant camera snap on transitions',
+        weight: 0.72,
+        emphasis: 'muted'
+      }
+    ]
+  },
+  {
+    id: 'youtube',
+    label: 'YouTube VOD',
+    badge: 'Supported',
+    headline: 'Zero-OOM heatmap fast-path without multi-GB upfront downloads',
+    summary:
+      'probe_url_metadata() reads YouTube Most-Replayed heatmaps and automatically activates the zero-OOM heatmap fast-path on long VODs (over 1 hour without live chat, or over 2 hours with a heatmap), falling back to audio-only, auto-subs or live_chat, and section downloads.',
+    tradeoffNote:
+      'YouTube VODs often lack downloadable live chat replay, so Twitch VODs deliver higher chat-spike precision.',
+    agentPrompt:
+      'Find the top 5 moments from https://www.youtube.com/watch?v=qSyo5d-dVzA in Smart Split mode with Publish Kits.',
+    cliCommand:
+      'quik-clip run "https://www.youtube.com/watch?v=qSyo5d-dVzA" --mode split --export-kits',
+    steps: [
+      {
+        step: '01',
+        title: 'Probe heatmap fast-path',
+        toolCall: 'probe_url_metadata(source)',
+        detail:
+          'Reads Most-Replayed heatmap peaks directly from metadata on long VODs (>1h without live chat or >2h with heatmap) to skip downloading gigabytes of source video.',
+        artifacts: ['heatmap JSON', 'zero-OOM fast-path', 'auto-subs / live_chat']
+      },
+      {
+        step: '02',
+        title: 'Rank peaks and transcripts',
+        toolCall: 'detect_highlights(source)',
+        detail:
+          'Scores Most-Replayed peaks alongside lightweight audio RMS, Silero VAD speech maps, Whisper word timestamps, and "Clip It" voice bookmarks into Top 5 candidates.',
+        artifacts: ['Top-5 Virality Score', '16 kHz WAV', 'Whisper JSON']
+      },
+      {
+        step: '03',
+        title: 'Fetch slices and master',
+        toolCall: 'submit_clip_job / render_segment',
+        detail:
+          'Pulls only winning timestamp ranges via yt-dlp --download-sections, stacks facecam and gameplay in Smart Split, burns ASS captions, and exports the full Publish Kit.',
+        artifacts: ['--download-sections', 'Smart Split 9:16', '.edl / .fcpxml']
+      }
+    ],
+    signals: [
+      {
+        label: 'YouTube Most-Replayed heatmap',
+        note: 'Zero-OOM fast-path on long VODs',
+        weight: 0.92,
+        emphasis: 'primary'
+      },
+      {
+        label: 'RMS dBFS and Silero VAD energy',
+        note: 'Lightweight audio-only hype scoring',
+        weight: 0.86,
+        emphasis: 'secondary'
+      },
+      {
+        label: 'faster-whisper ASR and voice bookmarks',
+        note: 'Word-level sentence alignment',
+        weight: 0.84,
+        emphasis: 'secondary'
+      },
+      {
+        label: 'Live chat or auto-subs fallback',
+        note: 'Used automatically when available',
+        weight: 0.44,
+        emphasis: 'muted'
+      }
+    ]
+  }
 ];
