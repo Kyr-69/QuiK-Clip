@@ -278,19 +278,27 @@ def test_mcp_http_health_downloads_auth_and_public_urls(tmp_path: Path, monkeypa
             job_id = sub_data["job_id"]
 
             # Poll get_job_status until completed and verify download_url
-            time.sleep(0.05)
-            st = client.post(
-                "/mcp",
-                headers=auth_hdrs,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {"name": "get_job_status", "arguments": {"job_id": job_id}},
-                },
-            )
-            assert st.status_code == 200
-            st_data = _parse_mcp_response(st)["result"]["structuredContent"]
+            deadline = time.monotonic() + 5.0
+            st_data = {}
+            while True:
+                st = client.post(
+                    "/mcp",
+                    headers=auth_hdrs,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "get_job_status", "arguments": {"job_id": job_id}},
+                    },
+                )
+                assert st.status_code == 200
+                st_data = _parse_mcp_response(st)["result"]["structuredContent"]
+                if st_data.get("status") in {"completed", "partial", "failed", "cancelled"}:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+            assert st_data["status"] == "completed"
             assert st_data["result"]["clips"][0]["download_url"] == "https://clip.example.com/downloads/demo_clip.mp4"
 
             # Cross-tenant get_job_status must hide another tenant's job
