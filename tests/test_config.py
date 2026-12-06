@@ -57,17 +57,20 @@ def test_load_config_from_file_and_overrides(tmp_path: Path) -> None:
 
 def test_repo_config_json_has_all_nine_sections() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    cfg = load_config(repo_root / "config.json", root_dir=repo_root)
-    as_dict = config_to_dict(cfg)
+    example_cfg = repo_root / "config.example.json"
+    assert example_cfg.is_file()
     expected_sections = {
         "detection", "asr", "captions", "reframe",
         "bg_music", "render", "queue", "paths", "server",
     }
-    assert expected_sections.issubset(as_dict.keys())
-    assert "tiers" not in as_dict
-    assert cfg.bg_music.preset == "chill_ukulele"
-    assert cfg.captions.font == "Fira Sans"
-    assert cfg.reframe.default_mode == "greenscreen"
+    for cfg_path in [p for p in (example_cfg, repo_root / "config.json") if p.is_file()]:
+        cfg = load_config(cfg_path, root_dir=repo_root)
+        as_dict = config_to_dict(cfg)
+        assert expected_sections.issubset(as_dict.keys())
+        assert "tiers" not in as_dict
+        assert cfg.bg_music.preset == "chill_ukulele"
+        assert cfg.captions.font == "Fira Sans"
+        assert cfg.reframe.default_mode == "greenscreen"
 
 
 def test_resolve_bg_music_config_presets() -> None:
@@ -120,8 +123,11 @@ def test_server_config_defaults_overrides_and_env_api_keys(tmp_path: Path, monke
     assert cfg.server.api_keys == {}
 
     repo_root = Path(__file__).resolve().parents[1]
-    repo_cfg = load_config(repo_root / "config.json", root_dir=repo_root)
-    assert repo_cfg.server.api_keys == {}
+    example_cfg = repo_root / "config.example.json"
+    assert example_cfg.is_file()
+    for cfg_path in [p for p in (example_cfg, repo_root / "config.json") if p.is_file()]:
+        repo_cfg = load_config(cfg_path, root_dir=repo_root)
+        assert repo_cfg.server.api_keys == {}
 
     ov = apply_overrides(cfg, {
         "server": {

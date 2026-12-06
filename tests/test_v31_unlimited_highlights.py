@@ -83,8 +83,13 @@ def test_default_config_unlimited_and_highlight_fields() -> None:
     assert as_dict["detection"]["highlight_top_k"] == 5
 
     repo_root = Path(__file__).resolve().parents[1]
-    for cfg_name in ("config.json", "config.example.json"):
-        loaded = load_config(repo_root / cfg_name, root_dir=repo_root)
+    assert (repo_root / "config.example.json").is_file()
+    for cfg_path in [
+        repo_root / name
+        for name in ("config.example.json", "config.json")
+        if (repo_root / name).is_file()
+    ]:
+        loaded = load_config(cfg_path, root_dir=repo_root)
         assert loaded.detection.max_clips == 0
         assert loaded.detection.min_virality_score == 45.0
         assert loaded.detection.highlight_top_k == 5
