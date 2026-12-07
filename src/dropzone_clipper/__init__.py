@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +15,7 @@ from .paths import PACKAGE_DIST_NAME, get_version
 from .pipeline import check_environment, clean_work_dir, detect_highlights, run_pipeline
 from .publish_kit import build_publish_kit
 from .queue import JobQueue
+from .signals import download_twitch_chat, extract_twitch_vod_id
 
 ROOT_DIR = DEFAULT_ROOT_DIR
 
@@ -46,14 +46,10 @@ def cmd_ingest(url: str, input_dir: Path, section: str = "") -> Path:
         if not mp4s:
             raise FileNotFoundError("yt-dlp finished but no .mp4 file was found in input/")
         mp4 = mp4s[0]
-    if "twitch.tv/videos/" in url and shutil.which("TwitchDownloaderCLI"):
-        vod_id = url.rstrip("/").split("/")[-1].split("?")[0]
+    if extract_twitch_vod_id(url):
         chat_out = mp4.with_suffix(".chat.json")
-        if vod_id.isdigit() and not chat_out.exists():
-            subprocess.run(
-                ["TwitchDownloaderCLI", "chatdownload", "--id", vod_id, "-o", str(chat_out)],
-                check=False,
-            )
+        if not chat_out.exists():
+            download_twitch_chat(url, chat_out)
     return mp4
 
 
@@ -75,6 +71,8 @@ def cmd_check(as_json: bool = False, config_path: str | None = None) -> None:
     print(f"ctranslate2_cuda_devices={res['ctranslate2_cuda_devices']}")
     print(f"scenedetect={res['scenedetect']}")
     print(f"ultralytics={res['ultralytics']}")
+    if res.get("twitch_downloader_cli"):
+        print(f"twitch_downloader_cli={res['twitch_downloader_cli']}")
     for name, info in res["tools"].items():
         if info.get("version"):
             print(info["version"])
@@ -121,6 +119,17 @@ def build_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("captions", {})["llm_proofread"] = True
     if getattr(args, "no_srt", False):
         overrides.setdefault("captions", {})["export_srt"] = False
+    if getattr(args, "no_credit", False):
+        overrides.setdefault("captions", {})["credit_enabled"] = False
+    else:
+        credit_text = getattr(args, "credit", None)
+        if credit_text is not None:
+            overrides.setdefault("captions", {})["credit_text"] = str(credit_text).strip()
+            if str(credit_text).strip():
+                overrides.setdefault("captions", {})["credit_enabled"] = True
+        credit_platform = getattr(args, "credit_platform", None)
+        if credit_platform is not None and str(credit_platform).strip().lower() != "auto":
+            overrides.setdefault("captions", {})["credit_platform"] = str(credit_platform).strip().lower()
     workers = getattr(args, "workers", None)
     if workers is not None:
         overrides.setdefault("render", {})["render_workers"] = max(1, min(4, int(workers)))
@@ -195,6 +204,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         export_kits=bool(getattr(args, "export_kits", False)),
         fresh=bool(getattr(args, "fresh", False)),
         layout_cuts=getattr(args, "layout_cuts", None),
+        credit_text=getattr(args, "credit", None),
+        credit_platform=getattr(args, "credit_platform", "auto"),
+        no_credit=bool(getattr(args, "no_credit", False)),
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))
@@ -493,6 +505,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Proofread low-confidence Whisper words via configured LLM",
     )
     p_run.add_argument("--no-srt", action="store_true", help="Skip exporting companion .srt subtitle files")
+    p_run.add_argument(
+        "--credit",
+        default=None,
+        help="Override streamer credit badge text (e.g. 'IShowSpeed'; auto-detected from VOD metadata by default)",
+    )
+    p_run.add_argument(
+        "--credit-platform",
+        choices=["auto", "youtube", "twitch", "kick", "none"],
+        default="auto",
+        help="Platform icon for in-clip streamer credit badge ('auto', 'youtube', 'twitch', 'kick', or 'none')",
+    )
+    p_run.add_argument("--no-credit", action="store_true", help="Disable in-clip streamer credit badge")
     p_run.add_argument("--workers", type=int, default=None, help="Parallel clip render workers (1-4)")
     p_run.add_argument("--export-kits", action="store_true", help="Generate cover.jpg, post.txt, and .kit.zip Publish Kits")
     p_run.add_argument("--fresh", action="store_true", help="Bypass cached signal/stamp files and re-analyze from scratch")

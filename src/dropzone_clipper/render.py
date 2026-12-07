@@ -8,6 +8,7 @@ import random
 import re
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -240,7 +241,9 @@ def _build_ass_header_from_resolved(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: WordPop,{c.font},{c.font_size},{c.primary_color},{c.secondary_color},{c.outline_color},{c.back_color},-1,0,0,0,100,100,0,0,1,{c.outline},{c.shadow},2,{c.margin_l},{c.margin_r},{c.margin_v},1\n"
         f"Style: Hook,{c.font},{c.hook_font_size},&H00FFFFFF,&H00FFFFFF,{c.outline_color},&H70000000,-1,0,0,0,100,100,1,0,1,3,2,{hook_align},80,80,{hook_margin_v},1\n"
-        f"Style: HookBg,{c.font},{c.hook_font_size},&H24100C0B,&H24100C0B,&H40342C2A,&H00000000,0,0,0,0,100,100,0,0,1,2,0,7,0,0,0,1\n\n"
+        f"Style: HookBg,{c.font},{c.hook_font_size},&H24100C0B,&H24100C0B,&H40342C2A,&H00000000,0,0,0,0,100,100,0,0,1,2,0,7,0,0,0,1\n"
+        f"Style: Credit,{c.font},30,&H00FFFFFF,&H00FFFFFF,&H40000000,&H400B0B10,-1,0,0,0,100,100,0,0,1,1,1,4,0,0,0,1\n"
+        f"Style: CreditBg,{c.font},30,&H400B0B10,&H400B0B10,&H503A3634,&H00000000,0,0,0,0,100,100,0,0,1,1,0,7,0,0,0,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -335,6 +338,163 @@ def _ass_accent_bar_path(height: float, width: float = 6.0, ox: float = 0.0, oy:
     return _ass_rounded_rect_path(bar_w, bar_h, bar_w / 2.0, ox=ox, oy=oy)
 
 
+def detect_credit_platform(url_or_extractor: str | None) -> str:
+    """Normalize a URL, yt-dlp extractor, or platform label to 'youtube', 'twitch', 'kick', or ''."""
+    raw = str(url_or_extractor or "").strip().lower()
+    if not raw or raw in ("auto", "none"):
+        return ""
+    if raw in ("youtube", "yt") or "youtube" in raw or "youtu.be" in raw:
+        return "youtube"
+    if raw == "twitch" or "twitch" in raw:
+        return "twitch"
+    if (
+        raw == "kick"
+        or raw.startswith("kick:")
+        or raw.startswith("kick_")
+        or raw.startswith("kickvod")
+        or "kick.com" in raw
+    ):
+        return "kick"
+    return ""
+
+
+def _ass_youtube_logo_paths(ox: float, oy: float, size: float) -> list[tuple[str, str]]:
+    """Return ASS \\p1 layers [(bgr_color, path), ...] for a YouTube rounded play badge."""
+    s = max(12.0, float(size))
+    w = s
+    h = max(8.0, round(s * 0.72))
+    y_top = oy + (s - h) / 2.0
+    r = max(2.0, h * 0.26)
+    bg_path = _ass_rounded_rect_path(w, h, r, ox=ox, oy=y_top)
+    tx0 = round(ox + w * 0.39)
+    tx1 = round(ox + w * 0.68)
+    ty0 = round(y_top + h * 0.24)
+    ty1 = round(y_top + h * 0.76)
+    ty_mid = round(y_top + h * 0.50)
+    play_path = f"m {tx0} {ty0} l {tx1} {ty_mid} l {tx0} {ty1}"
+    return [
+        ("&H003300FF&", bg_path),
+        ("&H00FFFFFF&", play_path),
+    ]
+
+
+def _ass_twitch_logo_paths(ox: float, oy: float, size: float) -> list[tuple[str, str]]:
+    """Return ASS \\p1 layers [(bgr_color, path), ...] for a Twitch Glitch chat-box badge."""
+    s = max(12.0, float(size))
+
+    def _pt(nx: float, ny: float) -> str:
+        return f"{round(ox + nx * s)} {round(oy + ny * s)}"
+
+    outer_pts = (
+        (0.16, 0.04),
+        (0.96, 0.04),
+        (0.96, 0.62),
+        (0.74, 0.84),
+        (0.52, 0.84),
+        (0.36, 0.98),
+        (0.36, 0.84),
+        (0.14, 0.84),
+        (0.04, 0.74),
+        (0.04, 0.20),
+    )
+    bg_path = "m " + " l ".join(_pt(x, y) for x, y in outer_pts)
+
+    def _eye_rect(x0: float, y0: float, x1: float, y1: float) -> str:
+        return f"m {_pt(x0, y0)} l {_pt(x1, y0)} l {_pt(x1, y1)} l {_pt(x0, y1)}"
+
+    eyes_path = f"{_eye_rect(0.42, 0.24, 0.54, 0.54)} {_eye_rect(0.66, 0.24, 0.78, 0.54)}"
+    return [
+        ("&H00FF4691&", bg_path),
+        ("&H00FFFFFF&", eyes_path),
+    ]
+
+
+def _ass_kick_logo_paths(ox: float, oy: float, size: float) -> list[tuple[str, str]]:
+    """Return ASS \\p1 layers [(bgr_color, path), ...] for a Kick neon green K badge."""
+    s = max(12.0, float(size))
+    bg_path = _ass_rounded_rect_path(s, s, max(2.0, s * 0.22), ox=ox, oy=oy)
+    k_pts = (
+        (0.22, 0.18),
+        (0.42, 0.18),
+        (0.42, 0.40),
+        (0.56, 0.28),
+        (0.56, 0.18),
+        (0.80, 0.18),
+        (0.80, 0.40),
+        (0.64, 0.40),
+        (0.64, 0.60),
+        (0.80, 0.60),
+        (0.80, 0.82),
+        (0.56, 0.82),
+        (0.56, 0.72),
+        (0.42, 0.60),
+        (0.42, 0.82),
+        (0.22, 0.82),
+    )
+    k_path = "m " + " l ".join(f"{round(ox + nx * s)} {round(oy + ny * s)}" for nx, ny in k_pts)
+    return [
+        ("&H0018FC53&", bg_path),
+        ("&H00100B0B&", k_path),
+    ]
+
+
+def _ass_credit_logo_paths(platform: str, ox: float, oy: float, size: float) -> list[tuple[str, str]]:
+    if platform == "youtube":
+        return _ass_youtube_logo_paths(ox, oy, size)
+    if platform == "twitch":
+        return _ass_twitch_logo_paths(ox, oy, size)
+    if platform == "kick":
+        return _ass_kick_logo_paths(ox, oy, size)
+    return []
+
+
+_WIDE_UPPER_GLYPHS: frozenset[str] = frozenset("WMQGOD")
+_NARROW_GLYPHS: frozenset[str] = frozenset("ilI1jtrf.-_'|! ")
+
+
+def _estimate_credit_char_width(ch: str, font_size: int = 30) -> float:
+    eaw = unicodedata.east_asian_width(ch)
+    if eaw in ("W", "F") or ord(ch) > 0x2000:
+        return 0.96 * font_size
+    if ch in _WIDE_UPPER_GLYPHS:
+        return 0.76 * font_size
+    if ch in _NARROW_GLYPHS:
+        return 0.32 * font_size
+    if ch.isupper():
+        return 0.60 * font_size
+    return 0.50 * font_size
+
+
+def _estimate_credit_text_width(text: str, font_size: int = 30) -> int:
+    """Estimate rendered pixel width of credit badge text using proportional glyph weights."""
+    if not text:
+        return 0
+    return math.ceil(sum(_estimate_credit_char_width(ch, font_size) for ch in text))
+
+
+def _truncate_credit_text(text: str, max_px: int, font_size: int = 30) -> str:
+    """Truncate credit text to fit within max_px, appending '...' if shortened."""
+    if _estimate_credit_text_width(text, font_size) <= max_px:
+        return text
+    ellipsis = "..."
+    ellipsis_w = sum(_estimate_credit_char_width(ch, font_size) for ch in ellipsis)
+    budget = max(0.0, float(max_px) - ellipsis_w)
+    acc = 0.0
+    kept: list[str] = []
+    for ch in text:
+        cw = _estimate_credit_char_width(ch, font_size)
+        if kept and acc + cw > budget:
+            break
+        kept.append(ch)
+        acc += cw
+        if acc > budget:
+            break
+    prefix = "".join(kept).rstrip()
+    if not prefix and text:
+        prefix = text[0]
+    return prefix + ellipsis
+
+
 def _wrap_hook_text(text: str, max_line_chars: int = 18) -> str:
     """Wrap long hook banners onto 2 balanced lines using ASS \\N break."""
     cleaned = _sanitize_ass_text(text)
@@ -366,12 +526,15 @@ def write_ass_captions(
     mode: str | None = None,
     preset: str | None = None,
     safe_zone: str | None = None,
+    credit_text: str = "",
+    credit_platform: str = "",
 ) -> Path:
-    """Generate ASS subtitles with kinetic word bounce, power-word emphasis, and optional animated hook."""
+    """Generate ASS subtitles with kinetic word bounce, power-word emphasis, optional animated hook, and streamer credit badge."""
     c = resolve_caption_config(captions_config, preset=preset, safe_zone=safe_zone)
     r = render_config or RenderConfig()
     events: list[str] = []
     clip_dur = max(0.5, clip_end - clip_start)
+    hook_bounds: tuple[int, int] | None = None
 
     if hook_text.strip():
         wrapped_hook = _wrap_hook_text(hook_text.strip(), max_line_chars=18)
@@ -389,6 +552,7 @@ def write_ass_captions(
                 cy = r.height // 2
             else:
                 cy = c.hook_margin_v + pill_h // 2
+            hook_bounds = (cy - pill_h // 2, cy + pill_h // 2)
 
             pop_fx = r"\fad(100,220)\fscx86\fscy86\t(0,110,\fscx104\fscy104)\t(110,190,\fscx100\fscy100)"
             hook_start = _fmt_ass_time(0.0)
@@ -419,6 +583,77 @@ def write_ass_captions(
                 hook_body = lines[0]
             events.append(
                 f"Dialogue: 3,{hook_start},{hook_end},Hook,,0,0,0,,{{\\an5\\pos({cx},{cy}){pop_fx}}}{hook_body}"
+            )
+
+    eff_credit_text = (credit_text if credit_text else str(getattr(c, "credit_text", "") or "")).strip()
+    if bool(getattr(c, "credit_enabled", True)) and eff_credit_text:
+        raw_plat = str(credit_platform or "").strip().lower()
+        if raw_plat == "none":
+            eff_platform = ""
+        elif raw_plat and raw_plat != "auto":
+            eff_platform = detect_credit_platform(raw_plat)
+        else:
+            cfg_plat = str(getattr(c, "credit_platform", "auto") or "auto").strip().lower()
+            eff_platform = "" if cfg_plat in ("", "auto", "none") else detect_credit_platform(cfg_plat)
+
+        clean_credit = _sanitize_ass_text(eff_credit_text)
+        if clean_credit:
+            credit_pill_h = 48
+            credit_x = max(52, min(68, c.margin_l))
+            credit_y = max(124, c.hook_margin_v - 88)
+            if hook_bounds is not None and mode not in ("split", "split_cam", "dual", "dual_fallback"):
+                hook_top, hook_bottom = hook_bounds
+                if credit_y + credit_pill_h + 12 > hook_top:
+                    if hook_top >= credit_pill_h + 36:
+                        credit_y = max(24, hook_top - credit_pill_h - 16)
+                    else:
+                        credit_y = hook_bottom + 18
+            credit_y = min(credit_y, max(24, r.height - credit_pill_h - 24))
+            credit_cy = credit_y + credit_pill_h // 2
+
+            right_clear = max(c.margin_r, 140)
+            max_pill_w = max(160, r.width - credit_x - right_clear)
+            icon_size = 30
+            pad_l = 14
+            pad_r = 18
+            icon_gap = 10
+            logo_paths = _ass_credit_logo_paths(
+                eff_platform,
+                ox=pad_l,
+                oy=(credit_pill_h - icon_size) / 2.0,
+                size=icon_size,
+            )
+            credit_font_size = 30
+            chrome_w = (pad_l + icon_size + icon_gap + pad_r) if logo_paths else (18 + pad_r)
+            max_text_w = max(40, max_pill_w - chrome_w)
+            clean_credit = _truncate_credit_text(clean_credit, max_text_w, font_size=credit_font_size)
+            est_text_w = max(40, _estimate_credit_text_width(clean_credit, credit_font_size))
+            if logo_paths:
+                credit_pill_w = min(max_pill_w, max(140, chrome_w + est_text_w))
+                text_x = credit_x + pad_l + icon_size + icon_gap
+            else:
+                credit_pill_w = min(max_pill_w, max(110, chrome_w + est_text_w))
+                text_x = credit_x + 18
+
+            credit_start = _fmt_ass_time(0.0)
+            credit_end = _fmt_ass_time(clip_dur)
+            credit_fade = r"\fad(180,180)"
+            credit_pill_path = _ass_rounded_rect_path(
+                credit_pill_w,
+                credit_pill_h,
+                credit_pill_h / 2.0,
+                ox=0.0,
+                oy=0.0,
+            )
+            events.append(
+                f"Dialogue: 4,{credit_start},{credit_end},CreditBg,,0,0,0,,{{\\an7\\pos({credit_x},{credit_y}){credit_fade}\\p1}}{credit_pill_path}{{\\p0}}"
+            )
+            for layer_offset, (logo_color, logo_path) in enumerate(logo_paths):
+                events.append(
+                    f"Dialogue: {5 + layer_offset},{credit_start},{credit_end},CreditBg,,0,0,0,,{{\\an7\\pos({credit_x},{credit_y})\\1c{logo_color}\\bord0\\shad0\\1a&H00&{credit_fade}\\p1}}{logo_path}{{\\p0}}"
+                )
+            events.append(
+                f"Dialogue: 7,{credit_start},{credit_end},Credit,,0,0,0,,{{\\an4\\pos({text_x},{credit_cy}){credit_fade}}}{clean_credit}"
             )
 
     kinetic = bool(getattr(c, "kinetic_bounce", True))
@@ -625,6 +860,8 @@ def write_clip_metadata(
     hashtags: list[str] | None = None,
     bg_track: str | None = None,
     music_credit: str | None = None,
+    credit_text: str = "",
+    credit_platform: str = "",
 ) -> Path:
     """Write per-clip {stem}.meta.json alongside the rendered video."""
     meta_path = output_path.with_suffix(".meta.json")
@@ -641,6 +878,12 @@ def write_clip_metadata(
         payload["bg_track"] = bg_track
     if music_credit is not None:
         payload["music_credit"] = music_credit
+    clean_credit = str(credit_text or "").strip()
+    if clean_credit:
+        payload["credit_text"] = clean_credit
+    norm_platform = detect_credit_platform(credit_platform)
+    if norm_platform:
+        payload["credit_platform"] = norm_platform
     meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return meta_path
 

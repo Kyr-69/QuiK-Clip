@@ -38,7 +38,7 @@
   <strong>A 100% free, local, open-source (MIT) alternative to Powder.gg, OpusClip, and Eklipse — zero watermarks, zero limits, zero monthly fees.</strong>
 </p>
 
-**QuiK-Clip v3.2.0** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI, Local Studio Web UI, OBS replay watcher, and universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, 5 kinetic word-synced `.ass` caption presets, `.srt` subtitle export, 9:16 platform safe zones, audio-peak punch-in zooms, optional silence jump-cutting and procedural DMCA-safe SFX stingers, ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, `.srt`, FCPXML 1.10 `.fcpxml`, CMX 3600 `.edl`, `.kit.zip`), parallel rendering (`--workers 1..4`), and cross-platform GPU acceleration (`encoder: "auto"`).
+**QuiK-Clip v3.3.0** (`quik-clip-mcp` / `dropzone_clipper`) is a packaged local-first and remote-capable automated clipping pipeline (CLI, Local Studio Web UI, OBS replay watcher, and universal FastMCP server) that turns 16:9 videos and livestreams into post-ready **9:16 vertical short-form clips** (`1080x1920@30fps`, `SAR 1:1`, 30s default) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, 5 kinetic word-synced `.ass` caption presets, in-clip platform-badged streamer credits, `.srt` subtitle export, 9:16 platform safe zones, audio-peak punch-in zooms, optional silence jump-cutting and procedural DMCA-safe SFX stingers, ducked background audio, Publish Kits (`.cover.jpg`, `.post.txt`, `.srt`, FCPXML 1.10 `.fcpxml`, CMX 3600 `.edl`, `.kit.zip`), parallel rendering (`--workers 1..4`), and cross-platform GPU acceleration (`encoder: "auto"`).
 
 > [!TIP]
 > **Live on PyPI — zero clone required:** run `uvx quik-clip-mcp` for the MCP server, or `uv tool install quik-clip-mcp && quik-clip ui` to open the offline dark NLE Studio at `http://127.0.0.1:8765` with interactive drag-to-select facecam preview, live render progress, and 9:16 playback.
@@ -127,7 +127,7 @@ Source (MP4 / URL / OBS Watch) ──► CLI / Studio UI / FastMCP + SQLite Queu
 
 | Path | Responsibility |
 | --- | --- |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes for QuiK-Clip v3.2.0 and v3.0.0 |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for QuiK-Clip v3.3.0, v3.2.0, and v3.0.0 |
 | [AGENTS.md](AGENTS.md) | Concise cold-start reference for AI coding agents (module map, run/verify commands, hard invariants) |
 | [agents/clippy.md](agents/clippy.md) | Portable Clippy specialist agent (9:16 clipping workflow, framing/audio guardrails, visual/technical QA checklist) |
 | [server.json](server.json) / [.mcp.json](.mcp.json) | Official MCP Registry manifest (`io.github.kyrdevv/quik-clip-mcp`) and zero-clone `uvx quik-clip-mcp` config |
@@ -248,6 +248,9 @@ quik-clip run input.mp4 --mode pip --export-kits
 | `--no-bg-music` | `false` | Disable background music and `anoisesrc` ambient fallback |
 | `--no-asr` | `false` | Skip Whisper transcription and burned-in captions |
 | `--no-srt` | `false` | Disable SubRip (`.srt`) sidecar subtitle export (`export_srt=true` by default; bundled in Publish Kits) |
+| `--credit` | `""` (auto) | Override in-clip streamer credit badge text (auto-detected from VOD/chat metadata by default; also written to `.post.txt`) |
+| `--credit-platform` | `auto` | Streamer credit vector badge icon: `auto`, `youtube`, `twitch`, `kick`, or `none` |
+| `--no-credit` | `false` | Disable the in-clip streamer credit badge |
 | `--proofread-captions` | `false` | Run optional LLM proofreading on low-confidence Whisper words (requires `QUIK_CLIP_LLM_*`) |
 | `--trim-silence` | `false` | Jump-cut dead-air pauses with synchronized word/caption timestamp remapping |
 | `--sfx` / `--sfx-preset` | `false` / `subtle` | Enable procedural DMCA-safe hook & punch-zoom audio stingers (`subtle`, `punchy`, `none`) |
@@ -403,17 +406,6 @@ npm run build   # Type-check & production build -> web/dist/
 ```
 
 - **Deploy (Vercel / Cloudflare Pages)**: Set **Root Directory** to `web`, **Build Command** to `npm run build`, and **Output Directory** to `dist`.
-
----
-
-## Roadmap (v3.3.0)
-
-Planned focus for `v3.3.0` is perfecting highlight and clip detection through chat signals:
-
-- **Higher-precision chat burst & emote modeling**: adaptive baseline velocity, emote-cluster weighting, and spam/raid deduplication so real hype moments separate cleanly from steady chatter.
-- **First-class Twitch chat replay workflow**: streamlined `TwitchDownloaderCLI` `.chat.json` fetch, caching, and fast-path slicing around peak chat reactions.
-- **Chat-driven pre-roll & payoff alignment**: automatic lead-in and punchline boundary snapping calibrated to chat reaction lag rather than fixed offsets.
-- **Tighter chat + audio + ASR fusion**: joint scoring across chat bursts, Silero VAD voice energy, and Whisper transcript beats for higher precision on long VODs.
 
 ---
 

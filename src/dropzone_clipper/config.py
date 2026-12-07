@@ -101,6 +101,9 @@ class CaptionsConfig:
     kinetic_bounce: bool = True
     export_srt: bool = True
     llm_proofread: bool = False
+    credit_enabled: bool = True
+    credit_text: str = ""
+    credit_platform: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -470,6 +473,9 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         kinetic_bounce=bool(cap_d.get("kinetic_bounce", True)),
         export_srt=bool(cap_d.get("export_srt", True)),
         llm_proofread=bool(cap_d.get("llm_proofread", False)),
+        credit_enabled=bool(cap_d.get("credit_enabled", True)),
+        credit_text=str(cap_d.get("credit_text") or ""),
+        credit_platform=str(cap_d.get("credit_platform") or "auto").strip().lower() or "auto",
     )
 
     ref_d = data.get("reframe") or {}
@@ -726,6 +732,9 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "kinetic_bounce": cfg.captions.kinetic_bounce,
             "export_srt": cfg.captions.export_srt,
             "llm_proofread": cfg.captions.llm_proofread,
+            "credit_enabled": cfg.captions.credit_enabled,
+            "credit_text": cfg.captions.credit_text,
+            "credit_platform": cfg.captions.credit_platform,
         },
         "reframe": {
             "default_mode": cfg.reframe.default_mode,

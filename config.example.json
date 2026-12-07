@@ -96,7 +96,10 @@
     "safe_zone": "universal",
     "kinetic_bounce": true,
     "export_srt": true,
-    "llm_proofread": false
+    "llm_proofread": false,
+    "credit_enabled": true,
+    "credit_text": "",
+    "credit_platform": "auto"
   },
   "reframe": {
     "default_mode": "greenscreen",

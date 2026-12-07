@@ -1,5 +1,11 @@
 export type ReframeModeId = 'greenscreen' | 'track' | 'split' | 'blur';
 
+export interface StreamerCredit {
+  platform: 'youtube' | 'twitch' | 'kick';
+  channelName: string;
+  channelUrl: string;
+}
+
 export interface ReframeModeSpec {
   id: ReframeModeId;
   displayName: string;
@@ -12,6 +18,7 @@ export interface ReframeModeSpec {
   localVideoSrc: string;
   videoSrc: string;
   posterSrc: string;
+  credit?: StreamerCredit;
 }
 
 export interface PipelineStageSpec {
@@ -70,9 +77,15 @@ export interface WorkflowPlatformSpec {
   signals: WorkflowSignalSpec[];
 }
 
-export const PACKAGE_VERSION = '3.2.0';
+export const PACKAGE_VERSION = '3.3.0';
 export const GITHUB_URL = 'https://github.com/kyrdevv/QuiK-Clip';
 export const SHOWCASE_CDN = 'https://github.com/kyrdevv/QuiK-Clip/releases/download/showcase-clips';
+
+const SHOWCASE_CREDIT: StreamerCredit = {
+  platform: 'youtube',
+  channelName: 'IShowSpeed',
+  channelUrl: 'https://www.youtube.com/channel/UCWsDFcIhY2DBi3GB5uykGXA'
+};
 
 export const REFRAME_MODES: ReframeModeSpec[] = [
   {
@@ -87,7 +100,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     timecode: '02:00:50 -> 02:01:24',
     localVideoSrc: './clips/greenscreen.mp4',
     videoSrc: `${SHOWCASE_CDN}/greenscreen.mp4`,
-    posterSrc: './clips/greenscreen.jpg'
+    posterSrc: './clips/greenscreen.jpg',
+    credit: SHOWCASE_CREDIT
   },
   {
     id: 'track',
@@ -101,7 +115,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     timecode: '00:34:38 -> 00:35:08',
     localVideoSrc: './clips/track.mp4',
     videoSrc: `${SHOWCASE_CDN}/track.mp4`,
-    posterSrc: './clips/track.jpg'
+    posterSrc: './clips/track.jpg',
+    credit: SHOWCASE_CREDIT
   },
   {
     id: 'split',
@@ -115,7 +130,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     timecode: '08:25:46 -> 08:26:16',
     localVideoSrc: './clips/split.mp4',
     videoSrc: `${SHOWCASE_CDN}/split.mp4`,
-    posterSrc: './clips/split.jpg'
+    posterSrc: './clips/split.jpg',
+    credit: SHOWCASE_CREDIT
   },
   {
     id: 'blur',
@@ -129,7 +145,8 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     timecode: '08:40:17 -> 08:40:35',
     localVideoSrc: './clips/blur.mp4',
     videoSrc: `${SHOWCASE_CDN}/blur.mp4`,
-    posterSrc: './clips/blur.jpg'
+    posterSrc: './clips/blur.jpg',
+    credit: SHOWCASE_CREDIT
   }
 ];
 
@@ -218,8 +235,8 @@ quik-clip check --json`
     code: `# Register QuiK-Clip MCP in Claude Code
 claude mcp add quik-clip -- uvx quik-clip-mcp
 
-# Or install directly from GitHub Release v3.2.0
-claude mcp add quik-clip -- uvx --from git+https://github.com/kyrdevv/QuiK-Clip@v3.2.0 quik-clip-mcp`
+# Or install directly from GitHub Release v3.3.0
+claude mcp add quik-clip -- uvx --from git+https://github.com/kyrdevv/QuiK-Clip@v3.3.0 quik-clip-mcp`
   },
   {
     id: 'cursor',

@@ -44,6 +44,7 @@ from .reframe import (
     plan_track_sendcmd,
 )
 from .render import (
+    detect_credit_platform,
     lookup_music_credit,
     render_clip_nvenc,
     render_hyperframes_overlay,
@@ -67,8 +68,12 @@ from .signals import (
     WordTiming,
     compute_audio_bins,
     compute_chat_bins,
+    download_twitch_chat,
     download_video_section,
+    extract_chat_streamer_metadata,
+    extract_twitch_vod_id,
     find_chat_file,
+    find_twitch_downloader_cli,
     harvest_asr_glossary,
     has_audio_stream,
     ingest_audio_and_chat,
@@ -94,6 +99,77 @@ def log_err(msg: str) -> None:
 
 def is_url(source: str) -> bool:
     return "://" in source
+
+
+def _resolve_streamer_credit(
+    source: str,
+    cfg: Config,
+    explicit_credit: str | None = None,
+    explicit_platform: str | None = None,
+    info_json: Path | str | None = None,
+    chat_path: Path | str | None = None,
+    probe_meta: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve (credit_text, credit_platform) with priority: explicit -> config -> info_json -> probe_meta -> chat."""
+    clean_explicit = str(explicit_credit or "").strip()
+    if not cfg.captions.credit_enabled and not clean_explicit:
+        return ("", "")
+
+    info_data: dict[str, Any] = {}
+    if info_json is not None:
+        info_p = Path(info_json)
+        if info_p.is_file():
+            try:
+                loaded = json.loads(info_p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    info_data = loaded
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    chat_meta: dict[str, str] = {}
+    if chat_path is not None:
+        chat_p = Path(chat_path)
+        if chat_p.is_file():
+            chat_meta = extract_chat_streamer_metadata(chat_p)
+
+    pmeta = probe_meta if isinstance(probe_meta, dict) else {}
+
+    credit_text = (
+        clean_explicit
+        or str(cfg.captions.credit_text or "").strip()
+        or str(info_data.get("channel") or info_data.get("uploader") or "").strip()
+        or str(pmeta.get("channel") or pmeta.get("uploader") or "").strip()
+        or str(chat_meta.get("channel") or "").strip()
+    )
+    if not credit_text:
+        return ("", "")
+
+    raw_explicit_plat = str(explicit_platform or "").strip().lower()
+    raw_cfg_plat = str(cfg.captions.credit_platform or "").strip().lower()
+    if raw_explicit_plat == "none":
+        return (credit_text, "")
+    if raw_explicit_plat and raw_explicit_plat != "auto":
+        return (credit_text, detect_credit_platform(raw_explicit_plat))
+    if raw_cfg_plat == "none":
+        return (credit_text, "")
+    if raw_cfg_plat and raw_cfg_plat != "auto":
+        return (credit_text, detect_credit_platform(raw_cfg_plat))
+
+    for candidate in (
+        info_data.get("extractor_key"),
+        info_data.get("extractor"),
+        info_data.get("webpage_url"),
+        info_data.get("original_url"),
+        pmeta.get("extractor_key"),
+        pmeta.get("url"),
+        pmeta.get("webpage_url"),
+        source if is_url(source) else "",
+        chat_meta.get("platform"),
+    ):
+        detected = detect_credit_platform(str(candidate or ""))
+        if detected:
+            return (credit_text, detected)
+    return (credit_text, "")
 
 
 def _should_use_heatmap_fast_path(meta_info: dict[str, Any]) -> bool:
@@ -210,6 +286,7 @@ def check_environment(config: Config | None = None) -> dict[str, Any]:
             "data_root": str(cfg.root_dir),
             "cache_root": str(get_cache_root()),
             "fonts_dir": str(fonts_dir) if fonts_dir else None,
+            "twitch_downloader_cli": find_twitch_downloader_cli() or "",
             "models": {
                 "det": {"path": str(det_model), "cached": det_model.is_file()},
                 "seg": {"path": str(seg_model), "cached": seg_model.is_file()},
@@ -462,6 +539,39 @@ def clean_work_dir(
     }
 
 
+def _resolve_twitch_vod_chat(
+    source: str,
+    tw_vod_id: str,
+    wdir: Path,
+    chat_path: str = "",
+    fresh: bool = False,
+) -> tuple[Path | None, str | None]:
+    """Resolve or download Twitch VOD chat JSON for chat_only fast-path without full VOD download."""
+    if chat_path:
+        explicit = Path(chat_path)
+        if explicit.is_file() and explicit.stat().st_size > 0:
+            return explicit, None
+        return None, f"chat_only chat file not found or empty: {explicit}"
+
+    chat_out = wdir / "ingest" / f"twitch_{tw_vod_id}.chat.json"
+    if not fresh and chat_out.is_file() and chat_out.stat().st_size > 0:
+        return chat_out, None
+
+    if not find_twitch_downloader_cli():
+        return (
+            None,
+            f"chat_only on Twitch VOD ({tw_vod_id}) requires TwitchDownloaderCLI on PATH or an explicit --chat file",
+        )
+
+    downloaded = download_twitch_chat(source, chat_out)
+    if downloaded is None:
+        return None, f"Failed to download Twitch chat for VOD {tw_vod_id} via TwitchDownloaderCLI"
+    dl_path = Path(downloaded)
+    if not dl_path.is_file() or dl_path.stat().st_size <= 0:
+        return None, f"Downloaded Twitch chat file for VOD {tw_vod_id} is missing or empty: {dl_path}"
+    return dl_path, None
+
+
 def detect_highlights(
     source: str,
     config: Config,
@@ -476,6 +586,7 @@ def detect_highlights(
     clip_len: float | None = None,
     trim_idle: bool = False,
     require_absolute_local: bool = False,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """Analyze VOD/video signals and return ranked highlight candidates without rendering."""
     ok, err = validate_source(source, require_absolute_local=require_absolute_local)
@@ -499,6 +610,12 @@ def detect_highlights(
             return {"error": "chat_only cannot be combined with trim_idle"}
 
         url_mode = is_url(source)
+        analysis_src: Path | None = None
+        info_json: Path | None = None
+        resolved_chat: Path | None = None
+        meta_probe: VideoMeta | None = None
+        twitch_chat_fast_path = False
+
         if url_mode and not chat_only:
             probe_meta = probe_url_metadata(source, lag_shift_sec=config.detection.heatmap_lag_shift_sec)
             if _should_use_heatmap_fast_path(probe_meta):
@@ -526,13 +643,22 @@ def detect_highlights(
                     "candidates": ranked_cands,
                     "highlighted_clips": [c for c in ranked_cands if c.get("highlighted")],
                 }
-        if url_mode:
+        if url_mode and chat_only and extract_twitch_vod_id(source):
+            tw_vod_id = extract_twitch_vod_id(source)
+            assert tw_vod_id is not None
+            resolved_chat, chat_err = _resolve_twitch_vod_chat(source, tw_vod_id, wdir, chat_path, fresh=fresh)
+            if chat_err is not None or resolved_chat is None:
+                return {"error": chat_err or "chat_only requires a Twitch chat JSON file"}
+            twitch_chat_fast_path = True
+            tw_probe = probe_url_metadata(source, lag_shift_sec=config.detection.heatmap_lag_shift_sec)
+            meta_probe = VideoMeta(width=0, height=0, fps=0.0, duration=float(tw_probe.get("duration") or 0.0))
+        if url_mode and not twitch_chat_fast_path:
             ingested = ingest_audio_and_chat(source, wdir / "ingest")
             analysis_src = Path(ingested["audio_path"])
             info_json = ingested.get("info_json")
             resolved_chat = Path(chat_path) if chat_path else ingested.get("chat_path")
             temp_files.append(analysis_src)
-        else:
+        elif not url_mode:
             analysis_src = Path(source)
             if trim_idle:
                 trimmed = wdir / f"{analysis_src.stem}_active.mp4"
@@ -562,10 +688,21 @@ def detect_highlights(
         )
         chat_messages: list[dict[str, Any]] | None = None
         chat_bins: list[dict[str, float]] = []
-        meta_probe = None
         if resolved_chat is not None and Path(resolved_chat).exists():
             chat_messages = load_chat_messages(Path(resolved_chat))
-            meta_probe = probe_video(analysis_src)
+            if meta_probe is None and analysis_src is not None:
+                meta_probe = probe_video(analysis_src)
+            if meta_probe is None:
+                inferred_dur = max((float(m["t"]) for m in chat_messages), default=0.0) + eff_chat_bin
+                meta_probe = VideoMeta(width=0, height=0, fps=0.0, duration=inferred_dur)
+            elif meta_probe.duration <= 0.0 and chat_messages:
+                inferred_dur = max(float(m["t"]) for m in chat_messages) + eff_chat_bin
+                meta_probe = VideoMeta(
+                    width=meta_probe.width,
+                    height=meta_probe.height,
+                    fps=meta_probe.fps,
+                    duration=inferred_dur,
+                )
             chat_bins = compute_chat_bins(chat_messages, duration=meta_probe.duration, bin_sec=eff_chat_bin)
             log_err(f"[info] loaded {len(chat_messages)} chat messages from {Path(resolved_chat).name}")
 
@@ -573,6 +710,9 @@ def detect_highlights(
             if not chat_bins or meta_probe is None:
                 return {"error": "chat_only requires a chat JSON file"}
             meta = meta_probe
+            scenes: list[float] = []
+            audio_bins: list[dict[str, float]] = []
+            words: list[WordTiming] = []
             candidates = select_chat_spike_windows(
                 chat_bins=chat_bins,
                 duration=meta.duration,
@@ -580,11 +720,15 @@ def detect_highlights(
                 pre_roll=eff_pre_roll,
                 top_k=eff_max_clips,
                 bin_sec=eff_chat_bin,
+                min_gap_sec=config.detection.min_gap_sec,
                 min_virality_score=config.detection.min_virality_score,
+                audio_bins=audio_bins or None,
+                words=words or None,
+                scenes=scenes or None,
+                min_duration_sec=config.detection.min_duration_sec,
+                max_duration_sec=config.detection.max_duration_sec,
+                snap_to_sentence=config.detection.snap_to_sentence,
             )
-            scenes: list[float] = []
-            audio_bins: list[dict[str, float]] = []
-            words: list[WordTiming] = []
         else:
             eff_info_json = Path(info_json) if info_json is not None and Path(info_json).exists() else None
             meta, scenes, audio_bins, words = load_or_extract_signals(
@@ -743,6 +887,8 @@ def _render_one_clip(
     badge: str = "",
     layout_cuts: str | None = None,
     yolo_lock: threading.Lock | None = None,
+    credit_text: str = "",
+    credit_platform: str = "",
 ) -> dict[str, Any]:
     meta = probe_video(video_path)
     dur = max(0.5, round(clip_end - clip_start, 3))
@@ -990,16 +1136,22 @@ def _render_one_clip(
             )
 
         ass_hook = "" if overlay_webm is not None else clip_hook
-        if config.captions.enabled:
+        eff_credit_text = str(credit_text or "").strip()
+        eff_credit_platform = str(credit_platform or "").strip()
+        has_credit_badge = bool(eff_credit_text and config.captions.credit_enabled)
+        if config.captions.enabled or has_credit_badge:
+            ass_credit_platform = eff_credit_platform if eff_credit_platform else ("none" if eff_credit_text else "")
             ass_path = write_ass_captions(
-                words=clip_words,
+                words=(clip_words if config.captions.enabled else []),
                 clip_start=clip_start,
                 clip_end=clip_end,
                 ass_path=work_dir / f"{out_mp4.stem}.ass",
-                hook_text=ass_hook,
+                hook_text=(ass_hook if config.captions.enabled else ""),
                 captions_config=config.captions,
                 render_config=config.render,
                 mode=(split_variant if split_variant is not None else effective_mode),
+                credit_text=eff_credit_text,
+                credit_platform=ass_credit_platform,
             )
             temp_paths.append(ass_path)
 
@@ -1063,7 +1215,7 @@ def _render_one_clip(
             bg_music_config=resolved_bg if use_bg else None,
             render_config=config.render,
             bg_music_path=bg_track,
-            captions_enabled=config.captions.enabled,
+            captions_enabled=(config.captions.enabled or has_credit_badge),
             on_process_start=on_process_start,
             on_process_end=on_process_end,
             cancel_check=cancel_check,
@@ -1088,6 +1240,8 @@ def _render_one_clip(
             hashtags=list(config.render.default_hashtags),
             bg_track=str(bg_track) if bg_track is not None else None,
             music_credit=music_credit,
+            credit_text=eff_credit_text,
+            credit_platform=eff_credit_platform,
         )
         eff_virality: float | None = (
             round(float(virality), 1)
@@ -1156,8 +1310,18 @@ def _render_one_clip(
             result_item["srt"] = str(srt_path)
         if silence_trimmed_sec is not None:
             result_item["silence_trimmed_sec"] = silence_trimmed_sec
+        if eff_credit_text:
+            result_item["credit_text"] = eff_credit_text
+        if eff_credit_platform:
+            result_item["credit_platform"] = eff_credit_platform
         if export_kits:
-            kit = build_publish_kit(result_item, default_hashtags=config.render.default_hashtags, fps=fps)
+            kit = build_publish_kit(
+                result_item,
+                default_hashtags=config.render.default_hashtags,
+                fps=fps,
+                credit_text=eff_credit_text,
+                credit_platform=eff_credit_platform,
+            )
             result_item.update(kit)
 
         return result_item
@@ -1185,6 +1349,9 @@ def render_segment(
     logo_box: str | tuple[int, int, int, int] | None = None,
     layout_cuts: str | None = None,
     cam_box: str | tuple[int, int, int, int] | None = None,
+    credit_text: str | None = None,
+    credit_platform: str | None = None,
+    no_credit: bool = False,
 ) -> dict[str, Any]:
     """Render a single [start, end] segment from a local video or URL."""
     ok, err = validate_source(source, require_absolute_local=require_absolute_local)
@@ -1210,6 +1377,7 @@ def render_segment(
     seg_wav: Path | None = None
     salt = hashlib.sha1(f"{source}:{start}:{end}:{time.time_ns()}".encode("utf-8")).hexdigest()[:8]
     try:
+        seg_probe_meta: dict[str, Any] | None = None
         if is_url(source):
             downloaded_seg = download_video_section(
                 source,
@@ -1222,12 +1390,39 @@ def render_segment(
             rel_start = 0.0
             rel_end = end - start
             seg_info_json: Path | None = None
+            seg_chat_path: Path | None = None
+            if (
+                not no_credit
+                and cfg.captions.credit_enabled
+                and not (str(credit_text or "").strip() or str(cfg.captions.credit_text or "").strip())
+            ):
+                try:
+                    seg_probe_meta = probe_url_metadata(source)
+                except Exception:  # noqa: BLE001
+                    seg_probe_meta = None
         else:
             video_path = Path(source)
             rel_start = start
             rel_end = end
             cand_info = video_path.with_suffix(".info.json")
             seg_info_json = cand_info if cand_info.exists() else None
+            seg_chat_path = find_chat_file(video_path)
+
+        if no_credit:
+            cfg = apply_overrides(cfg, {"captions": {"credit_enabled": False}})
+            resolved_credit_text, resolved_credit_platform = ("", "")
+        else:
+            resolved_credit_text, resolved_credit_platform = _resolve_streamer_credit(
+                source,
+                cfg,
+                explicit_credit=credit_text,
+                explicit_platform=credit_platform,
+                info_json=seg_info_json,
+                chat_path=seg_chat_path,
+                probe_meta=seg_probe_meta,
+            )
+            if (credit_text or "").strip() and not cfg.captions.credit_enabled:
+                cfg = apply_overrides(cfg, {"captions": {"credit_enabled": True}})
 
         seg_words: list[WordTiming] = []
         seg_audio_bins: list[dict[str, float]] | None = None
@@ -1286,6 +1481,8 @@ def render_segment(
             audio_bins=seg_audio_bins,
             export_kits=export_kits,
             layout_cuts=layout_cuts,
+            credit_text=resolved_credit_text,
+            credit_platform=resolved_credit_platform,
         )
         res["start"] = start
         res["end"] = end
@@ -1328,6 +1525,9 @@ def run_pipeline(
     on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
     on_clip_done: Callable[[dict[str, Any]], None] | None = None,
     layout_cuts: str | None = None,
+    credit_text: str | None = None,
+    credit_platform: str | None = None,
+    no_credit: bool = False,
 ) -> dict[str, Any]:
     """Run the full highlight detection and vertical clip rendering pipeline."""
     def _report(stage: str, pct: float, eta: float | None = None) -> None:
@@ -1384,11 +1584,32 @@ def run_pipeline(
 
     try:
         heatmap_fast_path = False
+        twitch_chat_fast_path = False
         fast_meta_info: dict[str, Any] = {}
+        probe_meta_info: dict[str, Any] = {}
         analysis_src: Path | None = None
+        info_json: Path | None = None
+        resolved_chat: Path | None = None
+        meta_probe: VideoMeta | None = None
         if url_mode and not section:
-            if not chat_only:
+            if chat_only and extract_twitch_vod_id(source):
+                tw_vod_id = extract_twitch_vod_id(source)
+                assert tw_vod_id is not None
+                resolved_chat, chat_err = _resolve_twitch_vod_chat(source, tw_vod_id, wdir, chat_path, fresh=fresh)
+                if chat_err is not None or resolved_chat is None:
+                    return {"error": chat_err or "chat_only requires a Twitch chat JSON file"}
+                twitch_chat_fast_path = True
+                probe_meta_info = probe_url_metadata(source, lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
+                src_stem = _safe_stem(str(probe_meta_info.get("id") or f"twitch_{tw_vod_id}"))
+                meta_probe = VideoMeta(
+                    width=0,
+                    height=0,
+                    fps=0.0,
+                    duration=float(probe_meta_info.get("duration") or 0.0),
+                )
+            elif not chat_only:
                 probe_meta = probe_url_metadata(source, lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
+                probe_meta_info = probe_meta
                 if _should_use_heatmap_fast_path(probe_meta):
                     heatmap_fast_path = True
                     fast_meta_info = probe_meta
@@ -1405,14 +1626,17 @@ def run_pipeline(
                         json.dumps({
                             "id": probe_meta.get("id", ""),
                             "title": probe_meta.get("title", ""),
+                            "channel": probe_meta.get("channel", ""),
                             "uploader": probe_meta.get("uploader", ""),
+                            "extractor_key": probe_meta.get("extractor_key", ""),
+                            "webpage_url": probe_meta.get("url", source),
                             "tags": probe_meta.get("tags", []),
                         }),
                         encoding="utf-8",
                     )
                     temp_root_files.append(info_json)
                     resolved_chat = None
-            if not heatmap_fast_path:
+            if not heatmap_fast_path and not twitch_chat_fast_path:
                 ingested = ingest_audio_and_chat(source, wdir / "ingest")
                 analysis_src = Path(ingested["audio_path"])
                 info_json = ingested.get("info_json")
@@ -1471,8 +1695,7 @@ def run_pipeline(
             ]
         chat_messages: list[dict[str, Any]] | None = None
         chat_bins: list[dict[str, float]] = []
-        meta_probe = None
-        if resolved_chat is not None and Path(resolved_chat).exists() and analysis_src is not None:
+        if resolved_chat is not None and Path(resolved_chat).exists() and (analysis_src is not None or meta_probe is not None):
             chat_messages = load_chat_messages(Path(resolved_chat))
             if section_offset > 0.0 and chat_messages:
                 chat_messages = [
@@ -1480,11 +1703,37 @@ def run_pipeline(
                     for m in chat_messages
                     if float(m["t"]) >= section_offset
                 ]
-            meta_probe = probe_video(analysis_src)
-            chat_bins = compute_chat_bins(chat_messages, duration=meta_probe.duration, bin_sec=eff_chat_bin)
-            log_err(f"[info] loaded {len(chat_messages)} chat messages from {Path(resolved_chat).name}")
+            if meta_probe is None and analysis_src is not None:
+                meta_probe = probe_video(analysis_src)
+            if meta_probe is not None and meta_probe.duration <= 0.0 and chat_messages:
+                inferred_dur = max(float(m["t"]) for m in chat_messages) + eff_chat_bin
+                meta_probe = VideoMeta(
+                    width=meta_probe.width,
+                    height=meta_probe.height,
+                    fps=meta_probe.fps,
+                    duration=inferred_dur,
+                )
+            if meta_probe is not None:
+                chat_bins = compute_chat_bins(chat_messages, duration=meta_probe.duration, bin_sec=eff_chat_bin)
+                log_err(f"[info] loaded {len(chat_messages)} chat messages from {Path(resolved_chat).name}")
 
         eff_info_json = Path(info_json) if info_json is not None and Path(info_json).exists() else None
+        if no_credit:
+            cfg = apply_overrides(cfg, {"captions": {"credit_enabled": False}})
+            resolved_credit_text, resolved_credit_platform = ("", "")
+        else:
+            resolved_credit_text, resolved_credit_platform = _resolve_streamer_credit(
+                source,
+                cfg,
+                explicit_credit=credit_text,
+                explicit_platform=credit_platform,
+                info_json=eff_info_json,
+                chat_path=resolved_chat,
+                probe_meta=probe_meta_info or fast_meta_info or None,
+            )
+            if (credit_text or "").strip() and not cfg.captions.credit_enabled:
+                cfg = apply_overrides(cfg, {"captions": {"credit_enabled": True}})
+
         if heatmap_fast_path:
             _report("selecting", 0.35)
             _check_cancel()
@@ -1505,6 +1754,9 @@ def run_pipeline(
             if not chat_bins or meta_probe is None:
                 return {"error": "chat_only requires a chat JSON file"}
             meta = meta_probe
+            scenes: list[float] = []
+            audio_bins: list[dict[str, float]] = []
+            words: list[WordTiming] = []
             candidates = select_chat_spike_windows(
                 chat_bins=chat_bins,
                 duration=meta.duration,
@@ -1512,11 +1764,15 @@ def run_pipeline(
                 pre_roll=eff_pre_roll,
                 top_k=eff_max_clips,
                 bin_sec=eff_chat_bin,
+                min_gap_sec=cfg.detection.min_gap_sec,
                 min_virality_score=cfg.detection.min_virality_score,
+                audio_bins=audio_bins or None,
+                words=words or None,
+                scenes=scenes or None,
+                min_duration_sec=cfg.detection.min_duration_sec,
+                max_duration_sec=cfg.detection.max_duration_sec,
+                snap_to_sentence=cfg.detection.snap_to_sentence,
             )
-            scenes: list[float] = []
-            audio_bins: list[dict[str, float]] = []
-            words: list[WordTiming] = []
         else:
             if fresh:
                 clear_pipeline_cache(wdir, analysis_src.stem)
@@ -1626,7 +1882,7 @@ def run_pipeline(
                     clip_peak = cand.peak
 
                 if (chat_only or heatmap_fast_path) and has_audio_stream(render_src) and (
-                    (cfg.asr.enabled and not no_asr) or heatmap_fast_path
+                    (cfg.asr.enabled and not no_asr) or heatmap_fast_path or twitch_chat_fast_path
                 ):
                     seg_wav = wdir / f"{src_stem}_clip{idx}.wav"
                     subprocess.run(
@@ -1639,7 +1895,7 @@ def run_pipeline(
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
-                    if heatmap_fast_path and not clip_audio_bins:
+                    if (heatmap_fast_path or twitch_chat_fast_path) and not clip_audio_bins:
                         clip_audio_bins = compute_audio_bins(seg_wav)
                     if cfg.asr.enabled and not no_asr:
                         glossary = harvest_asr_glossary(
@@ -1704,6 +1960,8 @@ def run_pipeline(
                     on_process_end=on_process_end,
                     cancel_check=cancel_check,
                     layout_cuts=layout_cuts,
+                    credit_text=resolved_credit_text,
+                    credit_platform=resolved_credit_platform,
                     **lock_kwargs,
                 )
                 item["start"] = cand.start

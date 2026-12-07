@@ -192,7 +192,10 @@ def probe_url_metadata(
     return {
         "id": str(data.get("id") or ""),
         "title": str(data.get("title") or ""),
+        "channel": str(data.get("channel") or data.get("uploader") or ""),
         "uploader": str(data.get("uploader") or data.get("channel") or ""),
+        "extractor_key": str(data.get("extractor_key") or data.get("extractor") or ""),
+        "url": str(data.get("webpage_url") or url or ""),
         "duration": duration,
         "heatmap": _parse_heatmap_items(data.get("heatmap"), lag_shift_sec=lag_shift_sec),
         "has_live_chat": has_live_chat,
@@ -1008,10 +1011,248 @@ def find_chat_file(source: Path, explicit_chat: str = "") -> Path | None:
     return None
 
 
+def find_twitch_downloader_cli() -> str | None:
+    """Locate TwitchDownloaderCLI binary via QUIK_CLIP_TWITCH_CLI env var or PATH."""
+    env_bin = os.environ.get("QUIK_CLIP_TWITCH_CLI", "").strip()
+    if env_bin:
+        if Path(env_bin).is_file():
+            return env_bin
+        resolved = shutil.which(env_bin)
+        if resolved:
+            return resolved
+    for name in ("TwitchDownloaderCLI", "twitchdownloadercli", "TwitchDownloaderCLI.exe"):
+        resolved = shutil.which(name)
+        if resolved:
+            return resolved
+    return None
+
+
+_TWITCH_VOD_ID_RE = re.compile(
+    r"(?:^|https?://)(?:(?:www|m)\.)?twitch\.tv/videos/(\d+)(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def extract_twitch_vod_id(url: str) -> str | None:
+    """Extract numeric Twitch VOD ID from a twitch.tv/videos/<id> URL."""
+    if not url or not isinstance(url, str):
+        return None
+    m = _TWITCH_VOD_ID_RE.search(url.strip())
+    return m.group(1) if m else None
+
+
+def _resolve_twitch_timeout(timeout: float | None) -> float:
+    if timeout is not None:
+        return max(1.0, float(timeout))
+    env_val = os.environ.get("QUIK_CLIP_TWITCH_TIMEOUT", "").strip()
+    if env_val:
+        try:
+            parsed = float(env_val)
+            if math.isfinite(parsed) and parsed > 0.0:
+                return parsed
+        except ValueError:
+            pass
+    return 600.0
+
+
+def _unlink_partial_file(path: Path) -> None:
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def download_twitch_chat(
+    url: str,
+    output_path: Path,
+    timeout: float | None = None,
+) -> Path | None:
+    """Download Twitch VOD chat JSON via TwitchDownloaderCLI; returns output_path if non-empty."""
+    vod_id = extract_twitch_vod_id(url)
+    if not vod_id:
+        return None
+    cli = find_twitch_downloader_cli()
+    if not cli:
+        return None
+    eff_timeout = _resolve_twitch_timeout(timeout)
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        cli,
+        "chatdownload",
+        "--id",
+        vod_id,
+        "-o",
+        str(out_path),
+        "--collision",
+        "Overwrite",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        _unlink_partial_file(out_path)
+        sys.stderr.write(
+            f"[warn] TwitchDownloaderCLI chatdownload timed out after {eff_timeout:.0f}s for VOD {vod_id}\n"
+        )
+        return None
+    except OSError as exc:
+        _unlink_partial_file(out_path)
+        sys.stderr.write(
+            f"[warn] TwitchDownloaderCLI failed to start for VOD {vod_id}: {exc}\n"
+        )
+        return None
+    if res.returncode != 0:
+        _unlink_partial_file(out_path)
+        lines = (res.stderr or res.stdout or "").strip().splitlines()
+        detail = lines[-1][:200] if lines else f"exit code {res.returncode}"
+        sys.stderr.write(
+            f"[warn] TwitchDownloaderCLI chatdownload failed for VOD {vod_id} (rc={res.returncode}): {detail}\n"
+        )
+        return None
+    if out_path.exists() and out_path.stat().st_size > 0:
+        return out_path
+    _unlink_partial_file(out_path)
+    sys.stderr.write(
+        f"[warn] TwitchDownloaderCLI finished for VOD {vod_id} but produced missing/empty file: {out_path}\n"
+    )
+    return None
+
+
+_HEADER_STREAMER_OBJ_RE = re.compile(r'"streamer"\s*:\s*\{')
+_HEADER_VIDEO_OBJ_RE = re.compile(r'"video"\s*:\s*\{')
+_HEADER_COMMENTS_KEY_RE = re.compile(r'"comments"\s*:')
+_HEADER_STREAMER_FIELD_RE = re.compile(
+    r'"(?:name|display_name|login)"\s*:\s*"((?:[^"\\]|\\.)*)"'
+)
+_HEADER_VIDEO_FIELD_RE = re.compile(
+    r'"(?:user_name|user_login)"\s*:\s*"((?:[^"\\]|\\.)*)"'
+)
+
+
+def _decode_json_str_literal(raw_escaped: str) -> str:
+    try:
+        val = json.loads(f'"{raw_escaped}"')
+        return str(val).strip()
+    except json.JSONDecodeError:
+        return raw_escaped.strip()
+
+
+def _extract_channel_from_header_obj(
+    head: str,
+    obj_re: re.Pattern[str],
+    field_keys: tuple[str, ...],
+    fallback_re: re.Pattern[str],
+) -> str:
+    m = obj_re.search(head)
+    if not m:
+        return ""
+    brace_idx = m.end() - 1
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(head, brace_idx)
+        if isinstance(obj, dict):
+            for key in field_keys:
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            return ""
+    except json.JSONDecodeError:
+        pass
+    # Truncated object fallback within the header prefix
+    sub = head[brace_idx:]
+    fm = fallback_re.search(sub)
+    if fm:
+        return _decode_json_str_literal(fm.group(1))
+    return ""
+
+
+def extract_chat_streamer_metadata(chat_path: Path) -> dict[str, str]:
+    """Extract {channel, platform} metadata from TwitchDownloaderCLI JSON header without loading large files."""
+    path = Path(chat_path)
+    if path.name.lower().endswith(".live_chat.json") or not path.exists():
+        return {}
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return {}
+    if file_size <= 0:
+        return {}
+
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(16384)
+    except OSError:
+        return {}
+
+    head_stripped = head.lstrip()
+    if not head_stripped or not head_stripped.startswith("{"):
+        return {}
+    if '"replayChatItemAction"' in head_stripped[:512]:
+        return {}
+
+    channel = ""
+    if file_size <= 65536:
+        try:
+            raw = head if file_size <= 16384 else path.read_text(encoding="utf-8", errors="ignore")
+            data = json.loads(raw)
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, dict):
+            streamer = data.get("streamer")
+            if isinstance(streamer, dict):
+                channel = str(
+                    streamer.get("name")
+                    or streamer.get("display_name")
+                    or streamer.get("login")
+                    or ""
+                ).strip()
+            if not channel:
+                video = data.get("video")
+                if isinstance(video, dict):
+                    channel = str(
+                        video.get("user_name")
+                        or video.get("user_login")
+                        or ""
+                    ).strip()
+            return {"channel": channel, "platform": "twitch"} if channel else {}
+
+    # Large file (>64KB) or truncated prefix: header-only extraction before "comments"
+    cm = _HEADER_COMMENTS_KEY_RE.search(head)
+    header_slice = head[: cm.start()] if cm else head
+    channel = _extract_channel_from_header_obj(
+        header_slice,
+        _HEADER_STREAMER_OBJ_RE,
+        ("name", "display_name", "login"),
+        _HEADER_STREAMER_FIELD_RE,
+    )
+    if not channel:
+        channel = _extract_channel_from_header_obj(
+            header_slice,
+            _HEADER_VIDEO_OBJ_RE,
+            ("user_name", "user_login"),
+            _HEADER_VIDEO_FIELD_RE,
+        )
+    if channel:
+        return {"channel": channel, "platform": "twitch"}
+    return {}
+
+
 HYPE_EMOTE_TOKENS: frozenset[str] = frozenset({
-    "kekw", "lul", "lulw", "omegalul", "pog", "pogchamp", "poggers",
-    "clutch", "clip", "clipit", "lmao", "lmfao", "wtf", "insane",
-    "crazy", "goat", "w", "ww", "www", "💀", "😭", "🔥", "😂", "🤯",
+    "kekw", "lul", "lulw", "omegalul", "icant", "pepelaugh",
+    "pog", "pogu", "pogchamp", "poggers", "pagman", "catjam",
+    "monkas", "monkaw", "pepehands", "sadge", "aware", "despair",
+    "xdd", "w", "ww", "www", "l", "lll",
+    "nooo", "noooo", "clip", "clipit", "clipped",
+    "clutch", "insane", "crazy", "goat", "cooked", "wtf",
+    "lmaooo", "lmfao", "lmao", "bruh", "nahhh", "aintnoway",
+    "cinema", "peak",
+    "💀", "😭", "🔥", "😂", "🤯", "😱", "🗣️", "🐐",
 })
 
 BOT_AUTHORS: frozenset[str] = frozenset({
@@ -1023,6 +1264,78 @@ _HYPE_WORD_TOKENS: frozenset[str] = frozenset(tok for tok in HYPE_EMOTE_TOKENS i
 _HYPE_EMOJI_TOKENS: tuple[str, ...] = tuple(tok for tok in HYPE_EMOTE_TOKENS if not tok.isascii())
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _MULTI_PUNCT_RE = re.compile(r"(!{3,}|\?{3,})$")
+_CLIP_CALL_TOKENS: frozenset[str] = frozenset({"clip", "clipit", "clipped"})
+_CLIP_CALL_PHRASE_RE = re.compile(
+    r"\b(?:clip\s+(?:that|it|this)|someone\s+clip|save\s+that|chat\s+clip|make\s+a\s+clip)\b",
+    re.IGNORECASE,
+)
+_STRETCHED_HYPE_RE = re.compile(
+    r"^(?:"
+    r"no{3,}|"
+    r"w{3,}|"
+    r"l{3,}|"
+    r"lmf?ao{2,}|"
+    r"a?(?:ha){2,}h*|"
+    r"bro{3,}|"
+    r"na{2,}h+|"
+    r"na+h{2,}|"
+    r"wt+f{2,}|"
+    r"pog{3,}|"
+    r"shee+sh+|"
+    r"let+s+go{2,}|"
+    r"yo{3,}|"
+    r"omg{2,}|"
+    r"bru{2,}h+|"
+    r"bru+h{2,}|"
+    r"kekw{2,}|"
+    r"lulw{2,}"
+    r")$",
+    re.IGNORECASE,
+)
+_SIGNOFF_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"good\s*night(?:\s+everyone)?|"
+    r"gnite|"
+    r"gn|"
+    r"sleep\s+well|"
+    r"(?:thanks|thank\s+you|ty)\s+for\s+the\s+stream|"
+    r"(?:good|great)\s+stream|"
+    r"see\s+ya|"
+    r"cya|"
+    r"bye\s+everyone|"
+    r"night\s+(?:everyone|chat)|"
+    r"sognight"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_signoff_message(text: str) -> bool:
+    """Return True if chat text is a stream sign-off / farewell message."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return bool(_SIGNOFF_PHRASE_RE.search(stripped))
+
+
+def _is_clip_call(text: str) -> bool:
+    """Return True if chat text is explicitly calling to clip the moment."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if _CLIP_CALL_PHRASE_RE.search(stripped):
+        return True
+    tokens = _WORD_RE.findall(stripped.lower())
+    return any(tok in _CLIP_CALL_TOKENS for tok in tokens)
+
+
+def _is_all_caps_shout(text: str) -> bool:
+    """Return True for shouting messages (>=4 alphabetic chars and >=85% uppercase)."""
+    alphas = [ch for ch in text if ch.isalpha()]
+    if len(alphas) < 4:
+        return False
+    upper = sum(1 for ch in alphas if ch.isupper())
+    return (upper / len(alphas)) >= 0.85
 
 
 def _extract_yt_live_chat_message(obj: dict[str, Any]) -> dict[str, Any] | None:
@@ -1085,7 +1398,7 @@ def _extract_yt_live_chat_message(obj: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _extract_generic_chat_message(item: dict[str, Any]) -> dict[str, Any] | None:
-    """Extract {t, text, author} from a TwitchDownloader comment or generic chat dict."""
+    """Extract {t, text, author[, emote_count, bits]} from a TwitchDownloader comment or generic chat dict."""
     val = item.get(
         "content_offset_seconds",
         item.get("offset", item.get("t", item.get("timestamp"))),
@@ -1100,6 +1413,8 @@ def _extract_generic_chat_message(item: dict[str, Any]) -> dict[str, Any] | None
         return None
 
     text = ""
+    emote_count = 0
+    bits = 0
     msg_field = item.get("message")
     if isinstance(msg_field, dict):
         if msg_field.get("body") is not None:
@@ -1110,12 +1425,50 @@ def _extract_generic_chat_message(item: dict[str, Any]) -> dict[str, Any] | None
                 for f in msg_field["fragments"]
                 if isinstance(f, dict)
             )
+        emoticons = msg_field.get("emoticons")
+        emoticons_cnt = (
+            sum(1 for e in emoticons if isinstance(e, dict) and e)
+            if isinstance(emoticons, list)
+            else 0
+        )
+        fragments = msg_field.get("fragments")
+        frag_emote_cnt = (
+            sum(
+                1
+                for f in fragments
+                if isinstance(f, dict) and isinstance(f.get("emoticon"), dict) and bool(f.get("emoticon"))
+            )
+            if isinstance(fragments, list)
+            else 0
+        )
+        emote_count = max(emoticons_cnt, frag_emote_cnt)
+        raw_bits = msg_field.get("bits_spent")
+        if raw_bits is not None and not isinstance(raw_bits, bool):
+            try:
+                bits = max(0, int(raw_bits))
+            except (TypeError, ValueError):
+                bits = 0
     elif isinstance(msg_field, str):
         text = msg_field
     elif item.get("text") is not None:
         text = str(item["text"])
     elif item.get("body") is not None:
         text = str(item["body"])
+
+    if emote_count == 0:
+        raw_ec = item.get("emote_count")
+        if raw_ec is not None and not isinstance(raw_ec, bool):
+            try:
+                emote_count = max(0, int(raw_ec))
+            except (TypeError, ValueError):
+                emote_count = 0
+    if bits == 0:
+        raw_top_bits = item.get("bits_spent", item.get("bits"))
+        if raw_top_bits is not None and not isinstance(raw_top_bits, bool):
+            try:
+                bits = max(0, int(raw_top_bits))
+            except (TypeError, ValueError):
+                bits = 0
 
     author = ""
     commenter = item.get("commenter")
@@ -1126,7 +1479,12 @@ def _extract_generic_chat_message(item: dict[str, Any]) -> dict[str, Any] | None
         if raw_author is not None:
             author = str(raw_author)
 
-    return {"t": t, "text": text, "author": author}
+    out: dict[str, Any] = {"t": t, "text": text, "author": author}
+    if emote_count > 0:
+        out["emote_count"] = emote_count
+    if bits > 0:
+        out["bits"] = bits
+    return out
 
 
 def load_chat_messages(chat_path: Path) -> list[dict[str, Any]]:
@@ -1191,20 +1549,77 @@ def load_chat_offsets(chat_path: Path) -> list[float]:
     return [float(m["t"]) for m in load_chat_messages(chat_path)]
 
 
-def _score_chat_message(text: str) -> tuple[float, bool]:
-    """Return (weight, is_hype) for a non-bot chat message."""
+def _analyze_chat_message(
+    text: str,
+    emote_count: int = 0,
+    bits: int = 0,
+) -> tuple[float, bool, bool, bool]:
+    """Return (weight, is_hype, is_clip_call, is_signoff) for a non-bot chat message."""
     stripped = text.strip()
-    if not stripped:
-        return 1.0, False
-    tokens = _WORD_RE.findall(stripped.lower())
-    hype_hits = sum(1 for tok in tokens if tok in _HYPE_WORD_TOKENS)
-    hype_hits += sum(stripped.count(em) for em in _HYPE_EMOJI_TOKENS)
-    has_punct_hype = bool(_MULTI_PUNCT_RE.search(stripped))
-    if hype_hits >= 2:
-        return 3.0, True
-    if hype_hits == 1 or has_punct_hype:
-        return 2.5, True
-    return 1.0, False
+    eff_emotes = max(0, int(emote_count))
+    eff_bits = max(0, int(bits))
+    if not stripped and eff_emotes == 0 and eff_bits < 100:
+        return 1.0, False, False, False
+
+    if stripped and _is_signoff_message(stripped):
+        return 0.25, False, False, True
+
+    tokens = _WORD_RE.findall(stripped.lower()) if stripped else []
+    hype_hits = sum(
+        1
+        for tok in tokens
+        if tok in _HYPE_WORD_TOKENS or _STRETCHED_HYPE_RE.match(tok)
+    )
+    if stripped:
+        hype_hits += sum(stripped.count(em) for em in _HYPE_EMOJI_TOKENS)
+
+    is_clip = bool(
+        stripped
+        and (
+            _CLIP_CALL_PHRASE_RE.search(stripped)
+            or any(tok in _CLIP_CALL_TOKENS for tok in tokens)
+        )
+    )
+    has_punct_hype = bool(_MULTI_PUNCT_RE.search(stripped)) if stripped else False
+    is_caps = _is_all_caps_shout(stripped) if stripped else False
+
+    effective_hits = max(hype_hits, eff_emotes)
+
+    if is_clip:
+        weight = 3.5
+        is_hype = True
+    elif effective_hits >= 3:
+        weight = 3.5
+        is_hype = True
+    elif effective_hits == 2:
+        weight = 3.0
+        is_hype = True
+    elif effective_hits == 1 or has_punct_hype:
+        weight = 2.5
+        is_hype = True
+    elif is_caps:
+        weight = 2.0
+        is_hype = True
+    else:
+        weight = 1.0
+        is_hype = False
+
+    if eff_bits >= 100:
+        is_hype = True
+        bits_bonus = 1.5 if eff_bits >= 500 else 1.0
+        weight = min(5.0, max(weight + bits_bonus, 2.5))
+
+    return weight, is_hype, is_clip, False
+
+
+def _score_chat_message(
+    text: str,
+    emote_count: int = 0,
+    bits: int = 0,
+) -> tuple[float, bool]:
+    """Return (weight, is_hype) for a non-bot chat message."""
+    weight, is_hype, _, _ = _analyze_chat_message(text, emote_count=emote_count, bits=bits)
+    return weight, is_hype
 
 
 def compute_chat_bins(
@@ -1212,12 +1627,13 @@ def compute_chat_bins(
     duration: float | None = None,
     bin_sec: float = 10.0,
 ) -> list[dict[str, float]]:
-    """Bucket chat offsets or message dicts into fixed-width bins with bot filtering and emote weighting."""
+    """Bucket chat offsets or message dicts into fixed-width bins with anti-spam, emote, and burst scoring."""
     if not offsets:
         return []
     bin_sec = max(1.0, float(bin_sec))
 
-    entries: list[tuple[float, float, bool]] = []
+    # Tuple: (t, weight, is_hype, author, is_clip_call, is_signoff)
+    entries: list[tuple[float, float, bool, str, bool, bool]] = []
     for item in offsets:
         if isinstance(item, dict):
             author = str(item.get("author", "") or "").strip().lower()
@@ -1233,41 +1649,117 @@ def compute_chat_bins(
                 continue
             if t < 0.0:
                 continue
-            weight, is_hype = _score_chat_message(text)
-            entries.append((t, weight, is_hype))
+            raw_ec = item.get("emote_count", 0)
+            emote_count = int(raw_ec) if isinstance(raw_ec, (int, float)) and not isinstance(raw_ec, bool) else 0
+            raw_bits = item.get("bits", item.get("bits_spent", 0))
+            bits = int(raw_bits) if isinstance(raw_bits, (int, float)) and not isinstance(raw_bits, bool) else 0
+            weight, is_hype, is_clip, is_signoff = _analyze_chat_message(
+                text,
+                emote_count=emote_count,
+                bits=bits,
+            )
+            entries.append((t, weight, is_hype, author, is_clip, is_signoff))
         elif isinstance(item, (int, float)) and not isinstance(item, bool):
             t = float(item)
             if t >= 0.0:
-                entries.append((t, 1.0, False))
+                entries.append((t, 1.0, False, "", False, False))
 
     if not entries:
         return []
 
-    max_t = max(t for t, _, _ in entries)
+    max_t = max(t for t, _, _, _, _, _ in entries)
     total_dur = max(duration or 0.0, max_t + bin_sec)
     n_bins = max(1, int(np.ceil(total_dur / bin_sec)))
     raw_counts = np.zeros(n_bins, dtype=np.int32)
     weighted_counts = np.zeros(n_bins, dtype=np.float32)
     hype_counts = np.zeros(n_bins, dtype=np.int32)
+    clip_calls = np.zeros(n_bins, dtype=np.int32)
+    signoff_counts = np.zeros(n_bins, dtype=np.int32)
+    author_bin_counts: list[dict[str, int]] = [{} for _ in range(n_bins)]
+    author_bin_clip_seen: list[set[str]] = [set() for _ in range(n_bins)]
+    authored_msg_counts = np.zeros(n_bins, dtype=np.int32)
 
-    for t, weight, is_hype in entries:
+    for t, weight, is_hype, author, is_clip, is_signoff in entries:
         idx = min(n_bins - 1, max(0, int(t // bin_sec)))
+        eff_weight = weight
+        if author:
+            authored_msg_counts[idx] += 1
+            prior = author_bin_counts[idx].get(author, 0)
+            eff_weight = weight / (1.0 + 0.75 * prior)
+            author_bin_counts[idx][author] = prior + 1
         raw_counts[idx] += 1
-        weighted_counts[idx] += weight
+        weighted_counts[idx] += eff_weight
         if is_hype:
             hype_counts[idx] += 1
+        if is_signoff:
+            signoff_counts[idx] += 1
+        if is_clip:
+            if author:
+                if author not in author_bin_clip_seen[idx]:
+                    author_bin_clip_seen[idx].add(author)
+                    clip_calls[idx] += 1
+            else:
+                clip_calls[idx] += 1
 
     med = float(np.median(weighted_counts))
-    std = float(np.std(weighted_counts)) + 1e-6
+    mad = float(np.median(np.abs(weighted_counts - med)))
+    std = float(np.std(weighted_counts))
+    raw_global_scale = (1.4826 * mad) if mad > 1e-6 else std
+    global_scale = max(raw_global_scale, 2.0, 0.25 * med)
+
+    lookback = 6
+    outro_start_t = max(0.0, total_dur - 90.0)
     bins: list[dict[str, float]] = []
     for idx in range(n_bins):
+        cnt = int(raw_counts[idx])
         w_cnt = float(weighted_counts[idx])
-        z = max(0.0, (w_cnt - med) / std)
+        h_cnt = int(hype_counts[idx])
+        s_cnt = int(signoff_counts[idx])
+        u_authors = len(author_bin_counts[idx])
+        c_calls = int(clip_calls[idx])
+        hype_ratio = (h_cnt / cnt) if cnt > 0 else 0.0
+        signoff_ratio = (s_cnt / cnt) if cnt > 0 else 0.0
+
+        global_z = max(0.0, (w_cnt - med) / global_scale) if cnt > 0 else 0.0
+
+        raw_burst_z = 0.0
+        if idx > 0 and cnt > 0:
+            win = weighted_counts[max(0, idx - lookback) : idx]
+            local_med = float(np.median(win))
+            if w_cnt > local_med:
+                local_mad = float(np.median(np.abs(win - local_med)))
+                local_std = float(np.std(win))
+                raw_local_scale = (1.4826 * local_mad) if local_mad > 1e-6 else local_std
+                local_scale = max(raw_local_scale, 2.0, 0.25 * local_med)
+                raw_burst_z = max(0.0, (w_cnt - local_med) / local_scale)
+
+        diversity = 1.0
+        if int(authored_msg_counts[idx]) > 0:
+            if u_authors == 1:
+                diversity = 0.50 if cnt == 1 else 0.35
+            elif u_authors == 2 and cnt >= 6:
+                diversity = 0.55
+
+        burst_z = raw_burst_z * diversity
+        clip_boost = min(2.5, 0.75 * c_calls) * diversity
+        z = max(0.0, max(global_z * diversity, 0.85 * burst_z) + clip_boost) if cnt > 0 else 0.0
+
+        bin_t = idx * bin_sec
+        if signoff_ratio >= 0.45 or (bin_t >= outro_start_t and signoff_ratio >= 0.25):
+            burst_z *= 0.2
+            z *= 0.2
+
         bins.append({
-            "t": round(idx * bin_sec, 2),
-            "count": int(raw_counts[idx]),
+            "t": round(bin_t, 2),
+            "count": cnt,
             "weighted": round(w_cnt, 2),
-            "hype_count": int(hype_counts[idx]),
+            "hype_count": h_cnt,
+            "unique_authors": u_authors,
+            "clip_calls": c_calls,
+            "signoff_count": s_cnt,
+            "signoff_ratio": round(signoff_ratio, 3),
+            "hype_ratio": round(hype_ratio, 3),
+            "burst_z": round(burst_z, 3),
             "z": round(z, 3),
         })
     return bins
@@ -1439,18 +1931,9 @@ def ingest_audio_and_chat(url: str, work_dir: Path) -> dict[str, Any]:
 
     info_json = audio_path.with_suffix(".info.json")
     chat_path = find_chat_file(audio_path)
-    if chat_path is None and "twitch.tv/videos/" in url and shutil.which("TwitchDownloaderCLI"):
-        vod_id = url.rstrip("/").split("/")[-1].split("?")[0]
+    if chat_path is None and extract_twitch_vod_id(url):
         chat_out = audio_path.with_suffix(".chat.json")
-        if vod_id.isdigit() and not chat_out.exists():
-            subprocess.run(
-                ["TwitchDownloaderCLI", "chatdownload", "--id", vod_id, "-o", str(chat_out)],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        if chat_out.exists():
-            chat_path = chat_out
+        chat_path = download_twitch_chat(url, chat_out)
 
     meta = probe_video(audio_path)
     return {

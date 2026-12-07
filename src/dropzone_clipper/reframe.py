@@ -431,6 +431,192 @@ def _box_overlaps_excluded(
     return False
 
 
+def _resolve_scene_track_targets(
+    frame_candidates: list[list[tuple[int | None, float, float]]],
+    cut_frames: list[int],
+    sample_fps: int,
+    fallback_x: float,
+    max_lost_frames: int,
+    min_challenger_streak: int,
+    lead_backfill_sec: float = 2.0,
+    lookahead_sec: float = 1.2,
+    max_span: float | None = None,
+) -> np.ndarray:
+    """Resolve per-frame crop X targets per scene using opening look-ahead consensus, spatial bridging, and backfill.
+
+    Each entry in ``frame_candidates`` is a list of ``(track_id_or_None, crop_x, score)`` tuples already
+    filtered for excluded boxes and clamped/logo-safe.
+    """
+    n_frames = len(frame_candidates)
+    if n_frames == 0:
+        return np.empty(0, dtype=np.float64)
+
+    fps_eff = max(1, int(sample_fps))
+    max_lost_eff = max(0, int(max_lost_frames))
+    min_streak_eff = max(1, int(min_challenger_streak))
+    match_radius = max(240.0, 0.15 * float(max_span)) if (max_span is not None and max_span > 0) else 240.0
+    max_lead_frames = max(0, round(fps_eff * lead_backfill_sec))
+    max_bridge_frames = max(1, round(fps_eff * 0.4))
+
+    scene_bounds = sorted({0, n_frames} | {int(cf) for cf in cut_frames if 0 < int(cf) < n_frames})
+    out = np.empty(n_frames, dtype=np.float64)
+
+    for a, b in pairwise(scene_bounds):
+        seg_len = b - a
+        if seg_len <= 0:
+            continue
+        seg_cands = frame_candidates[a:b]
+
+        # 1. Offline opening consensus: find dominant sustained real track_id across opening look-ahead window
+        lookahead_n = min(seg_len, max(3, round(fps_eff * lookahead_sec)))
+        id_score_sum: dict[int, float] = {}
+        id_frame_count: dict[int, int] = {}
+        id_first_x: dict[int, float] = {}
+        for k in range(lookahead_n):
+            frame_best_by_tid: dict[int, tuple[float, float]] = {}
+            for tid, cx, sc in seg_cands[k]:
+                if tid is None:
+                    continue
+                prev = frame_best_by_tid.get(tid)
+                if prev is None or sc > prev[0]:
+                    frame_best_by_tid[tid] = (float(sc), float(cx))
+            for tid, (sc, cx) in frame_best_by_tid.items():
+                id_score_sum[tid] = id_score_sum.get(tid, 0.0) + sc
+                id_frame_count[tid] = id_frame_count.get(tid, 0) + 1
+                if tid not in id_first_x:
+                    id_first_x[tid] = cx
+
+        repeated_ids = [tid for tid, cnt in id_frame_count.items() if cnt >= 2]
+        if repeated_ids:
+            locked_id: int | None = max(repeated_ids, key=lambda t: (id_score_sum[t], id_frame_count[t]))
+        elif id_score_sum:
+            locked_id = max(id_score_sum, key=lambda t: id_score_sum[t])
+        else:
+            locked_id = None
+
+        seg_xs = np.empty(seg_len, dtype=np.float64)
+        detected_mask = np.zeros(seg_len, dtype=bool)
+        chosen_tids: list[int | None] = [None] * seg_len
+
+        last_x = float(fallback_x)
+        last_locked_x: float | None = None
+        lost_frames = 0
+        challenger_id: int | None = None
+        challenger_streak = 0
+
+        for k in range(seg_len):
+            cands = seg_cands[k]
+            chosen_x: float | None = None
+            frame_tid: int | None = None
+
+            if cands:
+                # Best real-ID candidate matching locked_id (if any)
+                lock_cand: tuple[int | None, float, float] | None = None
+                if locked_id is not None:
+                    for c in cands:
+                        if c[0] == locked_id and (lock_cand is None or c[2] > lock_cand[2]):
+                            lock_cand = c
+
+                if lock_cand is not None:
+                    best_real = max(
+                        (c for c in cands if c[0] is not None),
+                        key=lambda c: c[2],
+                        default=lock_cand,
+                    )
+                    if best_real[0] != locked_id and best_real[2] > lock_cand[2] * 1.65:
+                        if challenger_id == best_real[0]:
+                            challenger_streak += 1
+                        else:
+                            challenger_id = best_real[0]
+                            challenger_streak = 1
+                        if challenger_streak >= min_streak_eff:
+                            locked_id = best_real[0]
+                            challenger_id = None
+                            challenger_streak = 0
+                            selected = best_real
+                        else:
+                            selected = lock_cand
+                    else:
+                        challenger_id = None
+                        challenger_streak = 0
+                        selected = lock_cand
+
+                    chosen_x = float(selected[1])
+                    frame_tid = locked_id
+                    last_locked_x = chosen_x
+                    lost_frames = 0
+                elif locked_id is not None:
+                    # Spatial bridging for unconfirmed ByteTrack detections (track_id is None)
+                    none_cands = [c for c in cands if c[0] is None]
+                    ref_x = last_locked_x if last_locked_x is not None else id_first_x.get(locked_id)
+                    bridged: tuple[int | None, float, float] | None = None
+                    if none_cands and ref_x is not None:
+                        nearest = min(none_cands, key=lambda c: abs(c[1] - ref_x))
+                        if abs(nearest[1] - ref_x) <= match_radius:
+                            bridged = nearest
+
+                    if bridged is not None:
+                        chosen_x = float(bridged[1])
+                        frame_tid = locked_id
+                        last_locked_x = chosen_x
+                        lost_frames = 0
+                        challenger_id = None
+                        challenger_streak = 0
+                    else:
+                        lost_frames += 1
+                        if lost_frames > max_lost_eff:
+                            real_cands = [c for c in cands if c[0] is not None]
+                            best_cand = max(real_cands or cands, key=lambda c: c[2])
+                            locked_id = best_cand[0]
+                            lost_frames = 0
+                            challenger_id = None
+                            challenger_streak = 0
+                            chosen_x = float(best_cand[1])
+                            frame_tid = locked_id
+                            last_locked_x = chosen_x
+                else:
+                    real_cands = [c for c in cands if c[0] is not None]
+                    best_cand = max(real_cands or cands, key=lambda c: c[2])
+                    locked_id = best_cand[0]
+                    lost_frames = 0
+                    challenger_id = None
+                    challenger_streak = 0
+                    chosen_x = float(best_cand[1])
+                    frame_tid = locked_id
+                    last_locked_x = chosen_x
+            else:
+                lost_frames += 1
+
+            if chosen_x is not None:
+                detected_mask[k] = True
+                chosen_tids[k] = frame_tid
+                last_x = chosen_x
+            seg_xs[k] = last_x
+
+        det_indices = np.flatnonzero(detected_mask)
+        if len(det_indices) > 0:
+            # 2. Scene-start missed-detection backfill
+            first_det = int(det_indices[0])
+            if 0 < first_det <= max_lead_frames:
+                anchor_indices = det_indices[: min(5, len(det_indices))]
+                seg_xs[:first_det] = float(np.median(seg_xs[anchor_indices]))
+
+            # 3. Linearly bridge brief mid-scene detection dropouts when the same locked_id recovers
+            for i0, i1 in pairwise(det_indices):
+                i0_i, i1_i = int(i0), int(i1)
+                gap = i1_i - i0_i - 1
+                if 0 < gap <= max_bridge_frames and chosen_tids[i0_i] is not None and chosen_tids[i0_i] == chosen_tids[i1_i]:
+                    x0 = float(seg_xs[i0_i])
+                    x1 = float(seg_xs[i1_i])
+                    span = float(i1_i - i0_i)
+                    for j in range(i0_i + 1, i1_i):
+                        seg_xs[j] = x0 + (x1 - x0) * ((j - i0_i) / span)
+
+        out[a:b] = seg_xs
+
+    return out
+
+
 def _smooth_track_trajectory(
     targets: np.ndarray,
     cut_times: list[float],
@@ -485,11 +671,28 @@ def _smooth_track_trajectory(
             sigma = max(0.8, fps_eff * 0.08)
             filtered = np.clip(gaussian_filter1d(filtered, sigma=sigma, mode="nearest"), min_x, max_x)
 
-        init_span = min(seg_len, max(1, round(fps_eff * 0.25)))
-        cur_x = float(np.clip(np.median(filtered[:init_span]), min_x, max_x))
+        init_span = min(seg_len, max(1, round(fps_eff * 0.15)))
+        anchor_x = float(np.median(filtered[:init_span]))
+        cur_x = float(np.clip(0.5 * float(filtered[0]) + 0.5 * anchor_x, min_x, max_x))
         goal_x = cur_x
         vel = 0.0
         tracking = False
+        lead_in_until = 0
+
+        # Velocity-matched opening lead-in: if subject is already panning cleanly at scene start,
+        # engage tracking immediately instead of stalling inside the deadzone then lurching.
+        k_end = min(seg_len - 1, max(2, round(fps_eff * 0.35)))
+        if seg_len >= 3 and k_end >= 2:
+            disp = float(filtered[k_end] - filtered[0])
+            init_vel = disp / (k_end * dt)
+            diffs = np.diff(filtered[: k_end + 1])
+            sign_v = 1.0 if init_vel > 0.0 else -1.0
+            same_sign_frac = float(np.mean((diffs * sign_v) > 0.0)) if init_vel != 0.0 else 0.0
+            if abs(init_vel) >= 45.0 and same_sign_frac >= 0.70 and abs(disp) >= deadzone * 0.55:
+                tracking = True
+                goal_x = float(filtered[1])
+                vel = float(np.clip(init_vel * 0.65, -0.5 * max_speed, 0.5 * max_speed))
+                lead_in_until = k_end
 
         t_in = (a + np.arange(seg_len, dtype=np.float64)) / float(fps_eff)
         x_in = np.empty(seg_len, dtype=np.float64)
@@ -503,7 +706,7 @@ def _smooth_track_trajectory(
                     goal_x = tgt
             else:
                 goal_x = tgt
-                if abs(tgt - cur_x) <= settle_zone and abs(vel) < 30.0:
+                if k >= lead_in_until and abs(tgt - cur_x) <= settle_zone and abs(vel) < 30.0:
                     tracking = False
 
             err = cur_x - goal_x
@@ -1007,17 +1210,17 @@ def plan_track_sendcmd(
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     frame_bytes = pipe_w * pipe_h * 3
 
-    raw_xs: list[float] = []
-    local_cuts = sorted(c - start for c in scenes if start < c < start + duration)
-    cut_idx = 0
+    frame_candidates: list[list[tuple[int | None, float, float]]] = []
+    raw_local_cuts = sorted(c - start for c in scenes if start < c < start + duration)
+    if duration >= 2.0:
+        local_cuts = [c for c in raw_local_cuts if 0.35 <= c <= duration - 0.35]
+    else:
+        local_cuts = raw_local_cuts
+    cut_frames = [round(c * sample_fps) for c in local_cuts]
+    cut_frame_set = {cf for cf in cut_frames if cf > 0}
     frame_idx = 0
-    locked_id: int | None = None
-    lost_frames = 0
     max_lost_frames = max(1, int(sample_fps * 0.6))
-    challenger_id: int | None = None
-    challenger_streak = 0
     min_challenger_streak = max(2, int(sample_fps * 0.35))
-    last_x = clean_center_x
 
     aborted = False
     try:
@@ -1027,33 +1230,25 @@ def plan_track_sendcmd(
             if len(buf) < frame_bytes:
                 break
             frame = np.frombuffer(buf, dtype=np.uint8).reshape((pipe_h, pipe_w, 3))
-            t_rel = frame_idx / float(sample_fps)
-            t_prev_rel = (frame_idx - 1) / float(sample_fps)
-            while cut_idx < len(local_cuts) and local_cuts[cut_idx] <= t_rel:
-                if frame_idx > 0 and local_cuts[cut_idx] > t_prev_rel:
-                    pred = getattr(model, "predictor", None)
-                    trackers = getattr(pred, "trackers", None) if pred is not None else None
-                    if trackers:
-                        for trk in trackers:
-                            if hasattr(trk, "reset"):
-                                trk.reset()
-                    else:
-                        model.predictor = None
-                    locked_id = None
-                    lost_frames = 0
-                    challenger_id = None
-                    challenger_streak = 0
-                cut_idx += 1
+            if frame_idx in cut_frame_set:
+                pred = getattr(model, "predictor", None)
+                trackers = getattr(pred, "trackers", None) if pred is not None else None
+                if trackers:
+                    for trk in trackers:
+                        if hasattr(trk, "reset"):
+                            trk.reset()
+                else:
+                    model.predictor = None
 
             results = model.track(frame, persist=True, classes=[0, 2, 3, 7], device=torch_dev, verbose=False)
-            chosen_x: float | None = None
+            candidates: list[tuple[int | None, float, float]] = []
 
             if results and results[0].boxes is not None and len(results[0].boxes) > 0:
                 b = results[0].boxes
                 boxes = b.xyxy.cpu().numpy()
                 confs = b.conf.cpu().numpy()
                 clss = b.cls.cpu().numpy().astype(int)
-                ids = b.id.cpu().numpy().astype(int) if b.id is not None else np.arange(len(boxes))
+                ids = b.id.cpu().numpy().astype(int) if b.id is not None else None
 
                 valid_mask = np.ones(len(boxes), dtype=bool)
                 for bi in range(len(boxes)):
@@ -1069,7 +1264,7 @@ def plan_track_sendcmd(
                     v_boxes = boxes[v_indices]
                     v_confs = confs[v_indices]
                     v_clss = clss[v_indices]
-                    v_ids = ids[v_indices]
+                    v_ids = ids[v_indices] if ids is not None else None
 
                     areas = (v_boxes[:, 2] - v_boxes[:, 0]) * (v_boxes[:, 3] - v_boxes[:, 1])
                     cls_weight = np.where(v_clss == 0, 1.5, 1.0)
@@ -1078,59 +1273,27 @@ def plan_track_sendcmd(
                     center_weight = np.clip(1.15 - 0.85 * np.abs(cxs_norm - 0.52), 0.35, 1.15)
                     scores = areas * v_confs * cls_weight * center_weight
 
-                    best_local = int(np.argmax(scores))
-                    best_id = int(v_ids[best_local])
-                    if locked_id is not None and locked_id in v_ids:
-                        lock_local = int(np.where(v_ids == locked_id)[0][0])
-                        if best_id != locked_id and scores[best_local] > scores[lock_local] * 1.65:
-                            if challenger_id == best_id:
-                                challenger_streak += 1
-                            else:
-                                challenger_id = best_id
-                                challenger_streak = 1
-                            if challenger_streak >= min_challenger_streak:
-                                locked_id = best_id
-                                challenger_id = None
-                                challenger_streak = 0
-                            else:
-                                best_local = lock_local
-                        else:
-                            challenger_id = None
-                            challenger_streak = 0
-                            best_local = lock_local
-                        lost_frames = 0
-                    else:
-                        lost_frames += 1
-                        if locked_id is None or lost_frames > max_lost_frames:
-                            locked_id = best_id
-                            lost_frames = 0
-                            challenger_id = None
-                            challenger_streak = 0
-
-                    cx_src = 0.5 * (v_boxes[best_local, 0] + v_boxes[best_local, 2]) * scale_x
-                    chosen_x = float(np.clip(cx_src - target_w * 0.5, clean_min_x, clean_max_x))
-                    if effective_logo_box is not None:
-                        chosen_x = float(
-                            np.clip(
-                                apply_logo_safe_crop_x(
-                                    chosen_x,
-                                    cx_src,
-                                    target_w,
-                                    src_w,
-                                    effective_logo_box,
-                                ),
-                                clean_min_x,
-                                clean_max_x,
+                    for vi in range(len(v_indices)):
+                        cx_src = float(0.5 * (v_boxes[vi, 0] + v_boxes[vi, 2]) * scale_x)
+                        cand_x = float(np.clip(cx_src - target_w * 0.5, clean_min_x, clean_max_x))
+                        if effective_logo_box is not None:
+                            cand_x = float(
+                                np.clip(
+                                    apply_logo_safe_crop_x(
+                                        cand_x,
+                                        cx_src,
+                                        target_w,
+                                        src_w,
+                                        effective_logo_box,
+                                    ),
+                                    clean_min_x,
+                                    clean_max_x,
+                                )
                             )
-                        )
+                        tid = int(v_ids[vi]) if v_ids is not None else None
+                        candidates.append((tid, cand_x, float(scores[vi])))
 
-            # Hold steady when no central YOLO target is detected instead of drifting on optical flow
-            if chosen_x is None:
-                lost_frames += 1
-                chosen_x = last_x
-
-            last_x = float(np.clip(chosen_x, clean_min_x, clean_max_x))
-            raw_xs.append(last_x)
+            frame_candidates.append(candidates)
             frame_idx += 1
     except Exception:
         aborted = True
@@ -1145,10 +1308,18 @@ def plan_track_sendcmd(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-    if not raw_xs:
-        raw_xs = [clean_center_x]
-
-    xs = np.array(raw_xs, dtype=np.float64)
+    if not frame_candidates:
+        xs = np.array([clean_center_x], dtype=np.float64)
+    else:
+        xs = _resolve_scene_track_targets(
+            frame_candidates=frame_candidates,
+            cut_frames=cut_frames,
+            sample_fps=sample_fps,
+            fallback_x=clean_center_x,
+            max_lost_frames=max_lost_frames,
+            min_challenger_streak=min_challenger_streak,
+            max_span=max(0.0, clean_max_x - clean_min_x),
+        )
     segments = _smooth_track_trajectory(
         targets=xs,
         cut_times=local_cuts,

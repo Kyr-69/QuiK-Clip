@@ -10,7 +10,14 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from .render import detect_credit_platform
 from .signals import probe_video
+
+_CREDIT_PLATFORM_LABELS: dict[str, str] = {
+    "youtube": "YouTube",
+    "twitch": "Twitch",
+    "kick": "Kick",
+}
 
 
 def _frames_to_smpte(total_frames: int, fps: int = 30) -> str:
@@ -366,8 +373,10 @@ def format_post_copy(
     hook: str,
     hashtags: list[str] | tuple[str, ...] = ("#shorts", "#gaming", "#clips"),
     music_credit: str | None = None,
+    credit_text: str = "",
+    credit_platform: str = "",
 ) -> str:
-    """Format one combined description + hashtags block (capped at 4 hashtags)."""
+    """Format one combined description + optional streamer/music credits + hashtags block (capped at 4 hashtags)."""
     clean_hook = (hook or "Watch till the end").strip()
     tags: list[str] = []
     for raw in hashtags:
@@ -384,6 +393,14 @@ def format_post_copy(
         tags = ["#shorts", "#gaming", "#clips"]
 
     lines = [clean_hook]
+    clean_credit = " ".join(str(credit_text or "").split())
+    if clean_credit:
+        plat = detect_credit_platform(credit_platform)
+        plat_label = _CREDIT_PLATFORM_LABELS.get(plat, "")
+        if plat_label:
+            lines.append(f"Credit: {clean_credit} ({plat_label})")
+        else:
+            lines.append(f"Credit: {clean_credit}")
     if music_credit:
         lines.append(music_credit.strip())
     lines.append(" ".join(tags))
@@ -395,10 +412,18 @@ def write_post_copy(
     hook: str,
     hashtags: list[str] | tuple[str, ...] = ("#shorts", "#gaming", "#clips"),
     music_credit: str | None = None,
+    credit_text: str = "",
+    credit_platform: str = "",
 ) -> tuple[Path, str]:
     """Write ready-to-paste post copy text file and return (path, text)."""
     post_path.parent.mkdir(parents=True, exist_ok=True)
-    text = format_post_copy(hook=hook, hashtags=hashtags, music_credit=music_credit)
+    text = format_post_copy(
+        hook=hook,
+        hashtags=hashtags,
+        music_credit=music_credit,
+        credit_text=credit_text,
+        credit_platform=credit_platform,
+    )
     post_path.write_text(text, encoding="utf-8")
     return post_path, text
 
@@ -407,6 +432,8 @@ def build_publish_kit(
     clip_entry: dict[str, Any],
     default_hashtags: list[str] | tuple[str, ...] = ("#shorts", "#gaming", "#clips"),
     fps: int = 30,
+    credit_text: str = "",
+    credit_platform: str = "",
 ) -> dict[str, Any]:
     """Generate cover image, post copy text, CMX 3600 EDL timeline, FCPXML 1.10, and ZIP publish kit."""
     raw_mp4 = clip_entry.get("clip") or clip_entry.get("mp4")
@@ -426,11 +453,34 @@ def build_publish_kit(
         if isinstance(entry_tags, (list, tuple)) and len(entry_tags) > 0
         else default_hashtags
     )
+    eff_credit_text = str(credit_text or clip_entry.get("credit_text") or "").strip()
+    eff_credit_platform = str(credit_platform or clip_entry.get("credit_platform") or "").strip()
+    if not eff_credit_text or not eff_credit_platform:
+        meta_cand: Path | None = None
+        meta_raw_early = clip_entry.get("meta")
+        if meta_raw_early and Path(str(meta_raw_early)).is_file():
+            meta_cand = Path(str(meta_raw_early))
+        else:
+            sibling_meta = mp4_path.with_suffix(".meta.json")
+            if sibling_meta.is_file():
+                meta_cand = sibling_meta
+        if meta_cand is not None:
+            try:
+                meta_data = json.loads(meta_cand.read_text(encoding="utf-8"))
+                if isinstance(meta_data, dict):
+                    if not eff_credit_text:
+                        eff_credit_text = str(meta_data.get("credit_text") or "").strip()
+                    if not eff_credit_platform:
+                        eff_credit_platform = str(meta_data.get("credit_platform") or "").strip()
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
     post_path, post_text = write_post_copy(
         Path(f"{stem_base}.post.txt"),
         hook=str(clip_entry.get("hook") or ""),
         hashtags=eff_hashtags,
         music_credit=clip_entry.get("music_credit"),
+        credit_text=eff_credit_text,
+        credit_platform=eff_credit_platform,
     )
 
     start_sec = float(clip_entry.get("start") or 0.0)

@@ -45,6 +45,7 @@ from .signals import find_chat_file
 
 FastMCP = MCPServer
 _VALID_MODES = {"blur", "track", "split", "greenscreen", "pip", "dual", "dynamic"}
+_VALID_CREDIT_PLATFORMS = {"auto", "youtube", "twitch", "kick", "none"}
 _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
 _DOWNLOAD_MEDIA_TYPES = {
     ".mp4": "video/mp4",
@@ -228,6 +229,9 @@ def _merge_style_and_zoom(
     caption_style: str = "",
     safe_zone: str = "",
     punch_zoom: bool | None = None,
+    credit_text: str = "",
+    credit_platform: str = "auto",
+    no_credit: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
     eff, err = _merge_caption_style(overrides, caption_style)
     if err is not None:
@@ -248,6 +252,27 @@ def _merge_style_and_zoom(
         ref_ov = dict(merged.get("reframe") or {}) if isinstance(merged.get("reframe"), dict) else {}
         ref_ov["punch_zoom"] = bool(punch_zoom)
         merged["reframe"] = ref_ov
+        eff = merged
+
+    clean_cp = (credit_platform or "auto").strip().lower()
+    if clean_cp not in _VALID_CREDIT_PLATFORMS:
+        return (
+            None,
+            f"Invalid credit_platform '{credit_platform}'. Must be one of {sorted(_VALID_CREDIT_PLATFORMS)}",
+        )
+    clean_ct = (credit_text or "").strip()
+    if no_credit or clean_ct or clean_cp != "auto":
+        merged = dict(eff) if isinstance(eff, dict) else {}
+        cap_ov = dict(merged.get("captions") or {}) if isinstance(merged.get("captions"), dict) else {}
+        if no_credit:
+            cap_ov["credit_enabled"] = False
+        else:
+            if clean_ct:
+                cap_ov["credit_text"] = clean_ct
+                cap_ov["credit_enabled"] = True
+            if clean_cp != "auto":
+                cap_ov["credit_platform"] = clean_cp
+        merged["captions"] = cap_ov
         eff = merged
 
     return eff, None
@@ -776,6 +801,18 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             bool,
             Field(description="When true, bypass cached pipeline_stamp/signal artifacts and re-analyze from scratch."),
         ] = False,
+        credit_text: Annotated[
+            str,
+            Field(description="Optional streamer credit badge override (e.g. 'IShowSpeed'). Leave empty to auto-detect from VOD metadata."),
+        ] = "",
+        credit_platform: Annotated[
+            str,
+            Field(description="Streamer credit platform icon: 'auto' (default), 'youtube', 'twitch', 'kick', or 'none'."),
+        ] = "auto",
+        no_credit: Annotated[
+            bool,
+            Field(description="When true, disable the in-clip streamer credit badge."),
+        ] = False,
     ) -> dict[str, Any]:
         """Enqueue an async multi-clip vertical render job (supports v3.2 overrides like render.trim_silence, render.sfx_enabled, render.sfx_preset, render.render_workers, captions.export_srt, captions.llm_proofread; clip outputs include srt and srt_download_url). Poll get_job_status(job_id) every poll_after_sec."""
         try:
@@ -797,6 +834,9 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 caption_style=caption_style,
                 safe_zone=safe_zone,
                 punch_zoom=punch_zoom,
+                credit_text=credit_text,
+                credit_platform=credit_platform,
+                no_credit=bool(no_credit),
             )
             if opt_err is not None:
                 return {"error": opt_err}
@@ -1027,6 +1067,18 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 description="Optional experimental mid-clip cuts for mode='dynamic', e.g. '0:pip,11.5:fullscreen,16.5:pip'."
             ),
         ] = "",
+        credit_text: Annotated[
+            str,
+            Field(description="Optional streamer credit badge override (e.g. 'IShowSpeed'). Leave empty to auto-detect from VOD metadata."),
+        ] = "",
+        credit_platform: Annotated[
+            str,
+            Field(description="Streamer credit platform icon: 'auto' (default), 'youtube', 'twitch', 'kick', or 'none'."),
+        ] = "auto",
+        no_credit: Annotated[
+            bool,
+            Field(description="When true, disable the in-clip streamer credit badge."),
+        ] = False,
     ) -> dict[str, Any]:
         """Synchronously render one [start, end] 9:16 vertical clip (supports v3.2 overrides render.trim_silence, render.sfx_enabled, render.sfx_preset, render.render_workers, captions.export_srt, captions.llm_proofread). Returns {ok, clip, download_url?, srt?, srt_download_url?, meta, music_credit, start, end, hook, mode, kit_path?} or {error}."""
         try:
@@ -1041,6 +1093,9 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 caption_style=caption_style,
                 safe_zone=safe_zone,
                 punch_zoom=punch_zoom,
+                credit_text=credit_text,
+                credit_platform=credit_platform,
+                no_credit=bool(no_credit),
             )
             if opt_err is not None:
                 return {"error": opt_err}
@@ -1059,6 +1114,9 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                         overrides=eff_overrides,
                         export_kits=bool(export_kits),
                         layout_cuts=layout_cuts or None,
+                        credit_text=credit_text or None,
+                        credit_platform=credit_platform,
+                        no_credit=bool(no_credit),
                     )
 
             res = await asyncio.to_thread(_locked_render)

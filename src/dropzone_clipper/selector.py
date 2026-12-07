@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import urllib.request
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -561,6 +562,34 @@ def _compute_chat_z_bins(chat_bins: list[dict[str, float]] | None) -> list[tuple
     return out
 
 
+def _prepare_sorted_bins(
+    bins: list[dict[str, float]] | None,
+) -> tuple[list[dict[str, float]] | None, list[float] | None]:
+    if not bins:
+        return None, None
+    ts = [float(b.get("t", 0.0)) for b in bins]
+    if len(ts) >= 2 and any(ts[i] > ts[i + 1] for i in range(len(ts) - 1)):
+        ordered = sorted(bins, key=lambda b: float(b.get("t", 0.0)))
+        ts = [float(b.get("t", 0.0)) for b in ordered]
+        return ordered, ts
+    return bins, ts
+
+
+def _prepare_sorted_words(
+    words: list[WordTiming] | None,
+) -> tuple[list[WordTiming] | None, list[float] | None, float]:
+    if not words:
+        return None, None, 0.0
+    starts = [float(w.start) for w in words]
+    if len(starts) >= 2 and any(starts[i] > starts[i + 1] for i in range(len(starts) - 1)):
+        ordered = sorted(words, key=lambda w: float(w.start))
+        starts = [float(w.start) for w in ordered]
+    else:
+        ordered = words
+    max_dur = max((max(0.0, float(w.end) - float(w.start)) for w in ordered), default=0.0)
+    return ordered, starts, max_dur
+
+
 def _compute_score_breakdown(
     start: float,
     end: float,
@@ -572,15 +601,28 @@ def _compute_score_breakdown(
     heatmap: list[dict[str, float]] | None = None,
     _audio_z: list[tuple[float, float]] | None = None,
     _chat_z: list[tuple[float, float]] | None = None,
+    _audio_ts: list[float] | None = None,
+    _chat_ts: list[float] | None = None,
+    _word_starts: list[float] | None = None,
+    _word_max_dur: float = 0.0,
 ) -> dict[str, float]:
     """Compute transparent 0-100 virality score breakdown for a clip window."""
     # 1. Audio energy (0-100)
     energy = 0.0
     if audio_bins:
         audio_z = _audio_z if _audio_z is not None else _compute_audio_z_bins(audio_bins)
+        n_audio = min(len(audio_bins), len(audio_z))
+        if _audio_ts is not None and len(_audio_ts) == len(audio_bins):
+            a_lo = bisect_left(_audio_ts, start - 0.5)
+            a_hi = min(n_audio, bisect_right(_audio_ts, end + 0.5))
+        else:
+            a_lo = 0
+            a_hi = n_audio
         in_win_az: list[float] = []
         in_win_vr: list[float] = []
-        for b, (t, z) in zip(audio_bins, audio_z, strict=False):
+        for idx_a in range(a_lo, a_hi):
+            b = audio_bins[idx_a]
+            t, z = audio_z[idx_a]
             if start - 0.5 <= t <= end + 0.5:
                 eff_z = z
                 if "voice_ratio" in b:
@@ -602,31 +644,91 @@ def _compute_score_breakdown(
     chat = 0.0
     if chat_bins:
         chat_z = _chat_z if _chat_z is not None else _compute_chat_z_bins(chat_bins)
+        n_chat = min(len(chat_bins), len(chat_z))
         bin_span = (
             max(1.0, float(chat_bins[1].get("t", 10.0)) - float(chat_bins[0].get("t", 0.0)))
             if len(chat_bins) >= 2
             else 10.0
         )
+        if _chat_ts is not None and len(_chat_ts) == len(chat_bins):
+            c_lo = bisect_left(_chat_ts, start - bin_span)
+            c_hi = min(n_chat, bisect_right(_chat_ts, end + 3.0))
+            chat_end_t = (_chat_ts[-1] + bin_span) if _chat_ts else 0.0
+        else:
+            c_lo = 0
+            c_hi = n_chat
+            chat_end_t = max((float(b.get("t", 0.0)) for b in chat_bins), default=0.0) + bin_span
         overlap_z: list[float] = []
+        overlap_burst_z: list[float] = []
         hype_total = 0
+        clip_call_total = 0
+        signoff_total = 0
+        raw_msg_total = 0
+        max_signoff_ratio = 0.0
+        max_unique_authors = 0
+        has_author_meta = False
         count_total = 0.0
-        for b, (t, z) in zip(chat_bins, chat_z, strict=False):
+        for idx_c in range(c_lo, c_hi):
+            b = chat_bins[idx_c]
+            t, z = chat_z[idx_c]
             if t <= end + 3.0 and (t + bin_span) >= start:
                 overlap_z.append(max(0.0, z))
+                if "burst_z" in b:
+                    overlap_burst_z.append(max(0.0, float(b.get("burst_z", 0.0))))
                 hype_total += int(b.get("hype_count", 0))
+                clip_call_total += int(b.get("clip_calls", 0))
+                b_cnt = int(b.get("count", 0))
+                raw_msg_total += b_cnt
+                if "signoff_count" in b:
+                    signoff_total += int(b.get("signoff_count", 0))
+                elif "signoff_ratio" in b and b_cnt > 0:
+                    signoff_total += int(round(float(b.get("signoff_ratio", 0.0)) * b_cnt))
+                if "signoff_ratio" in b:
+                    max_signoff_ratio = max(max_signoff_ratio, float(b.get("signoff_ratio", 0.0)))
+                if "unique_authors" in b:
+                    has_author_meta = True
+                    max_unique_authors = max(max_unique_authors, int(b.get("unique_authors", 0)))
                 count_total += float(b.get("weighted", b.get("count", 0.0)))
         if overlap_z:
             max_cz = max(overlap_z)
-            if max_cz > 0.0 or hype_total > 0:
-                raw_c = 0.85 * min(1.0, max_cz / 3.5) + 0.15 * min(1.0, hype_total / 5.0)
+            max_bz = max(overlap_burst_z) if overlap_burst_z else 0.0
+            eff_cz = max(max_cz, 0.85 * max_bz)
+            eff_signoff_ratio = (
+                (signoff_total / raw_msg_total) if raw_msg_total > 0 else max_signoff_ratio
+            )
+            in_chat_outro = chat_end_t > 0.0 and end >= max(0.0, chat_end_t - 90.0)
+            is_signoff_win = eff_signoff_ratio >= 0.45 or (in_chat_outro and eff_signoff_ratio >= 0.25)
+            if eff_cz > 0.0 or hype_total > 0 or clip_call_total > 0:
+                z_curve = eff_cz / (eff_cz + 3.0)
+                hype_part = min(1.0, hype_total / 5.0)
+                clip_part = (clip_call_total / (clip_call_total + 2.0)) if clip_call_total > 0 else 0.0
+                div_part = (
+                    min(1.0, max(0, max_unique_authors - 3) / 7.0)
+                    if has_author_meta
+                    else 0.0
+                )
+                raw_c = 0.80 * z_curve + 0.13 * hype_part + 0.04 * clip_part + 0.03 * div_part
+                if is_signoff_win:
+                    raw_c *= 0.25
+                if has_author_meta and max_unique_authors == 1 and count_total > 4.0:
+                    raw_c *= 0.45
                 chat = round(max(0.0, min(100.0, raw_c * 100.0)), 1)
             elif count_total > 0.0:
-                chat = round(min(40.0, count_total * 4.0), 1)
+                fallback_chat = min(40.0, count_total * 4.0)
+                if is_signoff_win:
+                    fallback_chat *= 0.25
+                chat = round(fallback_chat, 1)
 
     # 3. Transcript hook strength (0-100)
     hook = 0.0
     if words:
-        in_win_w = [w for w in words if w.end > start and w.start < end and _clean_token(w.word)]
+        if _word_starts is not None and len(_word_starts) == len(words):
+            w_lo = bisect_left(_word_starts, start - _word_max_dur - 1e-6)
+            w_hi = bisect_left(_word_starts, end)
+            word_slice = words[w_lo:w_hi]
+        else:
+            word_slice = words
+        in_win_w = [w for w in word_slice if w.end > start and w.start < end and _clean_token(w.word)]
         if in_win_w:
             dur = max(1.0, end - start)
             pace_score = min(1.0, (len(in_win_w) / dur) / 2.5)
@@ -676,8 +778,19 @@ def _compute_score_breakdown(
         if total_w > 0.0
         else 0.0
     )
+    synergy_bonus = 0.0
+    if chat >= 55.0:
+        chat_strength = min(1.0, (chat - 55.0) / 45.0)
+        if energy >= 50.0:
+            energy_strength = min(1.0, (energy - 50.0) / 50.0)
+            synergy_bonus += 4.0 + 4.0 * (0.5 * chat_strength + 0.5 * energy_strength)
+        if hook >= 50.0:
+            hook_strength = min(1.0, (hook - 50.0) / 50.0)
+            synergy_bonus += 4.0 + 4.0 * (0.5 * chat_strength + 0.5 * hook_strength)
+        synergy_bonus = min(12.0, synergy_bonus)
+    base_virality = min(100.0, base_virality + synergy_bonus)
     if voice_bookmark:
-        virality = round(max(90.0, min(100.0, 0.55 * vb_score + 0.45 * base_virality)), 1)
+        virality = round(max(90.0, min(100.0, 90.0 + 0.10 * base_virality)), 1)
     else:
         virality = round(max(0.0, min(100.0, base_virality)), 1)
 
@@ -755,6 +868,11 @@ def detect_voice_bookmarks(
     min_dur = max(1.0, float(min_duration_sec))
     max_dur = max(min_dur, float(max_duration_sec))
     sorted_starts, sorted_ends = _build_boundary_anchors(merged, scenes or [])
+    ordered_audio, pre_audio_ts = _prepare_sorted_bins(audio_bins)
+    ordered_chat, pre_chat_ts = _prepare_sorted_bins(chat_bins)
+    ordered_words, pre_word_starts, pre_word_max_dur = _prepare_sorted_words(merged)
+    pre_audio_z = _compute_audio_z_bins(ordered_audio) if ordered_audio else None
+    pre_chat_z = _compute_chat_z_bins(ordered_chat) if ordered_chat else None
 
     bookmarks: list[ClipCandidate] = []
     last_trigger_t: float | None = None
@@ -797,11 +915,17 @@ def detect_voice_bookmarks(
         breakdown = _compute_score_breakdown(
             start=start,
             end=end,
-            audio_bins=audio_bins,
-            chat_bins=chat_bins,
-            words=merged,
+            audio_bins=ordered_audio,
+            chat_bins=ordered_chat,
+            words=ordered_words,
             hook_keywords=hook_keywords,
             voice_bookmark=True,
+            _audio_z=pre_audio_z,
+            _chat_z=pre_chat_z,
+            _audio_ts=pre_audio_ts,
+            _chat_ts=pre_chat_ts,
+            _word_starts=pre_word_starts,
+            _word_max_dur=pre_word_max_dur,
         )
         bookmarks.append(ClipCandidate(
             start=start,
@@ -1132,6 +1256,119 @@ def select_highlights_with_llm(
     return sorted(chosen, key=lambda c: c.start)
 
 
+def _chat_bin_eff_z(b: dict[str, float]) -> float:
+    return max(float(b.get("z", 0.0)), 0.85 * float(b.get("burst_z", 0.0)))
+
+
+def _snap_chat_reaction_window(
+    peak_idx: int,
+    chat_bins: list[dict[str, float]],
+    bin_sec: float,
+    duration: float | None,
+    clip_len: float,
+    pre_roll: float,
+    lag: float,
+    min_dur: float,
+    max_dur: float,
+) -> tuple[float, float]:
+    """Snap a chat spike window to reaction onset (setup before punchline) and sustained payoff tail."""
+    peak_bin = chat_bins[peak_idx]
+    peak_t = float(peak_bin.get("t", 0.0))
+    eff_bin_sec = max(1.0, float(bin_sec))
+    eff_min_dur = max(4.0, float(min_dur))
+    eff_max_dur = max(eff_min_dur, float(max_dur))
+    eff_clip_len = max(eff_min_dur, min(eff_max_dur, float(clip_len)))
+
+    max_step = eff_bin_sec * 1.5
+    has_prev_contig = (
+        peak_idx > 0
+        and 0.0 < (peak_t - float(chat_bins[peak_idx - 1].get("t", 0.0))) <= max_step
+    )
+    has_next_contig = (
+        peak_idx + 1 < len(chat_bins)
+        and 0.0 < (float(chat_bins[peak_idx + 1].get("t", 0.0)) - peak_t) <= max_step
+    )
+    if not (has_prev_contig or has_next_contig):
+        spike_t = max(0.0, peak_t - lag)
+        start = max(0.0, spike_t - pre_roll)
+        end = start + eff_clip_len
+        if duration is not None and duration > 0:
+            end = min(duration, end)
+            start = max(0.0, end - eff_clip_len)
+        return round(start, 3), round(end, 3)
+
+    peak_z = _chat_bin_eff_z(peak_bin)
+    elev_thresh = max(1.0, min(1.5, 0.35 * peak_z))
+
+    onset_idx = peak_idx
+    steps_back = 0
+    while onset_idx > 0 and steps_back < 4:
+        cur_t = float(chat_bins[onset_idx].get("t", 0.0))
+        prev_t = float(chat_bins[onset_idx - 1].get("t", 0.0))
+        if not (0.0 < (cur_t - prev_t) <= max_step):
+            break
+        if _chat_bin_eff_z(chat_bins[onset_idx - 1]) >= elev_thresh:
+            onset_idx -= 1
+            steps_back += 1
+        else:
+            break
+
+    tail_idx = peak_idx
+    steps_fwd = 0
+    while tail_idx + 1 < len(chat_bins) and steps_fwd < 4:
+        cur_t = float(chat_bins[tail_idx].get("t", 0.0))
+        next_t = float(chat_bins[tail_idx + 1].get("t", 0.0))
+        if not (0.0 < (next_t - cur_t) <= max_step):
+            break
+        if _chat_bin_eff_z(chat_bins[tail_idx + 1]) >= elev_thresh:
+            tail_idx += 1
+            steps_fwd += 1
+        else:
+            break
+
+    onset_t = float(chat_bins[onset_idx].get("t", peak_t))
+    tail_t = float(chat_bins[tail_idx].get("t", peak_t))
+
+    if onset_idx < peak_idx or tail_idx > peak_idx:
+        setup_lead = (
+            min(pre_roll, max(8.0, pre_roll * 0.6))
+            if onset_idx < peak_idx
+            else pre_roll
+        )
+        start = max(0.0, onset_t - lag - setup_lead)
+        end = max(start + eff_min_dur, tail_t + eff_bin_sec * 0.75)
+    else:
+        spike_t = max(0.0, peak_t - lag)
+        start = max(0.0, spike_t - pre_roll)
+        end = max(start + eff_clip_len, peak_t + eff_bin_sec * 0.5)
+
+    eff_dur = float(duration) if (duration is not None and duration > 0.0) else None
+    if eff_dur is not None:
+        end = min(eff_dur, end)
+
+    if (end - start) > eff_max_dur:
+        if peak_t <= start + eff_max_dur - 3.0:
+            end = start + eff_max_dur
+        else:
+            anchor_end = peak_t + eff_bin_sec * 0.75
+            if eff_dur is not None:
+                anchor_end = min(eff_dur, anchor_end)
+            end = min(end, anchor_end) if anchor_end > start + eff_min_dur else (start + eff_max_dur)
+            start = max(0.0, end - eff_max_dur)
+
+    if (end - start) < eff_min_dur:
+        if eff_dur is not None:
+            end = min(eff_dur, start + eff_min_dur)
+            start = max(0.0, end - eff_min_dur)
+        else:
+            end = start + eff_min_dur
+
+    start = max(0.0, start)
+    if eff_dur is not None:
+        end = min(eff_dur, end)
+    return round(start, 3), round(end, 3)
+
+
 def select_chat_spike_windows(
     chat_bins: list[dict[str, float]],
     duration: float | None = None,
@@ -1144,8 +1381,14 @@ def select_chat_spike_windows(
     max_clips: int = 0,
     chat_spike_z: float = 1.5,
     min_virality_score: float = 45.0,
+    audio_bins: list[dict[str, float]] | None = None,
+    words: list[WordTiming] | None = None,
+    scenes: list[float] | None = None,
+    min_duration_sec: float = 15.0,
+    max_duration_sec: float = 55.0,
+    snap_to_sentence: bool = True,
 ) -> list[ClipCandidate]:
-    """Pick non-overlapping clips from chat-spike bins, starting pre_roll before each spike.
+    """Pick non-overlapping clips from chat-spike bins with reaction-curve & boundary snapping.
 
     When max_clips/top_k <= 0 (unlimited), returns all non-overlapping spikes meeting
     z >= chat_spike_z or virality >= min_virality_score.
@@ -1158,23 +1401,80 @@ def select_chat_spike_windows(
     lag = max(0.0, float(chat_reaction_lag_sec))
     min_z = float(chat_spike_z)
     min_vir = max(0.0, float(min_virality_score))
-    pre_chat_z = _compute_chat_z_bins(chat_bins)
-    ranked = sorted(
-        chat_bins,
-        key=lambda b: (float(b.get("weighted", b.get("count", 0))), float(b.get("z", 0.0))),
-        reverse=True,
-    )
+    eff_min_dur = max(4.0, float(min_duration_sec))
+    eff_max_dur = max(eff_min_dur, float(max_duration_sec))
+
+    ordered_bins = sorted(chat_bins, key=lambda b: float(b.get("t", 0.0)))
+    pre_chat_ts = [float(b.get("t", 0.0)) for b in ordered_bins]
+    pre_chat_z = _compute_chat_z_bins(ordered_bins)
+    ordered_audio, pre_audio_ts = _prepare_sorted_bins(audio_bins)
+    pre_audio_z = _compute_audio_z_bins(ordered_audio) if ordered_audio else None
+    merged_words = merge_subwords(words) if words else []
+    ordered_words, pre_word_starts, pre_word_max_dur = _prepare_sorted_words(merged_words or None)
+    sorted_starts: list[float] = []
+    sorted_ends: list[float] = []
+    if snap_to_sentence and (merged_words or scenes):
+        sorted_starts, sorted_ends = _build_boundary_anchors(merged_words, scenes or [])
+
+    def _composite_strength(b: dict[str, float]) -> float:
+        z_val = float(b.get("z", 0.0))
+        burst_z = float(b.get("burst_z", 0.0))
+        clip_calls = max(0.0, float(b.get("clip_calls", 0.0)))
+        return max(z_val, 0.85 * burst_z) + min(0.4, 0.15 * clip_calls)
+
+    def _rank_key(item: tuple[int, dict[str, float]]) -> tuple[float, float, float]:
+        _, b = item
+        z_val = float(b.get("z", 0.0))
+        weighted = float(b.get("weighted", b.get("count", 0.0)))
+        return (_composite_strength(b), weighted, z_val)
+
+    ranked = sorted(enumerate(ordered_bins), key=_rank_key, reverse=True)
     chosen: list[ClipCandidate] = []
-    for b in ranked:
+    chat_only_mode = ordered_audio is None and not ordered_words
+    for idx, b in ranked:
         count = float(b.get("count", 0))
         if count <= 0:
             continue
-        spike_t = max(0.0, float(b["t"]) - lag)
-        start = max(0.0, spike_t - pre_roll)
-        end = start + clip_len
-        if duration is not None and duration > 0:
-            end = min(duration, end)
-            start = max(0.0, end - clip_len)
+        eff_z = _chat_bin_eff_z(b)
+        if unlimited and chat_only_mode and eff_z < min_z and int(b.get("clip_calls", 0)) < 2:
+            continue
+        start, end = _snap_chat_reaction_window(
+            peak_idx=idx,
+            chat_bins=ordered_bins,
+            bin_sec=bin_sec,
+            duration=duration,
+            clip_len=clip_len,
+            pre_roll=pre_roll,
+            lag=lag,
+            min_dur=eff_min_dur,
+            max_dur=eff_max_dur,
+        )
+        if snap_to_sentence and (sorted_starts or sorted_ends):
+            start = max(0.0, _nearest_snap(start, sorted_starts, max_delta=1.5))
+            snapped_end = max(start + 4.0, _nearest_snap(end, sorted_ends, max_delta=1.5))
+            if duration is not None and duration > 0.0:
+                eff_dur = float(duration)
+                end = min(eff_dur, snapped_end)
+            else:
+                eff_dur = max(
+                    snapped_end,
+                    start + eff_min_dur,
+                    sorted_ends[-1] if sorted_ends else 0.0,
+                    merged_words[-1].end if merged_words else 0.0,
+                )
+                end = snapped_end
+            start, end = _clamp_and_snap_window(
+                start=start,
+                end=end,
+                duration=eff_dur,
+                min_dur=eff_min_dur,
+                max_dur=eff_max_dur,
+                sorted_starts=sorted_starts,
+                sorted_ends=sorted_ends,
+                merged_words=merged_words,
+                snap_to_sentence=True,
+                snap_max_delta=1.5,
+            )
         if end - start < 4.0:
             continue
         if any(not (end + gap <= c.start or start >= c.end + gap) for c in chosen):
@@ -1184,20 +1484,32 @@ def select_chat_spike_windows(
         breakdown = _compute_score_breakdown(
             start=c_start,
             end=c_end,
-            audio_bins=None,
-            chat_bins=chat_bins,
-            words=None,
+            audio_bins=ordered_audio,
+            chat_bins=ordered_bins,
+            words=ordered_words,
             voice_bookmark=False,
+            _audio_z=pre_audio_z,
             _chat_z=pre_chat_z,
+            _audio_ts=pre_audio_ts,
+            _chat_ts=pre_chat_ts,
+            _word_starts=pre_word_starts,
+            _word_max_dur=pre_word_max_dur,
         )
-        if unlimited and float(b.get("z", 0.0)) < min_z and float(breakdown.get("virality", 0.0)) < min_vir:
+        if (
+            unlimited
+            and eff_z < min_z
+            and int(b.get("clip_calls", 0)) < 2
+            and float(breakdown.get("virality", 0.0)) < min_vir
+        ):
             continue
+        rank_strength = _composite_strength(b)
+        spike_t = max(0.0, float(b["t"]) - lag)
         peak = min(c_end, max(c_start, spike_t + bin_sec * 0.5))
         chosen.append(ClipCandidate(
             start=c_start,
             end=c_end,
             peak=round(peak, 2),
-            score=round(breakdown["virality"] / 10.0, 3),
+            score=round(rank_strength, 3),
             score_breakdown=breakdown,
         ))
         if not unlimited and len(chosen) >= eff_limit:
@@ -1411,14 +1723,33 @@ def score_windows(
                 scores[idx] += hm_weight * val
 
     if chat_bins:
-        # Distribute 10s chat spike z-score across the bin, shifted slightly back for reaction lag
+        # Distribute chat spike z/burst_z + sustained-burst + clip_calls across the bin, shifted back for lag
         span = max(1, round(chat_bin_sec))
-        for cb in chat_bins:
-            z_val = float(cb.get("z", 0.0))
-            if z_val <= 0.0:
+        ordered_cb = sorted(chat_bins, key=lambda b: float(b.get("t", 0.0)))
+        eff_zs = [_chat_bin_eff_z(cb) for cb in ordered_cb]
+        for i_cb, cb in enumerate(ordered_cb):
+            eff_z = eff_zs[i_cb]
+            clip_calls = int(cb.get("clip_calls", 0))
+            if eff_z <= 0.0 and clip_calls <= 0:
                 continue
+            sustained = 0.0
+            if eff_z >= 1.2:
+                cb_t = float(cb.get("t", 0.0))
+                prev_adj = (
+                    i_cb > 0
+                    and (cb_t - float(ordered_cb[i_cb - 1].get("t", 0.0))) <= chat_bin_sec * 1.5
+                    and eff_zs[i_cb - 1] >= 1.2
+                )
+                next_adj = (
+                    i_cb + 1 < len(ordered_cb)
+                    and (float(ordered_cb[i_cb + 1].get("t", 0.0)) - cb_t) <= chat_bin_sec * 1.5
+                    and eff_zs[i_cb + 1] >= 1.2
+                )
+                if prev_adj or next_adj:
+                    sustained = 0.55 if (prev_adj and next_adj) else 0.35
+            clip_boost = min(0.4, 0.15 * clip_calls)
             base_t = max(0, int(float(cb["t"]) - float(cfg.chat_reaction_lag_sec)))
-            boost = w_chat * min(4.0, z_val)
+            boost = w_chat * min(5.0, eff_z + sustained + clip_boost)
             for offset_s in range(span):
                 idx = min(n_sec - 1, max(0, base_t + offset_s))
                 scores[idx] += boost
@@ -1445,8 +1776,11 @@ def score_windows(
 
     ranked_starts = np.argsort(-win_scores)
     sorted_starts, sorted_ends = _build_boundary_anchors(merged_words, scenes)
-    pre_audio_z = _compute_audio_z_bins(audio_bins)
-    pre_chat_z = _compute_chat_z_bins(chat_bins)
+    ordered_audio_bins, pre_audio_ts = _prepare_sorted_bins(audio_bins)
+    ordered_chat_bins, pre_chat_ts = _prepare_sorted_bins(chat_bins)
+    ordered_words, pre_word_starts, pre_word_max_dur = _prepare_sorted_words(merged_words or None)
+    pre_audio_z = _compute_audio_z_bins(ordered_audio_bins)
+    pre_chat_z = _compute_chat_z_bins(ordered_chat_bins)
     chosen: list[ClipCandidate] = []
 
     if getattr(cfg, "voice_bookmarks_enabled", True) and merged_words:
@@ -1504,8 +1838,10 @@ def score_windows(
             end = round(raw_end, 3)
 
         # Trim leading dead-air (>0.8s before first word in clip) when words are present
-        if merged_words:
-            first_w = next((w for w in merged_words if w.end > start and w.start < end), None)
+        if ordered_words and pre_word_starts is not None:
+            w_lo = bisect_left(pre_word_starts, start - pre_word_max_dur - 1e-6)
+            w_hi = bisect_left(pre_word_starts, end)
+            first_w = next((w for w in ordered_words[w_lo:w_hi] if w.end > start and w.start < end), None)
             if first_w is not None and (first_w.start - start) > 0.8:
                 lead_start = max(start, first_w.start - 0.15)
                 if lead_start < end - 1.0:
@@ -1534,14 +1870,18 @@ def score_windows(
         breakdown = _compute_score_breakdown(
             start=c_start,
             end=c_end,
-            audio_bins=audio_bins,
-            chat_bins=chat_bins,
-            words=merged_words,
+            audio_bins=ordered_audio_bins,
+            chat_bins=ordered_chat_bins,
+            words=ordered_words,
             hook_keywords=cfg.hook_keywords,
             voice_bookmark=False,
             heatmap=heatmap,
             _audio_z=pre_audio_z,
             _chat_z=pre_chat_z,
+            _audio_ts=pre_audio_ts,
+            _chat_ts=pre_chat_ts,
+            _word_starts=pre_word_starts,
+            _word_max_dur=pre_word_max_dur,
         )
         cand = ClipCandidate(
             start=c_start,

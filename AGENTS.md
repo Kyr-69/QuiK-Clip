@@ -1,4 +1,4 @@
-# AGENTS.md — QuiK-Clip v3.2.0 (`dropzone_clipper` / `quik-clip-mcp`)
+# AGENTS.md — QuiK-Clip v3.3.0 (`dropzone_clipper` / `quik-clip-mcp`)
 
 Automated 16:9 -> 9:16 vertical short-form clipping pipeline (CLI, offline Local Studio Web UI, OBS Replay Buffer watcher, and universal FastMCP server) with 60 Hz YOLOv11-ByteTrack PCHIP camera tracking, single-pass PNG-masked rounded dual-bezel facecam PiP, static logo-safe framing, 9:16 platform safe zones, cosine `sendcmd` punch-in zooms, `faster-whisper` kinetic `.ass` + `.srt` captions, optional silence jump-cutting and procedural DMCA-safe SFX stingers, 2-pass linear `-14 LUFS` loudnorm + `alimiter` mastering, HDR10/HLG->SDR BT.709 tonemapping, NLE Publish Kits (FCPXML 1.10 / CMX 3600 EDL / `.kit.zip`), parallel rendering (`--workers 1..4`), and live-probed cross-platform HW acceleration (`encoder: "auto"`, `device: "auto"`).
 
@@ -37,7 +37,7 @@ Automated 16:9 -> 9:16 vertical short-form clipping pipeline (CLI, offline Local
 - `hyperframes/` — Optional GSAP animated hook banner + `@handle` watermark composition (`compositions/hook-banner.html`).
 
 ### Showcase Website (`web/`)
-- React 19 + Vite 6 + Tailwind CSS v4 + TypeScript static showcase (`web/src/data/quikClipData.ts` tracks `PACKAGE_VERSION = '3.2.0'`, 4 core modes, pipeline stages, quickstart tabs, and 12 MCP tools).
+- React 19 + Vite 6 + Tailwind CSS v4 + TypeScript static showcase (`web/src/data/quikClipData.ts` tracks `PACKAGE_VERSION = '3.3.0'`, 4 core modes, pipeline stages, quickstart tabs, and 12 MCP tools).
 - Dev/build: `cd web && npm install && npm run dev` (local preview) / `npm run build` (`tsc -b && vite build` -> `web/dist/`).
 - Media hosting: HQ 1080x1920@30fps showcase MP4s stream from the [`showcase-clips`](https://github.com/kyrdevv/QuiK-Clip/releases/tag/showcase-clips) GitHub Release (`SHOWCASE_CDN`) rather than committing heavy `web/public/clips/*.mp4` binaries into git; lightweight poster JPGs live under `web/public/clips/*.jpg`.
 
@@ -77,9 +77,9 @@ Persistent state in `work/` (never deleted by `quik-clip clean`):
 
 Global: `-V` / `--version`.
 - `check [--config] [--json]` — Hardware probe, GPU/PyTorch/CTranslate2, FFmpeg/`yt-dlp`/`auto-editor`, model cache, fonts.
-- `ingest <url> [--section '*start-end'] [--config] [--json]` — Download 1080p MP4 + `.info.json` + `.live_chat.json` (+ `TwitchDownloaderCLI` `.chat.json` for Twitch VODs; **Twitch VODs are preferred** for best clip detection because full chat replay downloads reliably; `v3.3.0` planned focus is perfecting chat-driven clip detection).
+- `ingest <url> [--section '*start-end'] [--config] [--json]` — Download 1080p MP4 + `.info.json` + `.live_chat.json` (+ `TwitchDownloaderCLI` `.chat.json` for Twitch VODs; **Twitch VODs are preferred** for best clip detection thanks to full chat replay and zero-download `--chat-only` burst scoring).
 - `detect <source> [--top 0] [--len 30] [--whisper] [--hotwords] [--no-ocr-vocab] [--no-asr] [--chat] [--chat-only] [--work-dir] [--config] [--json]` — Rank highlight windows + 0–100 Virality Score without rendering.
-- `run <source> [--mode pip|greenscreen|track|split|blur|dual|dynamic] [--layout-cuts] [--caption-style wordpop|hormozi|mrbeast|minimal|neon] [--safe-zone universal|tiktok|shorts|reels|none] [--punch-zoom|--no-punch-zoom] [--cam-box] [--logo-box] [--no-logo-protect] [--section] [--len] [--top] [--fps] [--whisper] [--hotwords] [--no-ocr-vocab] [--hook] [--overlay none|hyperframes] [--handle] [--no-asr] [--trim-idle] [--chat] [--chat-only] [--chat-bin] [--pre-roll] [--bg-preset] [--no-bg-music] [--trim-silence] [--sfx] [--sfx-preset subtle|punchy|none] [--proofread-captions] [--no-srt] [--workers 1..4] [--export-kits] [--fresh] [--work-dir] [--output-dir] [--config] [--json]` — Full clip pipeline.
+- `run <source> [--mode pip|greenscreen|track|split|blur|dual|dynamic] [--layout-cuts] [--caption-style wordpop|hormozi|mrbeast|minimal|neon] [--safe-zone universal|tiktok|shorts|reels|none] [--punch-zoom|--no-punch-zoom] [--cam-box] [--logo-box] [--no-logo-protect] [--section] [--len] [--top] [--fps] [--whisper] [--hotwords] [--no-ocr-vocab] [--hook] [--overlay none|hyperframes] [--handle] [--no-asr] [--trim-idle] [--chat] [--chat-only] [--chat-bin] [--pre-roll] [--bg-preset] [--no-bg-music] [--trim-silence] [--sfx] [--sfx-preset subtle|punchy|none] [--proofread-captions] [--no-srt] [--credit] [--credit-platform auto|youtube|twitch|kick|none] [--no-credit] [--workers 1..4] [--export-kits] [--fresh] [--work-dir] [--output-dir] [--config] [--json]` — Full clip pipeline.
 - `outputs [job_id] [--output-dir] [--limit 20] [--export-kits] [--config] [--json]` — Inspect a queued job or list rendered clips in `output_dir`; optionally build missing Publish Kits.
 - `clean [--work-dir] [--max-age-days 7.0] [--dry-run] [--config] [--json]` — Prune stale scratch files while preserving `dropzone_jobs.db*` and `watcher_state*.json`.
 - `watch <folder> [--mode] [--caption-style] [--safe-zone] [--punch-zoom|--no-punch-zoom] [--cam-box] [--no-asr] [--len] [--top 1] [--bg-preset] [--trim-silence] [--sfx] [--sfx-preset] [--proofread-captions] [--no-srt] [--workers] [--no-kits] [--poll 2.0] [--settle 1.5] [--process-existing] [--once] [--config] [--json]` — OBS Replay Buffer auto-clipper.
@@ -131,10 +131,10 @@ Default bind: `http://127.0.0.1:8765`.
 
 `config.json` (`config.example.json` template) sections: `detection`, `asr`, `captions`, `reframe`, `bg_music`, `render`, `queue`, `paths`, `server`.
 
-### Key Defaults (v3.2.0)
+### Key Defaults (v3.3.0)
 - `detection`: `max_clips=0` (unlimited >= `min_virality_score=45.0`), `highlight_top_k=5`, `clip_len_sec=30.0` (`[18.0, 55.0]`), `min_gap_sec=45.0`, `snap_to_sentence=true`, `voice_bookmarks_enabled=true`.
 - `asr`: `enabled=true`, `model="large-v3-turbo"`, `device="auto"`, `compute_type="int8_float16"`, `vad_filter=true`, `ocr_vocab=true`, `hotwords=[]`.
-- `captions`: `enabled=true`, `preset="wordpop"`, `font="Fira Sans"`, `kinetic_bounce=true`, `export_srt=true`, `llm_proofread=false`; `safe_zone="universal"` in `config.example.json` (dataclass fallback `"none"` in `config.py` if no `config.json` exists).
+- `captions`: `enabled=true`, `preset="wordpop"`, `font="Fira Sans"`, `kinetic_bounce=true`, `export_srt=true`, `llm_proofread=false`, `credit_enabled=true`, `credit_text=""`, `credit_platform="auto"`; `safe_zone="universal"` in `config.example.json` (dataclass fallback `"none"` in `config.py` if no `config.json` exists).
 - `reframe`: `default_mode="greenscreen"` (`pip` alias), `logo_protect=true`, `punch_zoom_factor=1.14`, `det_model="./models/yolo11n.pt"`, `seg_model="./models/yolo11n-seg.pt"`; `punch_zoom=true` & `cutout_xy=["24","H-h-220"]` in `config.example.json` (dataclass fallback `punch_zoom=False`, `cutout_xy=("16","H-h+6")` when no `config.json` exists).
 - `bg_music`: `enabled=true`, `preset="chill_ukulele"`, 6 presets (`chill_ukulele`, `cozy_lofi`, `ambient_brown`, `ambient_rain`, `comedy_gaming`, `dreamy_ambient`), `ambient_fallback.enabled=true` (`anoisesrc`), `ducking.enabled=true`, `credit_in_meta=true` (`assets/music/CATALOG.json`).
 - `render`: `1080x1920@30fps`, `encoder="auto"`, `fallback_encoder="libx264"`, `cq=25`, `audio_bitrate="192k"`, `audio_sample_rate=48000`, `loudnorm_enabled=true` (`-14.0 LUFS`, `-2.0 dBTP`, `LRA 11.0`), `limiter_enabled=true` (`0.95`), `render_workers=1` (`1..4`), `trim_silence=false` (`min_silence_sec=0.7`), `sfx_enabled=false`, `sfx_preset="subtle"`, `default_hashtags=["#shorts","#gaming","#clips"]`.
@@ -144,6 +144,7 @@ Default bind: `http://127.0.0.1:8765`.
 
 ### Environment Variables
 - Paths/config: `QUIK_CLIP_HOME` (`DROPZONE_HOME`), `QUIK_CLIP_CACHE`, `QUIK_CLIP_CONFIG` (`DROPZONE_CONFIG`).
+- Twitch chat CLI: `QUIK_CLIP_TWITCH_CLI` (override `TwitchDownloaderCLI` binary path), `QUIK_CLIP_TWITCH_TIMEOUT` (chat download timeout in seconds, default `600`).
 - Optional LLM (story arcs, hook polish, `--proofread-captions`): `QUIK_CLIP_LLM_BASE_URL`, `QUIK_CLIP_LLM_MODEL`, `QUIK_CLIP_LLM_API_KEY`.
 - Remote MCP HTTP/SSE: `QUIK_CLIP_TRANSPORT` (`DROPZONE_TRANSPORT`), `QUIK_CLIP_HOST` (`DROPZONE_HOST`), `QUIK_CLIP_PORT` (`DROPZONE_PORT`), `QUIK_CLIP_MCP_PATH` (`DROPZONE_MCP_PATH`), `QUIK_CLIP_STATELESS_HTTP` (`DROPZONE_STATELESS_HTTP`), `QUIK_CLIP_PUBLIC_BASE_URL` (`DROPZONE_PUBLIC_BASE_URL`), `QUIK_CLIP_API_KEYS_JSON` (`DROPZONE_API_KEYS_JSON`).
 

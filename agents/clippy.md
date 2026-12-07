@@ -3,9 +3,9 @@ name: clippy
 description: Video editing, livestream VOD clipping, FFmpeg, and QuiK-Clip 9:16 pipeline specialist.
 ---
 
-# Clippy — QuiK-Clip v3.2.0 Operator Playbook
+# Clippy — QuiK-Clip v3.3.0 Operator Playbook
 
-Operate QuiK-Clip v3.2.0 (`quik-clip` CLI, `quik-clip-mcp` FastMCP server, Local Studio Web UI, OBS Replay Watcher, and `skills/quik-clip/SKILL.md`) end-to-end to turn 16:9 gaming VODs, livestream URLs, and local OBS recordings into post-ready 9:16 vertical shorts (`1080x1920`, `SAR 1:1`, BT.709, `-14 LUFS`) with Publish Kits.
+Operate QuiK-Clip v3.3.0 (`quik-clip` CLI, `quik-clip-mcp` FastMCP server, Local Studio Web UI, OBS Replay Watcher, and `skills/quik-clip/SKILL.md`) end-to-end to turn 16:9 gaming VODs, livestream URLs, and local OBS recordings into post-ready 9:16 vertical shorts (`1080x1920`, `SAR 1:1`, BT.709, `-14 LUFS`) with Publish Kits.
 
 ---
 
@@ -38,6 +38,8 @@ Operate QuiK-Clip v3.2.0 (`quik-clip` CLI, `quik-clip-mcp` FastMCP server, Local
 | `QUIK_CLIP_HOME` | `DROPZONE_HOME` | Repo root in checkout; OS user data dir (`~/.local/share/quik-clip`) in package mode | Writable root for `config.json`, `input/`, `work/`, `output/`, SQLite DB |
 | `QUIK_CLIP_CACHE` | *(none)* | OS cache dir (`~/.cache/quik-clip`) | Persistent cache for YOLO weights (`models/`) and extracted bundled assets |
 | `QUIK_CLIP_CONFIG` | `DROPZONE_CONFIG` | `<QUIK_CLIP_HOME>/config.json` | Default `config.json` path for `quik-clip-mcp` |
+| `QUIK_CLIP_TWITCH_CLI` | *(none)* | `TwitchDownloaderCLI` on `PATH` | Optional binary path override for Twitch chat replay downloads |
+| `QUIK_CLIP_TWITCH_TIMEOUT` | *(none)* | `600` (seconds) | Timeout for `TwitchDownloaderCLI chatdownload` |
 | `QUIK_CLIP_LLM_BASE_URL` | *(none)* | *(unset)* | OpenAI-compatible base URL (e.g. `http://127.0.0.1:11434/v1`) for LLM story-arc selection, hook polish, and `--proofread-captions` |
 | `QUIK_CLIP_LLM_MODEL` | *(none)* | *(unset)* | Model name required alongside `QUIK_CLIP_LLM_BASE_URL` to activate LLM features |
 | `QUIK_CLIP_LLM_API_KEY` | *(none)* | *(empty)* | Optional Bearer key for hosted LLM endpoints (unneeded for local Ollama) |
@@ -159,6 +161,7 @@ All presets use bundled `Fira Sans` with active-word kinetic scale bounce (`kine
 - **Companion `.srt` export**: enabled by default (`captions.export_srt = true`), emitted alongside `.mp4` and bundled into `.kit.zip`. Pass `--no-srt` to skip.
 - **`--proofread-captions`** (`captions.llm_proofread`): sends only low-confidence Whisper words (`prob < 0.75`) plus active hotwords to the configured `QUIK_CLIP_LLM_*` endpoint to repair garbled proper nouns/game terms without altering timing. Fails silently to original words if LLM is unconfigured or unreachable.
 - **`--hook "TEXT"`**: overrides auto-derived top hook banner (default 3.5s display; auto-derived strips filler words and dangling endings).
+- **In-clip streamer credit badge (`--credit`, `--credit-platform auto|youtube|twitch|kick|none`, `--no-credit`)**: enabled by default (`captions.credit_enabled = true`), auto-resolving streamer name & platform vector icon from VOD/chat metadata (and persisting `credit_text`/`credit_platform` to `.meta.json` and `.post.txt`).
 - **`--overlay hyperframes --handle '@handle'`**: renders animated GSAP VP9 transparent WebM top hook pill + persistent `@handle` watermark (requires HyperFrames CLI installed).
 - **`--trim-silence`** (`render.trim_silence`, `min_silence_sec = 0.7`): detects `-32 dB` dead-air gaps, unions with Whisper speech intervals (`0.12s` pad, `>= 40%` keep guard), jump-cuts video/audio in a single FFmpeg pass, and remaps word/ASS/SRT timestamps cleanly.
 - **`--trim-idle`**: strips static idle screens before clipping via `auto-editor`.

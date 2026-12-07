@@ -3,11 +3,23 @@
 All notable changes to **QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] — v3.3.0 Roadmap
+## [3.3.0] - 2026-12-07
 
-### Planned
-- **Chat-Driven Clip Detection Overhaul**: perfecting highlight/clip detection via chat signals — higher-precision emote/burst spike modeling, tighter Twitch chat replay integration, smarter pre-roll/payoff boundary snapping from chat reaction curves, and deeper chat-to-speech/audio fusion.
-- **Twitch-First VOD Recommendation**: documented why Twitch VODs yield the strongest automated highlight detection thanks to full downloadable timestamped chat logs (`TwitchDownloaderCLI` `.chat.json`).
+### Added
+- **TwitchDownloaderCLI Chat Virality Detection & Fast-Path (`signals.py`, `selector.py`, `pipeline.py`)**:
+  - Dedicated `TwitchDownloaderCLI` discovery (`QUIK_CLIP_TWITCH_CLI` / `PATH`), timeout/error handling (`QUIK_CLIP_TWITCH_TIMEOUT`), and `check_environment` reporting (`twitch_downloader_cli`).
+  - Zero-download Twitch VOD `--chat-only` fast-path (`_resolve_twitch_vod_chat`) that fetches/caches `.chat.json` via `TwitchDownloaderCLI` and slices only winning windows without downloading full VODs.
+  - Adaptive chat burst scoring (`burst_z` via rolling local MAD + global MAD), per-author repeat spam decay & unique-author diversity penalties, stretched hype/emote/bits/`clip_calls` weighting, stream sign-off/outro suppression, cross-signal chat+audio/hook synergy bonuses, and reaction-curve onset/tail window snapping (`_snap_chat_reaction_window`) with binary-search indexing.
+- **In-Clip Streamer Credit Badge & Publish Kit Attribution (`render.py`, `pipeline.py`, `publish_kit.py`, `mcp_server.py`, `config.py`)**:
+  - Persistent top-left safe-zone `.ass` streamer credit pill with ASS `\p1` vector platform logos (YouTube, Twitch, Kick), proportional glyph width estimation/truncation, and automatic hook collision avoidance.
+  - Auto-resolved from VOD metadata (`.info.json`, `probe_url_metadata`, or header-only `extract_chat_streamer_metadata` for large `.chat.json` files) or configured via `captions.credit_enabled`, `captions.credit_text`, `captions.credit_platform`, CLI (`--credit`, `--credit-platform`, `--no-credit`), and MCP (`submit_clip_job`, `render_segment`).
+  - Persisted in `{stem}.meta.json` (`credit_text`, `credit_platform`) and formatted as `Credit: <name> (<Platform>)` in Publish Kit `.post.txt`.
+- **Website Social Preview & Showcase Credits (`web/`)**:
+  - Added OpenGraph/Twitter card metadata and `web/public/social-preview.png` (`1280x640`), plus interactive platform-badged streamer credit links inside `StudioPreviewFrame`.
+
+### Fixed
+- **Opening Start-of-Clip Motion Tracking (`reframe.py`)**:
+  - Replaced greedy first-frame track locking with offline per-scene opening look-ahead consensus (`_resolve_scene_track_targets`), spatial bridging for unconfirmed (`id=None`) ByteTrack detections, start-of-scene missed-detection backfill, linear mid-scene dropout bridging, clip-boundary scene-cut filtering, and velocity-matched opening lead-in so clips lock onto moving subjects cleanly from frame 0.
 
 ## [3.2.0] - 2026-12-06
 

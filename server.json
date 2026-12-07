@@ -3,7 +3,7 @@
   "name": "io.github.kyrdevv/quik-clip-mcp",
   "title": "QuiK-Clip",
   "description": "Local-first & remote MCP server for automated 16:9 to 9:16 gaming and livestream clipping with YOLOv11 tracking, karaoke captions, Publish Kits, and NVENC.",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "websiteUrl": "https://github.com/kyrdevv/QuiK-Clip",
   "repository": {
     "url": "https://github.com/kyrdevv/QuiK-Clip",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "quik-clip-mcp",
-      "version": "3.2.0",
+      "version": "3.3.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
