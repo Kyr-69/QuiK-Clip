@@ -893,7 +893,7 @@ def _render_one_clip(
     meta = probe_video(video_path)
     dur = max(0.5, round(clip_end - clip_start, 3))
     fps = fps_override or config.render.fps
-    eff_mode = _normalize_mode(mode if mode is not None else config.reframe.default_mode) or "greenscreen"
+    eff_mode = _normalize_mode(mode if mode is not None else config.reframe.default_mode) or "split"
     eff_overlay = overlay if overlay is not None else config.reframe.overlay
     eff_handle = handle if handle is not None else config.reframe.handle
     clip_words = words or []
@@ -982,9 +982,9 @@ def _render_one_clip(
                     model=yolo_det,
                 )
             active_cam_box = cam_box_tuple or detected_primary
-            if active_cam_box is None and effective_mode in ("greenscreen", "dynamic"):
-                log_err(f"[info] {out_mp4.stem}: no stationary facecam detected; falling back to track mode")
-                effective_mode = "track"
+            if active_cam_box is None and effective_mode in ("greenscreen", "dynamic", "split"):
+                log_err(f"[info] {out_mp4.stem}: no stationary facecam detected; falling back to blur mode")
+                effective_mode = "blur"
             if cam_box_tuple and cam_box_tuple not in all_cams:
                 all_cams = [cam_box_tuple, *all_cams]
 
@@ -1117,10 +1117,17 @@ def _render_one_clip(
                     height=config.render.height,
                     det_model=yolo_det,
                     prefer_dual=prefer_dual,
+                    blur_radius=config.reframe.blur_radius,
+                    blur_brightness=config.reframe.blur_brightness,
                 )
-            effective_mode = "split"
-            split_variant = resolved_mode
-            active_cam_box = used_cam_box
+            if resolved_mode == "blur_fallback":
+                effective_mode = "blur"
+                split_variant = None
+                active_cam_box = None
+            else:
+                effective_mode = "split"
+                split_variant = resolved_mode
+                active_cam_box = used_cam_box
         else:
             layout_filter = build_blur_stack_filter(
                 width=config.render.width,
@@ -1321,6 +1328,10 @@ def _render_one_clip(
                 fps=fps,
                 credit_text=eff_credit_text,
                 credit_platform=eff_credit_platform,
+                description=config.render.post_description,
+                extra_lines=config.render.post_extra_lines,
+                max_hashtags=config.render.max_hashtags,
+                handle=config.reframe.handle,
             )
             result_item.update(kit)
 
@@ -1551,7 +1562,7 @@ def run_pipeline(
         cfg = apply_overrides(cfg, {"detection": {"max_clips": max(0, int(max_clips))}})
     eff_max_clips = max(0, int(cfg.detection.max_clips))
 
-    eff_mode = _normalize_mode(mode if mode is not None else cfg.reframe.default_mode) or "greenscreen"
+    eff_mode = _normalize_mode(mode if mode is not None else cfg.reframe.default_mode) or "split"
     eff_overlay = overlay if overlay is not None else cfg.reframe.overlay
     eff_handle = handle if handle is not None else cfg.reframe.handle
     eff_chat_bin = cfg.detection.chat_bin_sec if chat_bin is None else chat_bin

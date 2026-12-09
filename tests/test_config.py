@@ -31,6 +31,7 @@ def test_default_config_values() -> None:
     assert cfg.render.width == 1080
     assert cfg.render.height == 1920
     assert cfg.render.fps == 30
+    assert cfg.reframe.default_mode == "split"
     assert cfg.queue.max_workers in (1, 2)
     assert not hasattr(cfg, "tiers")
 
@@ -70,7 +71,7 @@ def test_repo_config_json_has_all_nine_sections() -> None:
         assert "tiers" not in as_dict
         assert cfg.bg_music.preset == "chill_ukulele"
         assert cfg.captions.font == "Fira Sans"
-        assert cfg.reframe.default_mode == "greenscreen"
+        assert cfg.reframe.default_mode == "split"
 
 
 def test_resolve_bg_music_config_presets() -> None:
@@ -216,3 +217,46 @@ def test_v320_config_defaults_clamping_and_json_roundtrip(tmp_path: Path) -> Non
     assert (repo_root / "config.example.json").read_bytes() == (
         repo_root / "src" / "dropzone_clipper" / "data" / "config.example.json"
     ).read_bytes()
+
+
+def test_post_copy_config_defaults_clamping_and_roundtrip(tmp_path: Path) -> None:
+    cfg = Config()
+    assert cfg.render.post_description == ""
+    assert cfg.render.post_extra_lines == ()
+    assert cfg.render.max_hashtags == 4
+
+    # Backward-compatible load when older JSON omits post copy fields
+    legacy_file = tmp_path / "legacy_post.json"
+    legacy_file.write_text(json.dumps({"render": {"fps": 30}}), encoding="utf-8")
+    legacy = load_config(legacy_file, root_dir=tmp_path)
+    assert legacy.render.post_description == ""
+    assert legacy.render.post_extra_lines == ()
+    assert legacy.render.max_hashtags == 4
+
+    # Clamping max_hashtags >= 1
+    zero_tags_file = tmp_path / "zero_tags.json"
+    zero_tags_file.write_text(json.dumps({"render": {"max_hashtags": 0}}), encoding="utf-8")
+    assert load_config(zero_tags_file, root_dir=tmp_path).render.max_hashtags == 1
+
+    # apply_overrides + config_to_dict -> JSON -> load_config round-trip
+    custom = apply_overrides(
+        cfg,
+        {
+            "render": {
+                "post_description": "Best moment from {credit} on {platform}!",
+                "post_extra_lines": ["Follow {handle} for daily clips", "Full VOD on {platform}"],
+                "max_hashtags": 6,
+            }
+        },
+    )
+    assert custom.render.post_description == "Best moment from {credit} on {platform}!"
+    assert custom.render.post_extra_lines == ("Follow {handle} for daily clips", "Full VOD on {platform}")
+    assert custom.render.max_hashtags == 6
+
+    rt_file = tmp_path / "post_roundtrip.json"
+    rt_file.write_text(json.dumps(config_to_dict(custom)), encoding="utf-8")
+    reloaded = load_config(rt_file, root_dir=tmp_path)
+    assert reloaded.render.post_description == custom.render.post_description
+    assert reloaded.render.post_extra_lines == custom.render.post_extra_lines
+    assert reloaded.render.max_hashtags == 6
+

@@ -13,7 +13,7 @@ const MODE_ICONS: Record<ReframeModeId, typeof PictureInPicture2> = {
 };
 
 export function ReframeModesSection() {
-  const [selectedId, setSelectedId] = useState<ReframeModeId>('greenscreen');
+  const [selectedId, setSelectedId] = useState<ReframeModeId>('split');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const activeMode = REFRAME_MODES.find(m => m.id === selectedId) ?? REFRAME_MODES[0];

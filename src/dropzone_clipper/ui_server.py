@@ -52,10 +52,22 @@ def _is_allowed_post_origin(origin: str, host_header: str, bound_port: int) -> b
 
 LAYOUT_MODES: tuple[dict[str, str], ...] = (
     {
+        "id": "split",
+        "alias": "split",
+        "label": "Smart Split (Default)",
+        "description": "split — Main mode: stationary corner facecam top + tracked gameplay bottom, auto-falling back to Cinema Blur when no facecam is detected",
+    },
+    {
+        "id": "blur",
+        "alias": "blur",
+        "label": "Cinema Blur (First Fallback)",
+        "description": "blur — Main mode & first fallback: full 16:9 frame centered sharp over darkened blurred backdrop (zero crop for wide/HUD moments)",
+    },
+    {
         "id": "greenscreen",
         "alias": "pip",
-        "label": "Gameplay + Facecam",
-        "description": "pip — Rounded dual-bezel facecam PiP over 60Hz tracked gameplay (default for gaming/reaction streams)",
+        "label": "Gameplay + Facecam PiP",
+        "description": "pip — Rounded dual-bezel facecam PiP over 60Hz tracked gameplay (falls back to blur if no stationary facecam found)",
     },
     {
         "id": "track",
@@ -64,22 +76,10 @@ LAYOUT_MODES: tuple[dict[str, str], ...] = (
         "description": "track — YOLOv11 + ByteTrack virtual camera for IRL VODs or when the person is the main entertainment",
     },
     {
-        "id": "split",
-        "alias": "split",
-        "label": "Middle Ground (Auto Dual Fallback)",
-        "description": "split — Auto-selects corner facecam top + gameplay bottom, or falls back cleanly to 50/50 dual-cam stack",
-    },
-    {
-        "id": "blur",
-        "alias": "blur",
-        "label": "IRL Full 16:9",
-        "description": "blur — Full 16:9 frame centered sharp over darkened blurred backdrop (zero crop for wide/HUD moments)",
-    },
-    {
         "id": "dynamic",
         "alias": "dynamic",
         "label": "Experimental Mid-Clip Cut",
-        "description": "dynamic — Experimental: starts in PiP, cuts to fullscreen facecam on reaction/stunt spikes, cuts back to PiP",
+        "description": "dynamic — Experimental: starts in PiP, cuts to fullscreen facecam on reaction/stunt spikes, cuts back to PiP (falls back to blur if no facecam found)",
     },
 )
 
@@ -1867,7 +1867,7 @@ _STUDIO_HTML = r"""<!doctype html>
 
   const state = {
     sourceType: "local",
-    mode: "greenscreen",
+    mode: "split",
     modes: [],
     captionPresets: [],
     sfxPresets: ["subtle", "punchy", "none"],
@@ -1963,7 +1963,7 @@ _STUDIO_HTML = r"""<!doctype html>
     const r = await fetch("/api/presets");
     const d = await r.json();
     state.modes = d.modes || [];
-    state.mode = d.default_mode || "greenscreen";
+    state.mode = d.default_mode || "split";
     renderModePills();
 
     const capSel = $("captionSelect");
@@ -2357,7 +2357,7 @@ _STUDIO_HTML = r"""<!doctype html>
 
     const modeOpts = state.modes.length
       ? state.modes.map((m) => ({ id: m.id, label: m.label }))
-      : [{ id: "greenscreen", label: "Gameplay + Facecam" }, { id: "track", label: "IRL / Facecam Focus" }, { id: "split", label: "Split" }, { id: "blur", label: "Blur" }, { id: "dynamic", label: "Dynamic" }];
+      : [{ id: "split", label: "Smart Split (Default)" }, { id: "blur", label: "Cinema Blur (First Fallback)" }, { id: "greenscreen", label: "Gameplay + Facecam PiP" }, { id: "track", label: "IRL / Facecam Focus" }, { id: "dynamic", label: "Experimental Mid-Clip Cut" }];
     const capOpts = state.captionPresets.length
       ? state.captionPresets.map((p) => ({ id: p.id, label: p.label }))
       : [{ id: "wordpop", label: "WordPop" }, { id: "hormozi", label: "Hormozi" }, { id: "mrbeast", label: "MrBeast" }, { id: "minimal", label: "Minimal" }, { id: "neon", label: "Neon" }];
@@ -2384,7 +2384,7 @@ _STUDIO_HTML = r"""<!doctype html>
       const scoreHtml = renderScoreBreakdown(c.score_breakdown, c.virality);
       const qaHtml = c.clip && state.qaByClip[c.clip] ? renderQaBadgeHtml(state.qaByClip[c.clip]) : "";
       const isTweakOpen = state.openTweakIdx === idx;
-      const curMode = c.mode || state.mode || "greenscreen";
+      const curMode = c.mode || state.mode || "split";
       const curCap = $("captionSelect").value || "wordpop";
       const curSfx = $("sfxEnabledToggle").checked ? ($("sfxPresetSelect").value || "subtle") : "none";
 

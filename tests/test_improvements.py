@@ -474,6 +474,8 @@ def test_studio_ui_server_endpoints_and_security(tmp_path: Path) -> None:
             assert resp.status == 200
             presets = json.loads(resp.read().decode("utf-8"))
             assert presets["ok"] is True
+            assert presets["default_mode"] == "split"
+            assert [m["id"] for m in presets["modes"][:2]] == ["split", "blur"]
             assert len(presets["modes"]) == 5
             assert len(presets["caption_presets"]) == 5
             assert len(presets["bg_presets"]) >= 1
@@ -545,6 +547,8 @@ def test_mcp_list_styles_and_submit_clip_job_caption_style(tmp_path: Path) -> No
     try:
         styles = _call_mcp_tool(server, "list_styles", {})
         assert styles["ok"] is True
+        assert styles["default_mode"] == "split"
+        assert [m["id"] for m in styles["modes"][:2]] == ["split", "blur"]
         cap_ids = {p["id"] for p in styles["caption_presets"]}
         assert cap_ids == {"wordpop", "hormozi", "mrbeast", "minimal", "neon"}
         gs_mode = next(m for m in styles["modes"] if m["id"] == "greenscreen")

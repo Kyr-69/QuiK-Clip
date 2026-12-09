@@ -65,30 +65,30 @@ _REMOTE_INSPECT_AUDIO_ERROR = "inspect_audio is only available for local files i
 
 _LAYOUT_MODE_CATALOG: tuple[dict[str, Any], ...] = (
     {
+        "id": "split",
+        "aliases": ["dual"],
+        "label": "Smart Split — Default (Auto Blur Fallback)",
+        "description": "Default main mode: stationary corner facecam top (35%) + YOLOv11-tracked gameplay bottom (65%), automatically falling back to Cinema Blur when no stationary facecam is confidently detected (pass alias 'dual' to force 50/50 dual-cam).",
+        "best_for": "Gaming/reaction VODs with a stationary corner facecam (safely falls back to blur when facecam is absent or uncertain)",
+    },
+    {
+        "id": "blur",
+        "label": "Cinema Blur — Main / First Fallback (Full 16:9)",
+        "description": "Recommended main mode and automatic first fallback: full 16:9 frame centered sharp over a darkened blurred 9:16 backdrop (zero crop, preserves HUD and full scene).",
+        "best_for": "IRL / wide full-HUD moments, esports plays, or any clip without a stationary corner facecam",
+    },
+    {
         "id": "greenscreen",
         "aliases": ["pip"],
         "label": "Facecam PiP — Gameplay + Facecam",
-        "description": "Default for gaming/reaction streams: rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay; falls back to track if no stationary facecam found.",
-        "best_for": "Gameplay + corner facecam streams, live reactions, commentary",
+        "description": "Rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay; falls back to Cinema Blur if no stationary facecam is found.",
+        "best_for": "Gameplay + corner facecam streams where floating PiP is preferred over split-stack",
     },
     {
         "id": "track",
         "label": "Auto-Follow — IRL / Facecam Focus",
         "description": "20 Hz YOLOv11n + ByteTrack fluid-head virtual camera with deadband, challenger hysteresis, and hard-cut resets.",
         "best_for": "IRL VODs or when the facecam/person is the main entertainment (stunts, walking, reactions)",
-    },
-    {
-        "id": "split",
-        "aliases": ["dual"],
-        "label": "Smart Split — Middle Ground (Auto Dual Fallback)",
-        "description": "Middle ground between track and pip: auto-selects corner facecam top + tracked gameplay bottom, or falls back cleanly to a 50/50 side-by-side dual-cam stack when no corner cam is found (use alias 'dual' to force 50/50 dual-cam).",
-        "best_for": "Reaction gaming VODs, horror games, podcasts/co-op (auto dual fallback)",
-    },
-    {
-        "id": "blur",
-        "label": "Cinema Blur — IRL Full 16:9",
-        "description": "Full 16:9 frame centered sharp over a darkened blurred 9:16 backdrop (zero crop).",
-        "best_for": "IRL / wide full-HUD moments, esports plays, slides where cropping loses context",
     },
 )
 
@@ -97,7 +97,7 @@ _EXPERIMENTAL_MODE_CATALOG: tuple[dict[str, Any], ...] = (
         "id": "dynamic",
         "label": "Dynamic Cut — Experimental Mid-Clip Cut",
         "experimental": True,
-        "description": "Experimental: starts in rounded facecam PiP, cuts to fullscreen facecam on reaction/stunt spikes (or manual layout_cuts), and cuts back to PiP.",
+        "description": "Experimental: starts in rounded facecam PiP, cuts to fullscreen facecam on reaction/stunt spikes (or manual layout_cuts), and cuts back to PiP (falls back to Cinema Blur if no stationary facecam is found).",
         "best_for": "Reaction spikes, backflips, chair jumps, mid-clip IRL stunts",
     },
 )
@@ -112,7 +112,7 @@ _SERVER_INSTRUCTIONS = (
     "async multi-clip rendering, then poll get_job_status(job_id) every poll_after_sec until terminal "
     "('completed', 'partial', 'failed', 'cancelled', 'interrupted'). Call cancel_job(job_id) to abort an active job. "
     "For a single known window, call render_segment directly. Pass export_kits=true to emit cover.jpg, post.txt, and .kit.zip.\n"
-    "Layout modes: greenscreen (default, alias pip), track, split (alias dual; auto corner-cam + tracked gameplay or 50/50 dual-cam fallback), blur, dynamic (experimental mid-clip cut).\n"
+    "Layout modes: split (default main mode; corner facecam + tracked gameplay with auto blur fallback; alias dual forces 50/50 dual-cam), blur (main mode & first fallback; full 16:9 over blurred 9:16), greenscreen (alias pip; falls back to blur), track, dynamic (experimental mid-clip cut; falls back to blur).\n"
     "DMCA-safe BG audio presets (auto-fallback to FFmpeg anoisesrc when assets/music/ is empty): "
     "chill_ukulele (default), cozy_lofi, ambient_brown, ambient_rain, comedy_gaming, dreamy_ambient.\n"
     "Source & auth rules: local stdio callers may pass http(s) URLs or existing absolute local paths; "
@@ -303,11 +303,11 @@ def _build_operator_guide(config: Config) -> str:
         "7. `inspect_audio(source, start?, duration?, transcribe?, low_conf_threshold?)` — decode local clip stream metadata, LUFS/true-peak loudness, Silero VAD speech map, and low-confidence ASR words for QA (local stdio only).\n"
         "8. `list_jobs(user_id?, limit?)` — inspect recent clip jobs.\n\n"
         "## Layout Modes (`mode`)\n"
-        "- `greenscreen` (default, alias `pip`): rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay (falls back to `track` if no stationary facecam found).\n"
+        "- `split` (default main mode; alias `dual`): stationary corner facecam top + YOLOv11-tracked gameplay bottom; automatically falls back to `blur` when no stationary facecam is confidently detected (pass `dual` to force 50/50 side-by-side dual-cam).\n"
+        "- `blur` (main mode & first fallback): centered full 16:9 frame over a darkened blurred 9:16 background (zero crop; automatic first fallback whenever facecam detection is absent or uncertain).\n"
+        "- `greenscreen` (alias `pip`): rounded dual-bezel facecam PiP layered over 60Hz YOLOv11-tracked vertical gameplay (falls back to `blur` if no stationary facecam is found).\n"
         "- `track`: YOLOv11 + ByteTrack pan/crop for IRL VODs or when the facecam/person is the main entertainment.\n"
-        "- `split` (alias `dual`): middle ground between `track` and `pip`; auto-selects corner facecam top + tracked gameplay bottom, or falls back cleanly to a 50/50 side-by-side dual-cam stack (pass `dual` to force 50/50 dual-cam).\n"
-        "- `blur`: centered full 16:9 frame over a blurred 9:16 background (zero crop for IRL/full-HUD moments).\n"
-        "- `dynamic` *(experimental)*: starts in `pip`, cuts to fullscreen facecam on reaction/stunt spikes (or manual `layout_cuts`), cuts back to `pip`.\n\n"
+        "- `dynamic` *(experimental)*: starts in `pip`, cuts to fullscreen facecam on reaction/stunt spikes (or manual `layout_cuts`), cuts back to `pip` (falls back to `blur` if no stationary facecam is found).\n\n"
         "## Caption Style Presets (`caption_style` / `captions.preset`)\n"
         f"Available presets: {caption_list} (default: `{config.captions.preset}`).\n\n"
         "## DMCA-Safe BG Audio Presets (`bg_music.preset`)\n"
@@ -576,7 +576,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     )
     def prompt_clip_gaming_vod(
         source: str,
-        mode: str = "greenscreen",
+        mode: str = "split",
         max_clips: int = 5,
         bg_preset: str = "chill_ukulele",
     ) -> str:
@@ -595,7 +595,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     )
     def prompt_clip_chat_spikes(
         source: str,
-        mode: str = "greenscreen",
+        mode: str = "split",
         max_clips: int = 5,
     ) -> str:
         return (
@@ -611,7 +611,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     )
     def prompt_batch_clip_folder(
         directory: str = "",
-        mode: str = "greenscreen",
+        mode: str = "split",
         max_clips: int = 3,
     ) -> str:
         dir_arg = f'directory="{directory}", ' if directory else ""
@@ -749,9 +749,10 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             str | None,
             Field(
                 description=(
-                    "9:16 layout mode: 'greenscreen' (default; alias 'pip'; dual-bezel facecam PiP over tracked gameplay), "
-                    "'track', 'split' (alias 'dual'; auto corner-cam + tracked gameplay or 50/50 dual-cam fallback), 'blur', "
-                    "or 'dynamic' (experimental mid-clip cut). Omit to use config.reframe.default_mode."
+                    "9:16 layout mode: 'split' (default main mode; corner facecam + tracked gameplay with auto blur fallback; "
+                    "alias 'dual' forces 50/50 dual-cam), 'blur' (main mode & first fallback; full 16:9 over blurred backdrop), "
+                    "'greenscreen' (alias 'pip'), 'track', or 'dynamic' (experimental mid-clip cut). "
+                    "Omit to use config.reframe.default_mode."
                 )
             ),
         ] = None,
@@ -890,6 +891,10 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                                 kit = build_publish_kit(
                                     clip_item,
                                     default_hashtags=config.render.default_hashtags,
+                                    description=config.render.post_description,
+                                    extra_lines=config.render.post_extra_lines,
+                                    max_hashtags=config.render.max_hashtags,
+                                    handle=config.reframe.handle,
                                 )
                                 if kit:
                                     clip_item.update(kit)
@@ -1014,10 +1019,10 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             str | None,
             Field(
                 description=(
-                    "9:16 layout mode: 'greenscreen' (alias 'pip'), 'track', "
-                    "'split' (alias 'dual'; auto corner-cam + tracked gameplay or 50/50 dual-cam fallback), 'blur', "
-                    "or 'dynamic' (experimental mid-clip cut). "
-                    "Defaults to config.reframe.default_mode ('greenscreen')."
+                    "9:16 layout mode: 'split' (default main mode; corner facecam + tracked gameplay with auto blur fallback; "
+                    "alias 'dual' forces 50/50 dual-cam), 'blur' (main mode & first fallback), "
+                    "'greenscreen' (alias 'pip'), 'track', or 'dynamic' (experimental mid-clip cut). "
+                    "Defaults to config.reframe.default_mode ('split')."
                 )
             ),
         ] = None,

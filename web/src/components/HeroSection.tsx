@@ -10,7 +10,7 @@ import { REFRAME_MODES, type ReframeModeId } from '@/data/quikClipData';
 const UVX_CMD = 'uvx quik-clip-mcp';
 
 export function HeroSection() {
-  const [heroModeId, setHeroModeId] = useState<ReframeModeId>('greenscreen');
+  const [heroModeId, setHeroModeId] = useState<ReframeModeId>('split');
   const [copied, setCopied] = useState(false);
 
   const activeMode = REFRAME_MODES.find(m => m.id === heroModeId) ?? REFRAME_MODES[0];

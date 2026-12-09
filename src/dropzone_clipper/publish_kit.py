@@ -369,15 +369,39 @@ def extract_cover_frame(
     return out
 
 
+def _render_post_template(
+    text: str,
+    *,
+    hook: str,
+    credit: str,
+    platform: str,
+    handle: str,
+) -> str:
+    """Safely substitute {hook}/{credit}/{platform}/{handle} and collapse whitespace per line."""
+    rendered = (
+        str(text or "")
+        .replace("{hook}", hook)
+        .replace("{credit}", credit)
+        .replace("{platform}", platform)
+        .replace("{handle}", handle)
+    )
+    return " ".join(rendered.split())
+
+
 def format_post_copy(
     hook: str,
     hashtags: list[str] | tuple[str, ...] = ("#shorts", "#gaming", "#clips"),
     music_credit: str | None = None,
     credit_text: str = "",
     credit_platform: str = "",
+    description: str = "",
+    extra_lines: list[str] | tuple[str, ...] = (),
+    max_hashtags: int = 4,
+    handle: str = "",
 ) -> str:
-    """Format one combined description + optional streamer/music credits + hashtags block (capped at 4 hashtags)."""
+    """Format hook + optional description/extra lines + streamer/music credits + hashtags block."""
     clean_hook = (hook or "Watch till the end").strip()
+    tag_cap = max(1, int(max_hashtags))
     tags: list[str] = []
     for raw in hashtags:
         t = str(raw).strip()
@@ -387,22 +411,48 @@ def format_post_copy(
             t = f"#{t}"
         if t not in tags:
             tags.append(t)
-        if len(tags) >= 4:
+        if len(tags) >= tag_cap:
             break
     if not tags:
-        tags = ["#shorts", "#gaming", "#clips"]
+        tags = ["#shorts", "#gaming", "#clips"][:tag_cap]
+
+    clean_credit = " ".join(str(credit_text or "").split())
+    plat = detect_credit_platform(credit_platform)
+    plat_label = _CREDIT_PLATFORM_LABELS.get(plat, "")
+    clean_handle = " ".join(str(handle or "").split())
 
     lines = [clean_hook]
-    clean_credit = " ".join(str(credit_text or "").split())
+    rendered_desc = _render_post_template(
+        description,
+        hook=clean_hook,
+        credit=clean_credit,
+        platform=plat_label,
+        handle=clean_handle,
+    )
+    if rendered_desc:
+        lines.append(rendered_desc)
+
+    raw_extras = (extra_lines,) if isinstance(extra_lines, str) else extra_lines
+    for raw_line in raw_extras:
+        rendered_extra = _render_post_template(
+            str(raw_line or ""),
+            hook=clean_hook,
+            credit=clean_credit,
+            platform=plat_label,
+            handle=clean_handle,
+        )
+        if rendered_extra:
+            lines.append(rendered_extra)
+
     if clean_credit:
-        plat = detect_credit_platform(credit_platform)
-        plat_label = _CREDIT_PLATFORM_LABELS.get(plat, "")
         if plat_label:
             lines.append(f"Credit: {clean_credit} ({plat_label})")
         else:
             lines.append(f"Credit: {clean_credit}")
     if music_credit:
-        lines.append(music_credit.strip())
+        clean_music = music_credit.strip()
+        if clean_music:
+            lines.append(clean_music)
     lines.append(" ".join(tags))
     return "\n".join(lines) + "\n"
 
@@ -414,6 +464,10 @@ def write_post_copy(
     music_credit: str | None = None,
     credit_text: str = "",
     credit_platform: str = "",
+    description: str = "",
+    extra_lines: list[str] | tuple[str, ...] = (),
+    max_hashtags: int = 4,
+    handle: str = "",
 ) -> tuple[Path, str]:
     """Write ready-to-paste post copy text file and return (path, text)."""
     post_path.parent.mkdir(parents=True, exist_ok=True)
@@ -423,6 +477,10 @@ def write_post_copy(
         music_credit=music_credit,
         credit_text=credit_text,
         credit_platform=credit_platform,
+        description=description,
+        extra_lines=extra_lines,
+        max_hashtags=max_hashtags,
+        handle=handle,
     )
     post_path.write_text(text, encoding="utf-8")
     return post_path, text
@@ -434,6 +492,10 @@ def build_publish_kit(
     fps: int = 30,
     credit_text: str = "",
     credit_platform: str = "",
+    description: str = "",
+    extra_lines: list[str] | tuple[str, ...] = (),
+    max_hashtags: int = 4,
+    handle: str = "",
 ) -> dict[str, Any]:
     """Generate cover image, post copy text, CMX 3600 EDL timeline, FCPXML 1.10, and ZIP publish kit."""
     raw_mp4 = clip_entry.get("clip") or clip_entry.get("mp4")
@@ -453,6 +515,19 @@ def build_publish_kit(
         if isinstance(entry_tags, (list, tuple)) and len(entry_tags) > 0
         else default_hashtags
     )
+    entry_desc = clip_entry.get("description")
+    eff_description = (
+        str(entry_desc)
+        if isinstance(entry_desc, str) and entry_desc.strip()
+        else description
+    )
+    entry_extra = clip_entry.get("extra_lines")
+    if isinstance(entry_extra, (list, tuple)) and len(entry_extra) > 0:
+        eff_extra_lines: list[str] | tuple[str, ...] = entry_extra
+    elif isinstance(entry_extra, str) and entry_extra.strip():
+        eff_extra_lines = (entry_extra,)
+    else:
+        eff_extra_lines = extra_lines
     eff_credit_text = str(credit_text or clip_entry.get("credit_text") or "").strip()
     eff_credit_platform = str(credit_platform or clip_entry.get("credit_platform") or "").strip()
     if not eff_credit_text or not eff_credit_platform:
@@ -481,6 +556,10 @@ def build_publish_kit(
         music_credit=clip_entry.get("music_credit"),
         credit_text=eff_credit_text,
         credit_platform=eff_credit_platform,
+        description=eff_description,
+        extra_lines=eff_extra_lines,
+        max_hashtags=max_hashtags,
+        handle=handle,
     )
 
     start_sec = float(clip_entry.get("start") or 0.0)

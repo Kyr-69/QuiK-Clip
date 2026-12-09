@@ -116,17 +116,19 @@ Every candidate carries a 0–100 `score_breakdown`:
 
 ### Clip Style Decision Table
 
+`split` (default) and `blur` (primary fallback) are the **two main layout modes**. Tighter stationary corner facecam gating increases `blur`'s automatic fallback rate whenever a confident corner webcam is not detected.
+
 | Style | CLI `--mode` / MCP `mode` | Behavior | Best For |
 | --- | --- | --- | --- |
-| **Facecam PiP** *(default)* | `pip` / `greenscreen` | Single-pass PNG-masked rounded dual-bezel facecam PiP (zero FFV1 MKV intermediate) layered over 60 Hz YOLOv11-ByteTrack PCHIP vertical gameplay; auto-falls back to `track` if no stationary facecam is found | Gameplay + corner facecam streams, live reactions, commentary |
+| **Smart Split** *(default · main)* | `split` *(explicit `dual` forces 50/50)* | Corner facecam top (35%) + tracked gameplay bottom (65%) when a confident stationary corner cam is detected; auto-falls back to `blur` when none is found. Pass `dual` explicitly to force a 50/50 side-by-side dual-cam vertical stack | Gaming streams, reaction VODs, horror games, commentary (explicit `dual` for podcasts, interviews, co-op streams) |
+| **Cinema Blur** *(main · primary fallback)* | `blur` | Full 16:9 frame centered sharp (2px frame) over darkened blurred (`sigma=36`, `brightness=-0.16`) 9:16 backdrop — zero crop. Best and first automatic fallback for `split`, `pip`/`greenscreen`, and `dynamic` when no confident stationary corner facecam is detected | Wide full-HUD esports plays, non-facecam clips, slides, cinematic moments where cropping loses context |
+| **Facecam PiP** | `pip` / `greenscreen` | Single-pass PNG-masked rounded dual-bezel facecam PiP (zero FFV1 MKV intermediate) layered over 60 Hz YOLOv11-ByteTrack PCHIP vertical gameplay; auto-falls back to `blur` if no confident stationary corner facecam is found | Gameplay + corner facecam streams when you prefer a floating PiP overlay over split stack |
 | **Auto-Follow** | `track` | 60 Hz YOLOv11n + ByteTrack PCHIP fluid-head virtual camera with deadband (`shift_thresh=160px`), challenger hysteresis (`min_hold_sec=0.75s`), and hard-cut resets | IRL VODs, vlogs, tutorials, stunts, walking, solo talking-head |
-| **Smart Split** | `split` *(alias `dual`)* | Corner facecam top (35%) + tracked gameplay bottom (65%) when a stationary corner cam exists; auto-falls back to a 50/50 side-by-side dual-cam vertical stack when none is found. Pass `dual` to force 50/50 dual-cam | Reaction gaming VODs, horror games, podcasts, interviews, co-op streams |
-| **Cinema Blur** | `blur` | Full 16:9 frame centered sharp (2px frame) over darkened blurred (`sigma=36`, `brightness=-0.16`) 9:16 backdrop — zero crop | Wide full-HUD esports plays, slides, cinematic moments where cropping loses context |
 
-> **Experimental (`--mode dynamic` — Dynamic Cut):** single-pass mid-clip switching that starts in rounded facecam PiP, cuts to fullscreen facecam on auto-detected reaction/stunt spikes or manual `--layout-cuts '0:pip,11.5:fullscreen,16.5:pip'`, and cuts back to PiP (best for reaction spikes, backflips, chair jumps, and mid-clip IRL stunts; persists `layout_segments` in `.meta.json`).
+> **Experimental (`--mode dynamic` — Dynamic Cut):** single-pass mid-clip switching that starts in rounded facecam PiP, cuts to fullscreen facecam on auto-detected reaction/stunt spikes or manual `--layout-cuts '0:pip,11.5:fullscreen,16.5:pip'`, and cuts back to PiP; auto-falls back to `blur` when no confident stationary corner facecam is found (best for reaction spikes, backflips, chair jumps, and mid-clip IRL stunts; persists `layout_segments` in `.meta.json`).
 
 ### Framing, Calibration & Protection Controls
-- **PiP over noisy cutouts**: prefer single-pass PNG-masked rounded dual-bezel PiP (`pip`/`greenscreen`) over noisy segmentation cutouts unless clean separation is verified.
+- **Default to `split` + `blur` fallback**: rely on `split` as the default layout and `blur` as the automatic zero-crop fallback whenever no confident stationary corner webcam is detected (tighter facecam gating intentionally prefers clean `blur` over mis-cropped guesses). When using PiP (`pip`/`greenscreen`), prefer single-pass PNG-masked rounded dual-bezel PiP over noisy segmentation cutouts unless clean separation is verified.
 - **No facecam panning**: never pan horizontally across a stationary corner webcam; lock it via auto-detection or `--cam-box x,y,w,h` and track only the main viewport.
 - **Manual facecam calibration (`--cam-box x,y,w,h`)**: pixel rect in source resolution (`x>=0, y>=0, w>0, h>0`), e.g. `--cam-box 1480,720,420,340`. Use `quik-clip ui` drag-to-select on a preview frame to get exact coordinates visually.
 - **Static logo protection (`--logo-box x,y,w,h` / `--no-logo-protect`)**: `reframe.logo_protect = true` by default; auto-detects static corner streamer logos and shifts vertical crop `x` so logos aren't sliced in half. Override with `--logo-box x,y,w,h` or disable via `--no-logo-protect`.
@@ -195,10 +197,10 @@ Only use vetted tracks in `assets/music/<mood_dir>/` (or flat `assets/music/`) r
 | `check` | `--config`, `--json` | `quik-clip check --json` |
 | `ingest <url>` | `--section`, `--config`, `--json` | `quik-clip ingest "URL" --section '*815-850' --json` |
 | `detect <source>` | `--top`, `--len`, `--whisper`, `--hotwords`, `--no-ocr-vocab`, `--no-asr`, `--chat`, `--chat-only`, `--work-dir`, `--config`, `--json` | `quik-clip detect /abs/vod.mp4 --top 0 --json` |
-| `run <source>` | `--mode`, `--layout-cuts`, `--caption-style`, `--safe-zone`, `--punch-zoom`/`--no-punch-zoom`, `--cam-box`, `--logo-box`, `--no-logo-protect`, `--section`, `--len`, `--top`, `--fps`, `--whisper`, `--hotwords`, `--no-ocr-vocab`, `--hook`, `--overlay`, `--handle`, `--no-asr`, `--trim-idle`, `--chat`, `--chat-only`, `--chat-bin`, `--pre-roll`, `--bg-preset`, `--no-bg-music`, `--trim-silence`, `--sfx`, `--sfx-preset`, `--proofread-captions`, `--no-srt`, `--workers`, `--export-kits`, `--fresh`, `--work-dir`, `--output-dir`, `--config`, `--json` | `quik-clip run /abs/vod.mp4 --mode pip --safe-zone universal --punch-zoom --caption-style wordpop --export-kits --json` |
+| `run <source>` | `--mode`, `--layout-cuts`, `--caption-style`, `--safe-zone`, `--punch-zoom`/`--no-punch-zoom`, `--cam-box`, `--logo-box`, `--no-logo-protect`, `--section`, `--len`, `--top`, `--fps`, `--whisper`, `--hotwords`, `--no-ocr-vocab`, `--hook`, `--overlay`, `--handle`, `--no-asr`, `--trim-idle`, `--chat`, `--chat-only`, `--chat-bin`, `--pre-roll`, `--bg-preset`, `--no-bg-music`, `--trim-silence`, `--sfx`, `--sfx-preset`, `--proofread-captions`, `--no-srt`, `--workers`, `--export-kits`, `--fresh`, `--work-dir`, `--output-dir`, `--config`, `--json` | `quik-clip run /abs/vod.mp4 --mode split --safe-zone universal --punch-zoom --caption-style wordpop --export-kits --json` |
 | `outputs [job_id]` | `--output-dir`, `--limit` (default `20`), `--export-kits`, `--config`, `--json` | `quik-clip outputs --export-kits --json` |
 | `clean` | `--work-dir`, `--max-age-days` (default `7.0`; `0` = all), `--dry-run`, `--config`, `--json` | `quik-clip clean --max-age-days 7 --dry-run` |
-| `watch <folder>` | `--mode`, `--caption-style`, `--safe-zone`, `--punch-zoom`/`--no-punch-zoom`, `--cam-box`, `--no-asr`, `--len`, `--top` (default `1`), `--bg-preset`, `--trim-silence`, `--sfx`, `--sfx-preset`, `--proofread-captions`, `--no-srt`, `--workers`, `--no-kits`, `--poll` (`2.0s`), `--settle` (`1.5s`), `--process-existing`, `--once`, `--config`, `--json` | `quik-clip watch ~/Videos/Replays --mode pip --safe-zone universal --punch-zoom` |
+| `watch <folder>` | `--mode`, `--caption-style`, `--safe-zone`, `--punch-zoom`/`--no-punch-zoom`, `--cam-box`, `--no-asr`, `--len`, `--top` (default `1`), `--bg-preset`, `--trim-silence`, `--sfx`, `--sfx-preset`, `--proofread-captions`, `--no-srt`, `--workers`, `--no-kits`, `--poll` (`2.0s`), `--settle` (`1.5s`), `--process-existing`, `--once`, `--config`, `--json` | `quik-clip watch ~/Videos/Replays --mode split --safe-zone universal --punch-zoom` |
 | `ui` | `--host` (`127.0.0.1`), `--port` (`8765`), `--open`, `--config` | `quik-clip ui --open` |
 | `inspect-audio <src>` | `--start` (`0.0`), `--duration`, `--no-transcribe`, `--low-conf` (`0.75`), `--extract-mp3`, `--config`, `--json` | `quik-clip inspect-audio clip.mp4 --extract-mp3 qa_listen.mp3 --json` |
 | `mcp [args...]` | `--config`, `--transport`, `--host`, `--port`, `--path`, `--stateless`, `--public-base-url` | `quik-clip mcp --transport streamable-http --host 0.0.0.0 --port 8000 --stateless` |
@@ -209,7 +211,7 @@ Only use vetted tracks in `assets/music/<mood_dir>/` (or flat `assets/music/`) r
 1. `get_version()` — package version, install mode (`repo`/`package`), `data_root`, `cache_root`.
 2. `check_health()` — live HW encoder summary, GPU/PyTorch/CTranslate2, FFmpeg/`yt-dlp`/`auto-editor`, model cache, fonts.
 3. `get_config()` — live 9-section config with `server.api_keys` redacted (`auth_enabled`, `api_key_count`).
-4. `list_styles()` — 4 core modes (`greenscreen`/`pip`, `track`, `split`/`dual`, `blur`) + experimental `dynamic`, 5 caption presets, 5 safe-zone profiles, 6 BG presets, and active defaults.
+4. `list_styles()` — 2 main modes (`split` default, `blur` primary fallback) + `pip`/`greenscreen`, `track`, explicit `dual`, and experimental `dynamic`, plus 5 caption presets, 5 safe-zone profiles, 6 BG presets, and active defaults.
 5. `list_recordings(directory="", limit=20, since_hours=None)` — local `stdio` only; scans video captures newest-first with `has_chat` flag.
 6. `detect_highlights(source, max_clips=None, overrides=None)` — virality-ranked `[start, end]` candidates without rendering MP4s.
 7. `submit_clip_job(source, user_id="default", mode=None, max_clips=None, caption_style="", safe_zone="", punch_zoom=None, overrides=None, export_kits=False, fresh=False)` — enqueues async SQLite WAL render job; returns `job_id`, `status: "queued"`, `poll_after_sec: 3`.
@@ -226,14 +228,24 @@ Only use vetted tracks in `assets/music/<mood_dir>/` (or flat `assets/music/`) r
   "captions": {"preset": "hormozi", "safe_zone": "universal", "export_srt": true, "llm_proofread": false},
   "reframe": {"punch_zoom": true, "logo_protect": true},
   "asr": {"hotwords": ["IShowSpeed", "Valorant"]},
-  "render": {"fps": 30, "render_workers": 2, "trim_silence": true, "sfx_enabled": true, "sfx_preset": "subtle"}
+  "render": {
+    "fps": 30,
+    "render_workers": 2,
+    "trim_silence": true,
+    "sfx_enabled": true,
+    "sfx_preset": "subtle",
+    "post_description": "Best moment from {credit} live on {platform}!",
+    "post_extra_lines": ["Follow {handle} for daily clips", "Full VOD on {platform}"],
+    "default_hashtags": ["#shorts", "#gaming", "#clips"],
+    "max_hashtags": 4
+  }
 }
 ```
 Disable BG music + ambient fallback for one call: `{"bg_music": {"enabled": false}}`.
 
 #### 4 Resources, 3 Prompts & HTTP Routes
 - **Resources**: `quikclip://guide`, `quikclip://config`, plus legacy aliases `dropzone://guide`, `dropzone://config`.
-- **Prompts**: `clip_gaming_vod(source, mode="greenscreen", max_clips=5, bg_preset="chill_ukulele")`, `clip_chat_spikes(source, mode="greenscreen", max_clips=5)`, `batch_clip_folder(directory="", mode="greenscreen", max_clips=3)`.
+- **Prompts**: `clip_gaming_vod(source, mode="split", max_clips=5, bg_preset="chill_ukulele")`, `clip_chat_spikes(source, mode="split", max_clips=5)`, `batch_clip_folder(directory="", mode="split", max_clips=3)`.
 - **HTTP Routes**:
   - `GET /health` -> `{"ok": true, "service": "dropzone-clipper"}`
   - `GET /downloads/{filename}` -> Bearer-protected (`Authorization: Bearer <token>` or `?token=`) when API keys are configured; enforces per-`user_id` artifact stem ownership; serves only `.mp4`, `.json`, `.jpg`, `.zip`, `.srt`, `.edl`, `.fcpxml`, `.post.txt`.
@@ -282,7 +294,7 @@ Verify every rendered clip before handing off:
 
 | Symptom | Root Cause | Fix |
 | --- | --- | --- |
-| Auto `cam_box` misses webcam or grabs gameplay HUD/person | Non-corner cam, moving facecam, or low-contrast border | Calibrate visually in `quik-clip ui` (drag box) and pass `--cam-box x,y,w,h` (or switch to `--mode track` / `--mode blur`). |
+| Auto `cam_box` falls back to `blur` or misses a subtle webcam | Tighter corner facecam gating rejects low-confidence, non-corner, or moving cams (falling back cleanly to `blur`) | Keep the clean `blur` fallback, or calibrate visually in `quik-clip ui` (drag box) and pass `--cam-box x,y,w,h` (or `--mode dual` for 50/50 / `--mode track` for IRL). |
 | Streamer logo sliced at crop edge | Logo outside auto-detector threshold or non-static | Pass explicit `--logo-box x,y,w,h`; or if false-positive shift hurts framing, pass `--no-logo-protect`. |
 | Misheard streamer names / game terms in captions | Domain vocabulary missing from Whisper prompt | Pass `--hotwords 'Name1,GameTerm'` (keep OCR enabled, i.e. don't pass `--no-ocr-vocab`), or enable `--proofread-captions` with `QUIK_CLIP_LLM_*`. |
 | Washed-out / grey colors on HDR capture | HDR10/HLG source missing BT.709 tonemap | Verify `ffprobe` reports `color_transfer=smpte2084` or `arib-std-b67` so QuiK-Clip applies automatic Hable HDR->SDR tonemapping; re-render with `--fresh` if stale cache exists. |
@@ -292,7 +304,8 @@ Verify every rendered clip before handing off:
 | No music audible / only soft ambient noise | `assets/music/<preset>/` has no audio files | Expected fallback (`anoisesrc`). Drop DMCA-safe `.mp3`/`.wav` tracks into `assets/music/<preset>/` matching `CATALOG.json`, or pass `--no-bg-music`. |
 | MCP job stuck in `interrupted` or `partial` | Server restarted mid-job or one clip failed | Inspect `get_job_status(job_id)` — finished clips are already preserved; re-run only missing windows via `render_segment` or re-submit (stage cache skips finished analysis). |
 
-### Delivery Format Contract
+### Delivery Format Contract & Configurable Post Copy
 For every delivered clip, return:
 1. Rendered `.mp4` path (or authenticated `download_url`), `.cover.jpg`, and `.kit.zip` Publish Kit path/URL (plus `.srt` / `.fcpxml` / `.edl` when requested).
-2. **One combined post description + hashtags block (3–4 hashtags max)** per clip (include `music_credit` when attribution is required by `CATALOG.json`).
+2. **One combined post copy block** per clip matching `.post.txt` line order: **hook/title**, optional **post description** (`render.post_description`), any **configurable extra lines** (`render.post_extra_lines` — CTAs, channel links, socials, sponsors, timestamps, etc.), **streamer credit** (`Credit: <name> (<Platform>)`), **`music_credit`** (when attribution is required by `CATALOG.json`), and **hashtags** (`render.default_hashtags`, capped by `render.max_hashtags`, default `4`).
+3. Both `render.post_description` and `render.post_extra_lines` support `{hook}`, `{credit}`, `{platform}`, and `{handle}` placeholders (unknown braces are preserved safely). Customize permanently in `config.json` (`render.*`) or per-call via MCP `overrides` (e.g. `{"render": {"post_description": "...", "post_extra_lines": ["Follow {handle} for daily clips", "Full VOD on {platform}"], "default_hashtags": ["#shorts", "#gaming", "#clips"], "max_hashtags": 4}}`).

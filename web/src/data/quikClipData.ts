@@ -89,13 +89,43 @@ const SHOWCASE_CREDIT: StreamerCredit = {
 
 export const REFRAME_MODES: ReframeModeSpec[] = [
   {
+    id: 'split',
+    displayName: 'Smart split stack',
+    shortLabel: 'Smart split',
+    tag: 'Default',
+    summary:
+      'Stacks a confident stationary corner facecam (35%) above 60 Hz tracked vertical gameplay (65%), and automatically falls back to Cinema blur when no corner cam is detected (use --mode dual to force a 50/50 dual-cam stack).',
+    bestFor: 'Gaming streams, Twitch VODs, horror games, reactions, commentary',
+    cliFlag: '--mode split',
+    timecode: '08:25:46 -> 08:26:16',
+    localVideoSrc: './clips/split.mp4',
+    videoSrc: `${SHOWCASE_CDN}/split.mp4`,
+    posterSrc: './clips/split.jpg',
+    credit: SHOWCASE_CREDIT
+  },
+  {
+    id: 'blur',
+    displayName: 'Cinema blur',
+    shortLabel: 'Cinema blur',
+    tag: 'Primary fallback',
+    summary:
+      'Keeps the complete 16:9 frame sharp in the center over a darkened blurred vertical backdrop with zero crop — the best and first automatic fallback for split, pip, and dynamic when no confident corner facecam is detected.',
+    bestFor: 'HUD-heavy esports, non-facecam clips, slides, cinematic plays',
+    cliFlag: '--mode blur',
+    timecode: '08:40:17 -> 08:40:35',
+    localVideoSrc: './clips/blur.mp4',
+    videoSrc: `${SHOWCASE_CDN}/blur.mp4`,
+    posterSrc: './clips/blur.jpg',
+    credit: SHOWCASE_CREDIT
+  },
+  {
     id: 'greenscreen',
     displayName: 'Facecam over gameplay',
     shortLabel: 'Facecam PiP',
-    tag: 'Default',
+    tag: 'Optional PiP',
     summary:
-      'Detects the corner webcam automatically, frames the speaker cleanly in a rounded dual-bezel PiP bottom-left, and tracks vertical gameplay at 60 Hz behind it.',
-    bestFor: 'Gaming streams, live reactions, commentary',
+      'Detects a confident corner webcam automatically, frames the speaker cleanly in a rounded dual-bezel PiP bottom-left over 60 Hz tracked gameplay, and falls back to Cinema blur if no stationary corner cam is present.',
+    bestFor: 'Corner-facecam gameplay streams when you prefer a floating PiP overlay',
     cliFlag: '--mode pip',
     timecode: '02:00:50 -> 02:01:24',
     localVideoSrc: './clips/greenscreen.mp4',
@@ -116,36 +146,6 @@ export const REFRAME_MODES: ReframeModeSpec[] = [
     localVideoSrc: './clips/track.mp4',
     videoSrc: `${SHOWCASE_CDN}/track.mp4`,
     posterSrc: './clips/track.jpg',
-    credit: SHOWCASE_CREDIT
-  },
-  {
-    id: 'split',
-    displayName: 'Smart split stack',
-    shortLabel: 'Smart split',
-    tag: 'Auto split',
-    summary:
-      'Stacks the corner facecam above tracked vertical gameplay automatically, or switches to a clean 50/50 two-person vertical stack when no corner cam is present.',
-    bestFor: 'Twitch VODs, horror games, reactions, podcasts, interviews, co-op streams',
-    cliFlag: '--mode split',
-    timecode: '08:25:46 -> 08:26:16',
-    localVideoSrc: './clips/split.mp4',
-    videoSrc: `${SHOWCASE_CDN}/split.mp4`,
-    posterSrc: './clips/split.jpg',
-    credit: SHOWCASE_CREDIT
-  },
-  {
-    id: 'blur',
-    displayName: 'Cinema blur',
-    shortLabel: 'Cinema blur',
-    tag: 'Zero crop',
-    summary:
-      'Keeps the complete 16:9 frame sharp in the center over a darkened blurred vertical backdrop so minimaps and HUD stay intact.',
-    bestFor: 'HUD-heavy esports, slides, cinematic plays',
-    cliFlag: '--mode blur',
-    timecode: '08:40:17 -> 08:40:35',
-    localVideoSrc: './clips/blur.mp4',
-    videoSrc: `${SHOWCASE_CDN}/blur.mp4`,
-    posterSrc: './clips/blur.jpg',
     credit: SHOWCASE_CREDIT
   }
 ];
@@ -203,8 +203,8 @@ export const PIPELINE_STAGES: PipelineStageSpec[] = [
     step: '03',
     title: 'Vertical reframing',
     detail:
-      'Runs stationary corner facecam detection, rounded dual-bezel PiP framing, 60 Hz PCHIP ByteTrack fluid-head panning, or experimental single-pass dynamic mid-clip PiP-to-fullscreen cuts.',
-    artifacts: ['pip / greenscreen', 'track', 'split', 'blur', 'dynamic (experimental)']
+      'Runs tighter stationary corner facecam gating for Smart Split (default) with automatic Cinema blur fallback when no confident corner cam is found, plus optional rounded dual-bezel PiP, 60 Hz PCHIP ByteTrack panning, explicit dual 50/50, and experimental dynamic cuts.',
+    artifacts: ['split (default)', 'blur (fallback)', 'pip / greenscreen', 'track', 'dynamic (experimental)']
   },
   {
     step: '04',
@@ -261,7 +261,7 @@ quik-clip detect /abs/path/stream.mp4 --top 5 --json
 
 # Render 9:16 clips with cover, post copy, CMX 3600 EDL, and ZIP kit
 quik-clip run /abs/path/stream.mp4 \\
-  --mode greenscreen \\
+  --mode split \\
   --bg-preset cozy_lofi \\
   --export-kits --json`
   },
@@ -304,9 +304,9 @@ export const WORKFLOW_PLATFORMS: WorkflowPlatformSpec[] = [
     summary:
       'QuiK-Clip automatically invokes TwitchDownloaderCLI to fetch the complete timestamped .chat.json replay. Emote-weighted chat spikes (KEKW, LUL, POG, CLUTCH weighted 2.5 to 3x) with bot filtering combine with Silero VAD audio energy and faster-whisper ASR.',
     agentPrompt:
-      'Clip the best moments from https://www.twitch.tv/videos/2345678901 using Facecam PiP and export Publish Kits.',
+      'Clip the best moments from https://www.twitch.tv/videos/2345678901 in Smart Split mode and export Publish Kits.',
     cliCommand:
-      'quik-clip run "https://www.twitch.tv/videos/2345678901" --mode pip --export-kits',
+      'quik-clip run "https://www.twitch.tv/videos/2345678901" --mode split --export-kits',
     steps: [
       {
         step: '01',
@@ -327,9 +327,9 @@ export const WORKFLOW_PLATFORMS: WorkflowPlatformSpec[] = [
       {
         step: '03',
         title: 'Slice and render 9:16 kits',
-        toolCall: 'submit_clip_job(source, mode="pip", export_kits=true)',
+        toolCall: 'submit_clip_job(source, mode="split", export_kits=true)',
         detail:
-          'Downloads only winning 1080p60 windows via yt-dlp --download-sections, reframes at 60 Hz with YOLOv11, burns karaoke captions, masters to -14 LUFS, and supports inspect_audio() QA.',
+          'Downloads only winning 1080p60 windows via yt-dlp --download-sections, reframes in Smart Split (auto-falling back to Cinema blur when no corner cam is detected), burns karaoke captions, masters to -14 LUFS, and supports inspect_audio() QA.',
         artifacts: ['--download-sections', '-14 LUFS .mp4', '.kit.zip']
       }
     ],

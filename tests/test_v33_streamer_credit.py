@@ -1099,3 +1099,111 @@ def test_twitch_chat_fast_path_computes_clip_audio_bins_even_without_asr(
     )
     assert res.get("ok") is True
     assert captured_bins and captured_bins[0] == expected_bins
+
+
+def test_configurable_post_copy_templates_and_publish_kit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dropzone_clipper.publish_kit as publish_kit_mod
+
+    # 1. Default empty description/extra_lines preserves exact legacy output
+    assert format_post_copy("INSANE CLUTCH") == "INSANE CLUTCH\n#shorts #gaming #clips\n"
+    assert (
+        format_post_copy(
+            "INSANE CLUTCH",
+            credit_text="CaseOh",
+            credit_platform="twitch",
+            music_credit="Music: Cozy Lofi",
+        )
+        == "INSANE CLUTCH\nCredit: CaseOh (Twitch)\nMusic: Cozy Lofi\n#shorts #gaming #clips\n"
+    )
+
+    # 2. Description + extra_lines + placeholders + unknown braces safety + whitespace collapse + custom max_hashtags
+    rendered = format_post_copy(
+        "NO WAY BRO",
+        hashtags=["shorts", "#gaming", "#clips", "#twitch", "#viral", "#fyp"],
+        music_credit="Music: Chill Ukulele",
+        credit_text="IShowSpeed",
+        credit_platform="youtube",
+        description="Clip: {hook}\n  by {credit} on {platform} {unknown_brace}",
+        extra_lines=[
+            "Follow {handle} for daily clips!",
+            "   ",
+            "Full VOD on {platform}  \t  {unclosed",
+        ],
+        max_hashtags=5,
+        handle="@dropzoneclips",
+    )
+    assert rendered == (
+        "NO WAY BRO\n"
+        "Clip: NO WAY BRO by IShowSpeed on YouTube {unknown_brace}\n"
+        "Follow @dropzoneclips for daily clips!\n"
+        "Full VOD on YouTube {unclosed\n"
+        "Credit: IShowSpeed (YouTube)\n"
+        "Music: Chill Ukulele\n"
+        "#shorts #gaming #clips #twitch #viral\n"
+    )
+
+    # 3. max_hashtags clamped >= 1
+    assert (
+        format_post_copy("ONE TAG", hashtags=["#a", "#b", "#c"], max_hashtags=0)
+        == "ONE TAG\n#a\n"
+    )
+
+    # 4. build_publish_kit wires kwargs & honors per-clip overrides
+    mp4 = tmp_path / "demo_post.mp4"
+    mp4.write_bytes(b"fake")
+    monkeypatch.setattr(publish_kit_mod, "extract_cover_frame", lambda *_a, **_kw: None)
+    monkeypatch.setattr(publish_kit_mod, "_probe_media_info", lambda _p: None)
+    monkeypatch.setattr(publish_kit_mod, "_probe_audio_channels", lambda _p: 2)
+
+    kit_cfg = build_publish_kit(
+        {
+            "clip": str(mp4),
+            "hook": "CLUTCH WIN",
+            "credit_text": "CaseOh",
+            "credit_platform": "twitch",
+            "start": 0.0,
+            "end": 12.0,
+        },
+        default_hashtags=("#shorts", "#gaming", "#clips", "#twitch", "#clutch"),
+        description="Best play from {credit} ({platform})",
+        extra_lines=("Follow {handle}", "Join Discord"),
+        max_hashtags=5,
+        handle="@dropzoneclips",
+    )
+    assert kit_cfg["post_text"] == (
+        "CLUTCH WIN\n"
+        "Best play from CaseOh (Twitch)\n"
+        "Follow @dropzoneclips\n"
+        "Join Discord\n"
+        "Credit: CaseOh (Twitch)\n"
+        "#shorts #gaming #clips #twitch #clutch"
+    )
+
+    # Per-clip description and extra_lines override kit defaults
+    kit_override = build_publish_kit(
+        {
+            "clip": str(mp4),
+            "hook": "CLUTCH WIN",
+            "credit_text": "CaseOh",
+            "credit_platform": "twitch",
+            "description": "Custom clip desc for {hook}",
+            "extra_lines": ["Sponsor: {handle}"],
+            "start": 0.0,
+            "end": 12.0,
+        },
+        description="Fallback desc",
+        extra_lines=("Fallback line",),
+        max_hashtags=2,
+        handle="@dropzoneclips",
+    )
+    assert kit_override["post_text"] == (
+        "CLUTCH WIN\n"
+        "Custom clip desc for CLUTCH WIN\n"
+        "Sponsor: @dropzoneclips\n"
+        "Credit: CaseOh (Twitch)\n"
+        "#shorts #gaming"
+    )
+

@@ -102,7 +102,7 @@
     "credit_platform": "auto"
   },
   "reframe": {
-    "default_mode": "greenscreen",
+    "default_mode": "split",
     "overlay": "none",
     "handle": "@dropzoneclips",
     "blur_radius": 36,
@@ -239,6 +239,9 @@
       "#gaming",
       "#clips"
     ],
+    "post_description": "",
+    "post_extra_lines": [],
+    "max_hashtags": 4,
     "render_workers": 1,
     "trim_silence": false,
     "min_silence_sec": 0.7,

@@ -244,7 +244,16 @@ def cmd_outputs(args: argparse.Namespace) -> None:
                 changed = False
                 for item in clips:
                     if isinstance(item, dict) and not item.get("kit_path"):
-                        item.update(build_publish_kit(item, default_hashtags=cfg.render.default_hashtags))
+                        item.update(
+                            build_publish_kit(
+                                item,
+                                default_hashtags=cfg.render.default_hashtags,
+                                description=cfg.render.post_description,
+                                extra_lines=cfg.render.post_extra_lines,
+                                max_hashtags=cfg.render.max_hashtags,
+                                handle=cfg.reframe.handle,
+                            )
+                        )
                         changed = True
                 if changed and isinstance(res.get("result"), dict):
                     queue.update_result_json(args.job_id, res["result"])
@@ -284,7 +293,16 @@ def cmd_outputs(args: argparse.Namespace) -> None:
             except (OSError, json.JSONDecodeError):
                 pass
         if args.export_kits:
-            entry.update(build_publish_kit(entry, default_hashtags=cfg.render.default_hashtags))
+            entry.update(
+                build_publish_kit(
+                    entry,
+                    default_hashtags=cfg.render.default_hashtags,
+                    description=cfg.render.post_description,
+                    extra_lines=cfg.render.post_extra_lines,
+                    max_hashtags=cfg.render.max_hashtags,
+                    handle=cfg.reframe.handle,
+                )
+            )
         items.append(entry)
     payload = {"ok": True, "output_dir": str(out_dir), "clips": items}
     if args.json:
@@ -440,9 +458,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--section", default="", help="Optional yt-dlp --download-sections range (e.g. '*815-850')")
     p_run.add_argument(
         "--mode",
-        choices=["pip", "greenscreen", "track", "split", "blur", "dual", "dynamic"],
+        choices=["split", "blur", "pip", "greenscreen", "track", "dual", "dynamic"],
         default=None,
-        help="9:16 layout mode ('pip' aliases 'greenscreen'; 'dual' aliases 'split' 50/50 dual-cam)",
+        help="9:16 layout mode: main modes 'split' (default; auto blur fallback) & 'blur' (first fallback); also 'pip'/'greenscreen', 'track', 'dual' (forces 50/50 dual-cam), 'dynamic'",
     )
     p_run.add_argument(
         "--layout-cuts",
@@ -544,9 +562,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--config", default=None, help="Optional path to config.json")
     p_watch.add_argument(
         "--mode",
-        choices=["pip", "greenscreen", "track", "split", "blur", "dual", "dynamic"],
+        choices=["split", "blur", "pip", "greenscreen", "track", "dual", "dynamic"],
         default=None,
-        help="9:16 layout mode ('pip' aliases 'greenscreen'; 'dual' aliases 'split' 50/50 dual-cam)",
+        help="9:16 layout mode: main modes 'split' (default; auto blur fallback) & 'blur' (first fallback); also 'pip'/'greenscreen', 'track', 'dual' (forces 50/50 dual-cam), 'dynamic'",
     )
     p_watch.add_argument(
         "--caption-style",

@@ -239,7 +239,7 @@ def detect_facecam_regions(
             _finalize_popen(proc, label="ffmpeg facecam decode", aborted=aborted)
 
         if frames_buf:
-            batch_res = model.predict(frames_buf, classes=[0], conf=0.28, device=torch_dev, verbose=False)
+            batch_res = model.predict(frames_buf, classes=[0], conf=0.40, device=torch_dev, verbose=False)
             for item_res in batch_res:
                 if item_res is None or item_res.boxes is None or len(item_res.boxes) == 0:
                     continue
@@ -273,7 +273,8 @@ def detect_facecam_regions(
                 torch.cuda.empty_cache()
 
     n_frames = max(1, len(frames_buf))
-    min_hits = max(3, round(n_frames * 0.40))
+    min_hits = max(3, round(n_frames * 0.55))
+    min_mid_edge_hits = max(3, round(n_frames * 0.70))
     arr_frames = np.stack(frames_buf, dtype=np.float32) if len(frames_buf) >= 2 else None
 
     best_bk = ""
@@ -285,15 +286,21 @@ def detect_facecam_regions(
         if len(vals) < min_hits:
             continue
         arr = np.array(vals, dtype=np.float32)
+        med_conf = float(np.median(arr[:, 4]))
+        if med_conf < 0.48:
+            continue
         # Stationary webcam check: corner overlays have low box-center jitter across frames,
         # whereas people walking in the main scene move around.
         cxs_p = 0.5 * (arr[:, 0] + arr[:, 2]) / float(pipe_w)
         cys_p = 0.5 * (arr[:, 1] + arr[:, 3]) / float(pipe_h)
-        if float(np.std(cxs_p)) > 0.045 or float(np.std(cys_p)) > 0.045:
+        if float(np.std(cxs_p)) > 0.032 or float(np.std(cys_p)) > 0.032:
             continue
-        # Middle-edge buckets (ML/MR) must hug the left/right side to count as a cam
+        # Middle-edge buckets (ML/MR) must hug the outer left/right edge and appear consistently
         med = np.median(arr[:, :4], axis=0)
-        if bk in ("ML", "MR") and (med[0] / float(pipe_w) > 0.12 and med[2] / float(pipe_w) < 0.88):
+        if bk in ("ML", "MR") and (
+            (med[0] / float(pipe_w) > 0.06 and med[2] / float(pipe_w) < 0.94)
+            or len(vals) < min_mid_edge_hits
+        ):
             continue
 
         p10 = np.percentile(arr[:, :2], 10, axis=0)
@@ -372,7 +379,6 @@ def detect_facecam_regions(
             mad = 10.0
 
         presence = len(vals) / float(n_frames)
-        med_conf = float(np.median(arr[:, 4]))
         # Strongly prefer true corners (especially left-side BL/TL) over middle-edge slots
         corner_weight = 1.40 if bk in ("BL", "BR", "TL", "TR") else 0.50
         side_weight = 1.20 if bk in ("BL", "TL") else 1.0
@@ -2090,8 +2096,10 @@ def build_smart_split_filter(
     height: int = 1920,
     det_model: Any = None,
     prefer_dual: bool = False,
+    blur_radius: int = 36,
+    blur_brightness: float = -0.16,
 ) -> tuple[str, str, tuple[int, int, int, int] | None]:
-    """Build smart split filter: corner facecam split-stack when available, else side-by-side dual fallback."""
+    """Build smart split filter: corner facecam split-stack when available, blur fallback otherwise (or 50/50 dual when prefer_dual=True)."""
     if not prefer_dual and cam_box is not None and cam_box[2] > 0 and cam_box[3] > 0:
         flt = build_split_stack_filter(
             cam_box,
@@ -2134,6 +2142,14 @@ def build_smart_split_filter(
                 height=height,
             )
             return flt, "split_cam", detected_cam
+
+        flt = build_blur_stack_filter(
+            width=width,
+            height=height,
+            blur_radius=blur_radius,
+            blur_brightness=blur_brightness,
+        )
+        return flt, "blur_fallback", None
 
     top_box, bot_box = detect_dual_cam_regions(video_path, start, duration, src_w, src_h)
     flt = build_dual_cam_filter(top_box, bot_box, width=width, height=height)

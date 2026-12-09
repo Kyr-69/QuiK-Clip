@@ -108,7 +108,7 @@ class CaptionsConfig:
 
 @dataclass(frozen=True)
 class ReframeConfig:
-    default_mode: str = "greenscreen"
+    default_mode: str = "split"
     overlay: str = "none"
     handle: str = "@dropzoneclips"
     blur_radius: int = 36
@@ -310,6 +310,9 @@ class RenderConfig:
     limiter_enabled: bool = True
     limiter_limit: float = 0.95
     default_hashtags: tuple[str, ...] = ("#shorts", "#gaming", "#clips")
+    post_description: str = ""
+    post_extra_lines: tuple[str, ...] = ()
+    max_hashtags: int = 4
     render_workers: int = 1
     trim_silence: bool = False
     min_silence_sec: float = 0.7
@@ -486,7 +489,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         else ("16", "H-h+6")
     )
     reframe = ReframeConfig(
-        default_mode=str(ref_d.get("default_mode", "greenscreen")),
+        default_mode=str(ref_d.get("default_mode", "split")),
         overlay=str(ref_d.get("overlay", "none")),
         handle=str(ref_d.get("handle", "@dropzoneclips")),
         blur_radius=int(ref_d.get("blur_radius", 36)),
@@ -567,6 +570,15 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         if raw_tags is not None
         else RenderConfig.default_hashtags
     )
+    post_description = str(ren_d.get("post_description") or "")
+    raw_extra_lines = ren_d.get("post_extra_lines")
+    if isinstance(raw_extra_lines, str):
+        post_extra_lines = (raw_extra_lines,) if raw_extra_lines.strip() else ()
+    elif raw_extra_lines is not None:
+        post_extra_lines = tuple(str(x) for x in raw_extra_lines)
+    else:
+        post_extra_lines = RenderConfig.post_extra_lines
+    max_hashtags = max(1, int(ren_d.get("max_hashtags", 4)))
     render_workers = max(1, min(4, int(ren_d.get("render_workers", 1))))
     render = RenderConfig(
         width=int(ren_d.get("width", 1080)),
@@ -589,6 +601,9 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         limiter_enabled=bool(ren_d.get("limiter_enabled", True)),
         limiter_limit=float(ren_d.get("limiter_limit", 0.95)),
         default_hashtags=default_hashtags,
+        post_description=post_description,
+        post_extra_lines=post_extra_lines,
+        max_hashtags=max_hashtags,
         render_workers=render_workers,
         trim_silence=bool(ren_d.get("trim_silence", False)),
         min_silence_sec=float(ren_d.get("min_silence_sec", 0.7)),
@@ -819,6 +834,9 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "limiter_enabled": cfg.render.limiter_enabled,
             "limiter_limit": cfg.render.limiter_limit,
             "default_hashtags": list(cfg.render.default_hashtags),
+            "post_description": cfg.render.post_description,
+            "post_extra_lines": list(cfg.render.post_extra_lines),
+            "max_hashtags": cfg.render.max_hashtags,
             "render_workers": cfg.render.render_workers,
             "trim_silence": cfg.render.trim_silence,
             "min_silence_sec": cfg.render.min_silence_sec,

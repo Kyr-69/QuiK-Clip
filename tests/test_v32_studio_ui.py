@@ -93,6 +93,8 @@ def test_studio_presets_include_v32_defaults(tmp_path: Path) -> None:
             data = json.loads(resp.read().decode("utf-8"))
 
         assert data["ok"] is True
+        assert data["default_mode"] == "split"
+        assert [m["id"] for m in data["modes"][:2]] == ["split", "blur"]
         assert data["default_workers"] == 3
         assert data["default_trim_silence"] is True
         assert data["default_sfx_enabled"] is True

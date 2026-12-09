@@ -220,12 +220,15 @@ def test_build_smart_split_filter_cam_vs_dual_fallback(
     assert "vstack=inputs=2" in flt_dual
     assert "scale=1080:960:" in flt_dual
 
-    # 3. No cam_box and detect_facecam_regions returns None -> dual_fallback
+    # 3. No cam_box and detect_facecam_regions returns None -> blur_fallback
     monkeypatch.setattr(reframe_mod, "detect_facecam_regions", lambda *_a, **_kw: (None, []))
-    flt_fb, variant_fb, used_fb = build_smart_split_filter(src_mp4, 0.0, 0.6, cam_box=None)
-    assert variant_fb == "dual_fallback"
+    flt_fb, variant_fb, used_fb = build_smart_split_filter(
+        src_mp4, 0.0, 0.6, cam_box=None, blur_radius=28, blur_brightness=-0.20
+    )
+    assert variant_fb == "blur_fallback"
     assert used_fb is None
-    assert "scale=1080:960:" in flt_fb
+    assert "gblur=sigma=28" in flt_fb
+    assert "eq=brightness=-0.200" in flt_fb
 
     # 4. No cam_box and detect_facecam_regions finds corner cam -> split_cam (with game_track_filter)
     detected = (24, 500, 280, 200)
@@ -291,11 +294,13 @@ def test_render_one_clip_split_and_dual_alias_metadata(
         "detect_dual_cam_regions",
         lambda *_a, **_kw: ((0, 0, 960, 1080), (962, 0, 958, 1080)),
     )
-    monkeypatch.setattr(
-        pipeline_mod,
-        "render_clip_nvenc",
-        lambda **kw: Path(kw["output_path"]).write_bytes(b"fake-mp4"),
-    )
+    captured_filters: dict[str, str] = {}
+
+    def _fake_render(**kw: Any) -> None:
+        captured_filters[Path(kw["output_path"]).stem] = str(kw["layout_filter"])
+        Path(kw["output_path"]).write_bytes(b"fake-mp4")
+
+    monkeypatch.setattr(pipeline_mod, "render_clip_nvenc", _fake_render)
 
     cfg = Config(
         captions=CaptionsConfig(enabled=True),
@@ -303,31 +308,217 @@ def test_render_one_clip_split_and_dual_alias_metadata(
         root_dir=tmp_path,
     )
 
-    for req_mode, stem in (("split", "clip_split_fb"), ("dual", "clip_dual_alias")):
-        out_mp4 = out_dir / f"{stem}.mp4"
-        res = pipeline_mod._render_one_clip(
-            video_path=src_video,
-            clip_start=0.0,
-            clip_end=8.0,
-            out_mp4=out_mp4,
-            work_dir=work_dir,
-            config=cfg,
-            mode=req_mode,
-            hook="WAIT FOR IT",
-            bg_music=False,
-            words=[WordTiming(0.5, 1.1, "wait", 0.99)],
+    # 1. split without facecam falls back to blur (first fallback)
+    split_mp4 = out_dir / "clip_split_fb.mp4"
+    res_split = pipeline_mod._render_one_clip(
+        video_path=src_video,
+        clip_start=0.0,
+        clip_end=8.0,
+        out_mp4=split_mp4,
+        work_dir=work_dir,
+        config=cfg,
+        mode="split",
+        hook="WAIT FOR IT",
+        bg_music=False,
+        words=[WordTiming(0.5, 1.1, "wait", 0.99)],
+    )
+    assert res_split["mode"] == "blur"
+    assert res_split.get("split_variant") is None
+    assert res_split["cam_box"] is None
+    assert "gblur=sigma=" in captured_filters["clip_split_fb"]
+
+    split_meta = json.loads(Path(res_split["meta"]).read_text(encoding="utf-8"))
+    assert split_meta["mode"] == "blur"
+    assert "split_variant" not in split_meta
+    assert split_meta["cam_box"] is None
+    assert r"\pos(540,960)" not in (work_dir / "clip_split_fb.ass").read_text(encoding="utf-8")
+
+    # 2. Explicit dual keeps 50/50 dual_fallback
+    dual_mp4 = out_dir / "clip_dual_alias.mp4"
+    res_dual = pipeline_mod._render_one_clip(
+        video_path=src_video,
+        clip_start=0.0,
+        clip_end=8.0,
+        out_mp4=dual_mp4,
+        work_dir=work_dir,
+        config=cfg,
+        mode="dual",
+        hook="WAIT FOR IT",
+        bg_music=False,
+        words=[WordTiming(0.5, 1.1, "wait", 0.99)],
+    )
+    assert res_dual["mode"] == "split"
+    assert res_dual["split_variant"] == "dual_fallback"
+    assert res_dual["cam_box"] is None
+
+    dual_meta = json.loads(Path(res_dual["meta"]).read_text(encoding="utf-8"))
+    assert dual_meta["mode"] == "split"
+    assert dual_meta["split_variant"] == "dual_fallback"
+    assert dual_meta["cam_box"] is None
+
+    ass_text = (work_dir / "clip_dual_alias.ass").read_text(encoding="utf-8")
+    assert r"\pos(540,960)" in ass_text
+
+
+@pytest.mark.parametrize("req_mode", ["greenscreen", "dynamic"])
+def test_render_one_clip_greenscreen_and_dynamic_fallback_to_blur(
+    req_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_video = tmp_path / "source.mp4"
+    src_video.write_bytes(b"00")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    fake_meta = VideoMeta(width=1920, height=1080, fps=30.0, duration=30.0)
+    monkeypatch.setattr(pipeline_mod, "probe_video", lambda _p: fake_meta)
+    monkeypatch.setattr(pipeline_mod, "detect_facecam_regions", lambda *_a, **_kw: (None, []))
+
+    def _fail_track(**_kw: Any) -> str:
+        raise AssertionError("plan_track_sendcmd must not be called when falling back to blur")
+
+    monkeypatch.setattr(pipeline_mod, "plan_track_sendcmd", _fail_track)
+
+    captured: dict[str, Any] = {}
+
+    def _fake_render(**kw: Any) -> None:
+        captured.update(kw)
+        Path(kw["output_path"]).write_bytes(b"fake-mp4")
+
+    monkeypatch.setattr(pipeline_mod, "render_clip_nvenc", _fake_render)
+
+    cfg = Config(
+        captions=CaptionsConfig(enabled=True),
+        queue=QueueConfig(cleanup_temp=False),
+        root_dir=tmp_path,
+    )
+    res = pipeline_mod._render_one_clip(
+        video_path=src_video,
+        clip_start=0.0,
+        clip_end=8.0,
+        out_mp4=out_dir / f"clip_{req_mode}_fb.mp4",
+        work_dir=work_dir,
+        config=cfg,
+        mode=req_mode,
+        hook="WAIT FOR IT",
+        bg_music=False,
+        words=[WordTiming(0.5, 1.1, "wait", 0.99)],
+    )
+    assert res["mode"] == "blur"
+    assert res.get("split_variant") is None
+    assert res["cam_box"] is None
+    assert "gblur=sigma=" in captured["layout_filter"]
+    meta_payload = json.loads(Path(res["meta"]).read_text(encoding="utf-8"))
+    assert meta_payload["mode"] == "blur"
+    assert meta_payload["cam_box"] is None
+
+
+def test_detect_facecam_regions_tightened_thresholds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    src_w, src_h = 1920, 1080
+    pipe_w, pipe_h = 640, 360
+    n_frames = 10
+    frame_bytes = pipe_w * pipe_h * 3
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = None
+            self.stdout = io.BytesIO(bytes(frame_bytes * n_frames))
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:  # noqa: ARG002
+            return 0
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def cpu(self) -> "_FakeTensor":
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    class _FakeBoxes:
+        def __init__(self, xyxy: list[list[float]], confs: list[float]) -> None:
+            self.xyxy = _FakeTensor(np.array(xyxy, dtype=np.float32))
+            self.conf = _FakeTensor(np.array(confs, dtype=np.float32))
+
+        def __len__(self) -> int:
+            return len(self.conf._arr)
+
+    class _FakeItem:
+        def __init__(self, xyxy: list[list[float]], confs: list[float]) -> None:
+            self.boxes = _FakeBoxes(xyxy, confs) if xyxy else None
+
+    seen_confs: list[float] = []
+
+    class _FakeYOLO:
+        def __init__(self, per_frame: list[tuple[list[list[float]], list[float]]]) -> None:
+            self._per_frame = per_frame
+
+        def predict(self, frames: list[Any], **kwargs: Any) -> list[_FakeItem]:
+            seen_confs.append(float(kwargs["conf"]))
+            assert len(frames) == len(self._per_frame)
+            return [_FakeItem(xyxy, confs) for xyxy, confs in self._per_frame]
+
+    monkeypatch.setattr(reframe_mod.subprocess, "Popen", lambda *_a, **_kw: _FakeProc())
+    monkeypatch.setattr(reframe_mod, "detect_torch_device", lambda: "cpu")
+
+    dummy_video = tmp_path / "dummy.mp4"
+    dummy_model = tmp_path / "yolo.pt"
+
+    def _run(per_frame: list[tuple[list[list[float]], list[float]]]) -> tuple[Any, list[Any]]:
+        return reframe_mod.detect_facecam_regions(
+            dummy_video, 0.0, 10.0, src_w, src_h, dummy_model, model=_FakeYOLO(per_frame)
         )
-        assert res["mode"] == "split"
-        assert res["split_variant"] == "dual_fallback"
-        assert res["cam_box"] is None
 
-        meta_payload = json.loads(Path(res["meta"]).read_text(encoding="utf-8"))
-        assert meta_payload["mode"] == "split"
-        assert meta_payload["split_variant"] == "dual_fallback"
-        assert meta_payload["cam_box"] is None
+    # 1. Stable high-confidence corner (BL, 8/10 frames) -> accepted; YOLO called with conf=0.40
+    stable_bl = [([[10.0, 250.0, 130.0, 350.0]], [0.75]) if i < 8 else ([], []) for i in range(n_frames)]
+    primary, all_cams = _run(stable_bl)
+    assert seen_confs[-1] == pytest.approx(0.40)
+    assert primary is not None
+    assert len(all_cams) == 1
 
-        ass_text = (work_dir / f"{stem}.ass").read_text(encoding="utf-8")
-        assert r"\pos(540,960)" in ass_text
+    # 2. Low presence (4/10 frames < 55% = 6) -> rejected
+    low_pres = [([[10.0, 250.0, 130.0, 350.0]], [0.80]) if i < 4 else ([], []) for i in range(n_frames)]
+    assert _run(low_pres) == (None, [])
+
+    # 3. Low median confidence (0.44 < 0.48) -> rejected
+    low_conf = [([[10.0, 250.0, 130.0, 350.0]], [0.44]) if i < 8 else ([], []) for i in range(n_frames)]
+    assert _run(low_conf) == (None, [])
+
+    # 4. Jittery corner (center x alternates by 56px -> std ~0.044 > 0.032) -> rejected
+    jittery = [
+        ([[4.0 if i % 2 == 0 else 60.0, 250.0, 124.0 if i % 2 == 0 else 180.0, 350.0]], [0.80])
+        if i < 8
+        else ([], [])
+        for i in range(n_frames)
+    ]
+    assert _run(jittery) == (None, [])
+
+    # 5. Middle-edge (ML) not hugging outer edge (x1/640 = 0.09 > 0.06) -> rejected
+    mid_inset = [([[58.0, 130.0, 178.0, 230.0]], [0.80]) if i < 9 else ([], []) for i in range(n_frames)]
+    assert _run(mid_inset) == (None, [])
+
+    # 6. Middle-edge (ML) hugging edge but 6/10 frames (< 70% = 7) -> rejected
+    mid_low_pres = [([[4.0, 130.0, 124.0, 230.0]], [0.80]) if i < 6 else ([], []) for i in range(n_frames)]
+    assert _run(mid_low_pres) == (None, [])
+
+    # 7. Middle-edge (ML) hugging edge with 8/10 frames (>= 70%) -> accepted
+    mid_ok = [([[4.0, 130.0, 124.0, 230.0]], [0.80]) if i < 8 else ([], []) for i in range(n_frames)]
+    mid_primary, _ = _run(mid_ok)
+    assert mid_primary is not None
 
 
 def test_render_clip_nvenc_dynamic_pip_fullscreen_single_pass_e2e(
