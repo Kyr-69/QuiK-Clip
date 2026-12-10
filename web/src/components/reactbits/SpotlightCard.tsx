@@ -2,8 +2,6 @@
 
 import React, { useEffect, useRef } from 'react';
 
-import './SpotlightCard.css';
-
 export type SpotlightShape = 'circle' | 'beam';
 
 export type SpotlightCardProps = React.HTMLAttributes<HTMLDivElement> & {
@@ -41,10 +39,10 @@ const THEMES: Record<'dark' | 'light', Palette> = {
   dark: {
     surface: 'var(--color-bg-surface)',
     border: 'var(--color-border-hairline)',
-    shadow: 'inset 0 1px 0 var(--color-border-specular), 0 20px 44px -24px var(--color-shadow-deep)',
-    light: 'var(--color-text-primary)',
-    fill: 0.72,
-    edge: 0.9
+    shadow: 'inset 0 1px 0 var(--color-border-specular)',
+    light: '#FF0033',
+    fill: 1,
+    edge: 1
   },
   light: {
     surface: '#ffffff',
@@ -79,20 +77,23 @@ const falloff = (color: string, softness: number) => {
   return list.join(', ');
 };
 
+const CARD =
+  'relative isolate overflow-hidden [background-color:var(--spotlight-card-surface)] [box-shadow:var(--spotlight-card-shadow)]';
+
 const SpotlightCard = ({
   children,
-  className = '',
+  className = 'rounded-2xl p-6',
   style,
   spotlightColor,
-  intensity = 0.15,
-  spotlightSize = 240,
-  softness = 0.7,
+  intensity = 0.14,
+  spotlightSize = 260,
+  softness = 0.72,
   shape = 'circle',
-  borderGlow = 0.6,
-  proximity = 80,
-  smoothing = 0.3,
+  borderGlow = 0.45,
+  proximity = 72,
+  smoothing = 0.28,
   ambient = false,
-  flare = true,
+  flare = false,
   grain = 0,
   theme = 'dark',
   ...rest
@@ -271,9 +272,9 @@ const SpotlightCard = ({
       if (state.visible) wake();
     });
     observer.observe(root);
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onUp, { passive: true });
+    window.addEventListener('pointercancel', onUp, { passive: true });
     window.addEventListener('scroll', onScroll, { capture: true, passive: true });
     document.addEventListener('pointerout', onOut);
     root.addEventListener('pointerdown', onDown);
@@ -300,7 +301,7 @@ const SpotlightCard = ({
   return (
     <div
       ref={rootRef}
-      className={`spotlight-card${className ? ` ${className}` : ''}`}
+      className={`${CARD}${className ? ` ${className}` : ''}`}
       style={
         {
           '--spotlight-card-surface': palette.surface,
@@ -311,11 +312,27 @@ const SpotlightCard = ({
       }
       {...rest}
     >
-      <span ref={lightRef} className="spotlight-card__light" aria-hidden="true" />
-      <span ref={grainRef} className="spotlight-card__grain" style={{ backgroundImage: NOISE }} aria-hidden="true" />
+      <span
+        ref={lightRef}
+        className="pointer-events-none absolute inset-0 -z-10 rounded-[inherit] opacity-0"
+        aria-hidden="true"
+      />
+      <span
+        ref={grainRef}
+        className="pointer-events-none absolute inset-0 -z-10 rounded-[inherit] bg-[length:160px_160px] opacity-0 mix-blend-overlay"
+        style={{ backgroundImage: NOISE }}
+        aria-hidden="true"
+      />
       {children}
-      <span className="spotlight-card__border" aria-hidden="true" />
-      <span ref={edgeRef} className="spotlight-card__edge" aria-hidden="true" />
+      <span
+        className="pointer-events-none absolute inset-0 z-[1] rounded-[inherit] p-px [background:var(--spotlight-card-border)] [-webkit-mask:linear-gradient(#000_0_0)_content-box,linear-gradient(#000_0_0)] [-webkit-mask-composite:xor] [mask:linear-gradient(#000_0_0)_content-box_exclude,linear-gradient(#000_0_0)]"
+        aria-hidden="true"
+      />
+      <span
+        ref={edgeRef}
+        className="pointer-events-none absolute inset-0 z-[1] rounded-[inherit] p-px opacity-0 [-webkit-mask:linear-gradient(#000_0_0)_content-box,linear-gradient(#000_0_0)] [-webkit-mask-composite:xor] [mask:linear-gradient(#000_0_0)_content-box_exclude,linear-gradient(#000_0_0)]"
+        aria-hidden="true"
+      />
     </div>
   );
 };

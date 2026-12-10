@@ -2,12 +2,10 @@
 
 import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
 
-import './GlareHover.css';
-
 type Variant = 'streak' | 'twin' | 'sheen';
 type Mode = 'hover' | 'follow' | 'loop' | 'click';
 
-interface GlareHoverProps {
+export interface GlareHoverProps {
   width?: string;
   height?: string;
   background?: string;
@@ -62,25 +60,39 @@ const gradient = (color: string, opacity: number, variant: Variant, softness: nu
   return `linear-gradient(90deg, ${stops.join(', ')})`;
 };
 
+const RIM_MASK: CSSProperties = {
+  WebkitMaskImage: 'linear-gradient(#000 0 0), linear-gradient(#000 0 0)',
+  WebkitMaskClip: 'content-box, border-box',
+  WebkitMaskComposite: 'xor',
+  maskImage: 'linear-gradient(#000 0 0), linear-gradient(#000 0 0)',
+  maskClip: 'content-box, border-box',
+  maskComposite: 'exclude'
+};
+
+const ROOT = 'relative isolate block overflow-hidden border border-solid';
+const GLARE = 'pointer-events-none absolute inset-0 z-[2] rounded-[inherit] opacity-0';
+const BAND = 'absolute left-1/2 top-1/2 will-change-transform';
+const RIM = 'absolute inset-0 rounded-[inherit] p-px';
+
 const ease = (t: number) => (1 - Math.cos(Math.PI * t)) / 2;
 
 const GlareHover = ({
-  width = 'auto',
+  width = '100%',
   height = 'auto',
   background = 'transparent',
-  borderRadius = '10px',
+  borderRadius = '16px',
   borderColor = 'transparent',
   children,
-  glareColor = '#ffffff',
-  glareOpacity = 0.5,
+  glareColor = '#F5F4F8',
+  glareOpacity = 0.22,
   glareAngle = -45,
   glareSize = 30,
-  softness = 0.6,
+  softness = 0.65,
   variant = 'streak',
   blendMode = 'screen',
   rimGlint = true,
   mode = 'hover',
-  transitionDuration = 650,
+  transitionDuration = 550,
   interval = 3,
   playOnce = false,
   intro = false,
@@ -102,7 +114,7 @@ const GlareHover = ({
     const glare = glareRef.current;
     if (!root || !glare) return;
 
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
     const geometry = { band: 0, reach: 0, ux: 0, uy: -1, angle: 0 };
     const state = {
       pos: 0,
@@ -127,14 +139,14 @@ const GlareHover = ({
 
     const measure = () => {
       const { glareAngle: angle, glareSize: size } = settingsRef.current;
-      const width = root.clientWidth;
-      const height = root.clientHeight;
+      const w = root.clientWidth;
+      const h = root.clientHeight;
       const radians = (angle * Math.PI) / 180;
       const ux = Math.sin(radians);
       const uy = -Math.cos(radians);
-      const diagonal = Math.hypot(width, height);
+      const diagonal = Math.hypot(w, h);
       const band = Math.max(8, (diagonal * size) / 100);
-      const reach = (Math.abs(width * ux) + Math.abs(height * uy)) / 2 + band / 2 + 2;
+      const reach = (Math.abs(w * ux) + Math.abs(h * uy)) / 2 + band / 2 + 2;
       const resting = !state.sweep && mode !== 'follow';
       Object.assign(geometry, { band, reach, ux, uy, angle });
       for (const element of bands()) {
@@ -150,9 +162,9 @@ const GlareHover = ({
       last = now;
       let moving = false;
       if (state.sweep) {
-        const sweep = state.sweep;
-        const t = Math.min(1, (now - sweep.start) / sweep.duration);
-        state.pos = sweep.from + (sweep.to - sweep.from) * ease(t);
+        const sw = state.sweep;
+        const t = Math.min(1, (now - sw.start) / sw.duration);
+        state.pos = sw.from + (sw.to - sw.from) * ease(t);
         if (t < 1) moving = true;
         else state.sweep = null;
       } else if (mode === 'follow') {
@@ -175,7 +187,7 @@ const GlareHover = ({
     };
 
     const wake = () => {
-      if (raf) return;
+      if (raf || reduced) return;
       last = performance.now();
       raf = requestAnimationFrame(frame);
     };
@@ -272,7 +284,7 @@ const GlareHover = ({
     );
     visibilityObserver.observe(root);
 
-    state.presence = mode === 'follow' ? 0 : 1;
+    state.presence = mode === 'follow' || reduced ? 0 : 1;
     state.presenceTarget = state.presence;
     state.pos = -1e4;
     measure();
@@ -303,27 +315,22 @@ const GlareHover = ({
   return (
     <div
       ref={rootRef}
-      className={`glare-hover ${className}`.trim()}
-      style={
-        {
-          '--gh-width': width,
-          '--gh-height': height,
-          '--gh-bg': background,
-          '--gh-br': borderRadius,
-          '--gh-border': borderColor,
-          '--gh-glare': glare,
-          '--gh-rim': rim,
-          '--gh-blend': blendMode,
-          ...style
-        } as CSSProperties
-      }
+      className={`${ROOT} ${className}`.trim()}
+      style={{
+        width,
+        height,
+        background,
+        borderRadius,
+        borderColor,
+        ...style
+      }}
     >
       {children}
-      <span ref={glareRef} className="glare-hover__glare" aria-hidden="true">
-        <span ref={bandRef} className="glare-hover__band" />
+      <span ref={glareRef} className={GLARE} style={{ mixBlendMode: blendMode }} aria-hidden="true">
+        <span ref={bandRef} className={BAND} style={{ background: glare }} />
         {rimGlint && (
-          <span className="glare-hover__rim">
-            <span ref={rimRef} className="glare-hover__band glare-hover__band--rim" />
+          <span className={RIM} style={RIM_MASK}>
+            <span ref={rimRef} className={BAND} style={{ background: rim }} />
           </span>
         )}
       </span>
